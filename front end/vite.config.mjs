@@ -5,7 +5,7 @@ import sharedTheme from "./scripts/shared-theme.cjs";
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
   const apiProxyTarget =
-    env.REACT_APP_API_PROXY_TARGET || env.REACT_APP_API_BASE_URL || "https://countable-ligament-shorty.ngrok-free.dev";
+    env.REACT_APP_API_PROXY_TARGET || env.REACT_APP_API_BASE_URL || "http://localhost:5102";
 
   return {
     plugins: [react(), {

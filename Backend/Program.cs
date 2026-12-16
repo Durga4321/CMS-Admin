@@ -1,5 +1,6 @@
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 using System.IO;
 
 using Microsoft.EntityFrameworkCore;
@@ -141,17 +142,67 @@ builder.Services.AddScoped<CmsSubscriptionDisputeService>();
 // 4. CORS CONFIGURATION
 // ======================================================
 
-// For public ngrok testing, configure the exact frontend
-// origins in appsettings.Development.json.
-// Do not allow every origin in a publicly exposed API.
+const string CorsPolicyName = "PulseleefCorsPolicy";
 
-var allowedOrigins =
-    builder.Configuration.GetSection("Cors:AllowedOrigins")
-        .Get<string[]>() ?? Array.Empty<string>();
+var originSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+void AddValidOrigins(IEnumerable<string?>? candidates)
+{
+    if (candidates == null) return;
+    foreach (var candidate in candidates)
+    {
+        var trimmed = candidate?.Trim().TrimEnd('/');
+        if (string.IsNullOrWhiteSpace(trimmed) || trimmed.Contains('*'))
+            continue;
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+            uri.Scheme is "http" or "https")
+        {
+            originSet.Add($"{uri.Scheme}://{uri.Authority}");
+        }
+    }
+}
+
+AddValidOrigins(
+    builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>());
+
+var scalarAllowedOrigins = builder.Configuration["Cors:AllowedOrigins"];
+if (!string.IsNullOrWhiteSpace(scalarAllowedOrigins))
+{
+    AddValidOrigins(scalarAllowedOrigins.Split(
+        new[] { ',', ';' },
+        StringSplitOptions.RemoveEmptyEntries));
+}
+
+if (!builder.Environment.IsDevelopment())
+{
+    var configuredDomain = (
+        Environment.GetEnvironmentVariable("DOMAIN") ??
+        builder.Configuration["Domain"] ??
+        builder.Configuration["DOMAIN"] ??
+        "pulseleef.com")
+        .Trim()
+        .TrimEnd('/');
+
+    if (!string.IsNullOrWhiteSpace(configuredDomain) &&
+        !configuredDomain.Contains('*') &&
+        !configuredDomain.Contains('/'))
+    {
+        var bareDomain = configuredDomain.StartsWith("www.", StringComparison.OrdinalIgnoreCase)
+            ? configuredDomain[4..]
+            : configuredDomain;
+        AddValidOrigins(new[]
+        {
+            $"https://{bareDomain}",
+            $"https://www.{bareDomain}"
+        });
+    }
+}
+
+var allowedOrigins = originSet.ToArray();
 
 builder.Services.AddCors(options =>
 {
-    options.AddPolicy("AllowLocalhost", policy =>
+    options.AddPolicy(CorsPolicyName, policy =>
     {
         if (allowedOrigins.Length > 0)
         {
@@ -159,8 +210,8 @@ builder.Services.AddCors(options =>
                   .AllowAnyHeader()
                   .AllowAnyMethod();
         }
-        // No browser cross-origin requests are allowed until
-        // explicit origins have been configured.
+        // Authentication uses Bearer JWT tokens in Authorization headers,
+        // so cross-origin cookie credentials are not enabled.
     });
 });
 
@@ -456,7 +507,17 @@ if (app.Environment.IsDevelopment())
 // ======================================================
 
 // TLS is terminated by the public reverse proxy in Docker deployments.
-if (!string.Equals(Environment.GetEnvironmentVariable("BEHIND_PROXY"), "true", StringComparison.OrdinalIgnoreCase))
+if (string.Equals(Environment.GetEnvironmentVariable("BEHIND_PROXY"), "true", StringComparison.OrdinalIgnoreCase))
+{
+    var forwardedHeadersOptions = new ForwardedHeadersOptions
+    {
+        ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
+    };
+    forwardedHeadersOptions.KnownNetworks.Clear();
+    forwardedHeadersOptions.KnownProxies.Clear();
+    app.UseForwardedHeaders(forwardedHeadersOptions);
+}
+else
 {
     app.UseHttpsRedirection();
 }
@@ -465,7 +526,7 @@ app.UseStaticFiles();
 
 app.UseRouting();
 
-app.UseCors("AllowLocalhost");
+app.UseCors(CorsPolicyName);
 
 app.UseRateLimiter();
 

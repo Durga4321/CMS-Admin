@@ -1,16 +1,22 @@
-const DEFAULT_API_BASE_URL =" https://facing-collective-suffered-tsunami.trycloudflare.com";
+const DEFAULT_API_BASE_URL = "https://pulseleef.com";
 const DEFAULT_API_ASSET_BASE_URL = DEFAULT_API_BASE_URL;
 export const CMS_GLOBAL_SETTINGS_KEY = "cms_global_settings";
 
-export const API_BASE_URL = (
-  process.env.REACT_APP_API_BASE_URL ||
-  (process.env.NODE_ENV === "development" ? "" : DEFAULT_API_BASE_URL)
-).trim().replace(/\/+$/, "");
+const normalizeBaseOrigin = (value) =>
+  String(value || "")
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/api$/i, "");
 
-export const API_ASSET_BASE_URL = (
+export const API_BASE_URL = normalizeBaseOrigin(
+  process.env.REACT_APP_API_BASE_URL ||
+    (process.env.NODE_ENV === "development" ? "" : DEFAULT_API_BASE_URL)
+);
+
+export const API_ASSET_BASE_URL = normalizeBaseOrigin(
   process.env.REACT_APP_API_ASSET_BASE_URL ||
-  (process.env.NODE_ENV === "development" ? "" : API_BASE_URL || DEFAULT_API_ASSET_BASE_URL)
-).trim().replace(/\/+$/, "");
+    (process.env.NODE_ENV === "development" ? "" : API_BASE_URL || DEFAULT_API_ASSET_BASE_URL)
+);
 
 export const apiUrl = (path) => {
   const cleanPath = String(path || "")

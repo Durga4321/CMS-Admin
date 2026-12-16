@@ -2,4 +2,8 @@ node_modules/
 build/
 dist/
 .git/
-.env*
+.env
+.env.local
+.env.*.local
+.env.development*
+.env.test*
