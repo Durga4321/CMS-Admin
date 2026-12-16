@@ -310,15 +310,16 @@ public sealed class HospitalPaymentRefundService
                 IsolationLevel.Serializable,
                 cancellationToken))
         {
-            var payment = await _db.HospitalPaymentTransactions
+            var payment = (await _db.HospitalPaymentTransactions
                 .FromSqlInterpolated(
                     $@"SELECT *
-                       FROM [HospitalPaymentTransactions]
-                       WITH (UPDLOCK, HOLDLOCK)
-                       WHERE [Id] = {transactionId}
-                       AND [HospitalId] = {hospitalId}")
+                       FROM HospitalPaymentTransactions
+                       WHERE Id = {transactionId}
+                       AND HospitalId = {hospitalId}
+                       FOR UPDATE")
                 .AsNoTracking()
-                .SingleOrDefaultAsync(cancellationToken);
+                .ToListAsync(cancellationToken))
+                .SingleOrDefault();
 
             if (payment == null ||
                 payment.Status != "Captured" ||

@@ -196,7 +196,7 @@ public sealed class HospitalSettlementReconciliationController : ControllerBase
 
     /// <summary>
     /// Manually reconcile a processed settlement. Disabled by default until
-    /// Razorpay settlement evidence and amount semantics have been validated.
+    /// Cashfree settlement evidence and amount semantics have been validated.
     /// </summary>
     [HttpPost("settlements/{settlementRecordId:long}/reconcile")]
     public async Task<IActionResult> ReconcileAsync(

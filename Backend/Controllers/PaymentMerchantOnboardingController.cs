@@ -71,16 +71,13 @@ internal static class MerchantCredentialLookup
 {
     public static Task<bool> HasActiveCredentialsAsync(
         AppDbContext db, string? provider, string merchantType, int? hospitalId, string mode) =>
-        string.Equals(provider, "Cashfree", StringComparison.Ordinal)
+        string.Equals(provider, CashfreeMerchantCredential.ProviderCashfree, StringComparison.Ordinal)
             ? db.CashfreeMerchantCredentials.AsNoTracking().AnyAsync(x =>
                 x.Provider == CashfreeMerchantCredential.ProviderCashfree &&
                 x.MerchantType == merchantType && x.HospitalId == hospitalId &&
                 x.Mode == mode && x.IsActive && x.IsVerified && x.RetiredAt == null &&
                 x.EncryptedAppId != "" && x.EncryptedSecretKey != "")
-            : db.RazorpayMerchantCredentials.AsNoTracking().AnyAsync(x =>
-                x.MerchantType == merchantType && x.HospitalId == hospitalId &&
-                x.Mode == mode && x.IsActive && x.KeyId != "" &&
-                x.EncryptedKeySecret != "" && x.EncryptedWebhookSecret != "");
+            : Task.FromResult(false);
 }
 
 [ApiController]

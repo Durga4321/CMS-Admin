@@ -143,9 +143,10 @@ public sealed class HospitalRefundReconciliationService
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
         // Lock order, invoice, payment and refund in that order. All financial
         // writers must use compatible locking rules to avoid concurrent allocations.
-        var lockedOrder = await _db.HospitalPaymentOrders.FromSqlInterpolated(
-            $"SELECT * FROM [HospitalPaymentOrders] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {order.Id} AND [HospitalId] = {hospitalId}")
-            .AsNoTracking().SingleOrDefaultAsync(cancellationToken);
+        var lockedOrder = (await _db.HospitalPaymentOrders.FromSqlInterpolated(
+            $"SELECT * FROM HospitalPaymentOrders WHERE Id = {order.Id} AND HospitalId = {hospitalId} FOR UPDATE")
+            .AsNoTracking().ToListAsync(cancellationToken))
+            .SingleOrDefault();
         if (!IsFinancialEnvironmentAllowed(_db, payment.Mode) || lockedOrder == null || lockedOrder.CashfreeCredentialId != order.CashfreeCredentialId ||
             lockedOrder.GatewayOrderId != order.GatewayOrderId || lockedOrder.GatewayPaymentId != payment.GatewayPaymentId ||
             lockedOrder.BillingId != payment.BillingId || lockedOrder.Amount != payment.Amount ||
@@ -153,9 +154,10 @@ public sealed class HospitalRefundReconciliationService
             lockedOrder.Mode != payment.Mode || lockedOrder.Currency != "INR" || lockedOrder.Status != "Captured")
             return new Result(refundId, "ReviewRequired", "Original order changed during gateway lookup.");
 
-        var bill = await _db.Billings.FromSqlInterpolated(
-            $"SELECT * FROM [Billings] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {payment.BillingId} AND [HospitalId] = {hospitalId}")
-            .SingleOrDefaultAsync(cancellationToken);
+        var bill = (await _db.Billings.FromSqlInterpolated(
+            $"SELECT * FROM Billings WHERE Id = {payment.BillingId} AND HospitalId = {hospitalId} FOR UPDATE")
+            .ToListAsync(cancellationToken))
+            .SingleOrDefault();
         if (bill == null)
             return new Result(refundId, "ReviewRequired", "Original invoice is missing.");
         await _db.Entry(bill).ReloadAsync(cancellationToken);
@@ -168,9 +170,10 @@ public sealed class HospitalRefundReconciliationService
             freshCredential.EncryptedAppId != credential.EncryptedAppId || freshCredential.EncryptedSecretKey != credential.EncryptedSecretKey)
             return new(refundId, "ReviewRequired", "Original merchant credential changed during verification.");
 
-        var trackedPayment = await _db.HospitalPaymentTransactions.FromSqlInterpolated(
-            $"SELECT * FROM [HospitalPaymentTransactions] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {payment.Id} AND [HospitalId] = {hospitalId}")
-            .SingleOrDefaultAsync(cancellationToken);
+        var trackedPayment = (await _db.HospitalPaymentTransactions.FromSqlInterpolated(
+            $"SELECT * FROM HospitalPaymentTransactions WHERE Id = {payment.Id} AND HospitalId = {hospitalId} FOR UPDATE")
+            .ToListAsync(cancellationToken))
+            .SingleOrDefault();
         if (trackedPayment == null)
             return new Result(refundId, "ReviewRequired", "Original payment is missing.");
         await _db.Entry(trackedPayment).ReloadAsync(cancellationToken);
@@ -191,9 +194,10 @@ public sealed class HospitalRefundReconciliationService
             x.BillingId == bill.Id && x.Status == "Captured" && x.Mode != payment.Mode, cancellationToken))
             return new(refundId, "ReviewRequired", "Invoice contains mixed gateway environments.");
 
-        var current = await _db.HospitalPaymentRefunds.FromSqlInterpolated(
-            $"SELECT * FROM [HospitalPaymentRefunds] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {refundId} AND [HospitalId] = {hospitalId}")
-            .SingleOrDefaultAsync(cancellationToken);
+        var current = (await _db.HospitalPaymentRefunds.FromSqlInterpolated(
+            $"SELECT * FROM HospitalPaymentRefunds WHERE Id = {refundId} AND HospitalId = {hospitalId} FOR UPDATE")
+            .ToListAsync(cancellationToken))
+            .SingleOrDefault();
         if (current == null)
             return new Result(refundId, "ReviewRequired", "Local refund is missing.");
         await _db.Entry(current).ReloadAsync(cancellationToken);

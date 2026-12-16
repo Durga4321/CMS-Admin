@@ -126,6 +126,7 @@ public class AppDbContext
     // =====================================================
 
     public DbSet<RazorpayMerchantCredential> RazorpayMerchantCredentials { get; set; }
+    public DbSet<CashfreeMerchantCredential> CashfreeMerchantCredentials { get; set; }
     public DbSet<CmsOwnerMerchantSetting> CmsOwnerMerchantSettings { get; set; }
     public DbSet<HospitalMerchantSetting> HospitalMerchantSettings { get; set; }
     public DbSet<HospitalPaymentOrder> HospitalPaymentOrders { get; set; }
@@ -137,8 +138,10 @@ public class AppDbContext
     public DbSet<CmsSubscriptionRefund> CmsSubscriptionRefunds { get; set; }
     public DbSet<CmsSubscriptionSettlementRecord> CmsSubscriptionSettlementRecords { get; set; }
     public DbSet<HospitalPaymentDispute> HospitalPaymentDisputes { get; set; }
+    public DbSet<HospitalPaymentDisputeAction> HospitalPaymentDisputeActions { get; set; }
     public DbSet<CmsSubscriptionDispute> CmsSubscriptionDisputes { get; set; }
     public DbSet<HospitalGatewaySettlement> HospitalGatewaySettlements { get; set; }
+    public DbSet<HospitalChargebackAdjustment> HospitalChargebackAdjustments { get; set; }
     public DbSet<CmsGatewaySettlement> CmsGatewaySettlements { get; set; }
     // Automatic payment recovery attempt history
     public DbSet<HospitalPaymentRecoveryAttempt> HospitalPaymentRecoveryAttempts
@@ -1677,6 +1680,7 @@ public class AppDbContext
             entity.Property(x => x.EventId).HasMaxLength(150).IsRequired();
             entity.Property(x => x.EventType).HasMaxLength(100).IsRequired();
             entity.Property(x => x.Mode).HasMaxLength(20).IsRequired();
+            entity.Property(x => x.Amount).HasPrecision(18, 2);
             entity.Property(x => x.ProcessingStatus).HasMaxLength(30).IsRequired();
             entity.Property(x => x.LastError).HasMaxLength(1000);
             entity.HasIndex(x => new { x.HospitalId, x.ReceivedAt });
@@ -1779,6 +1783,11 @@ public class AppDbContext
         {
             entity.HasKey(x => x.Id);
             entity.Property(x => x.Amount).HasPrecision(18, 2);
+            entity.Property(x => x.ChargebackAmount).HasPrecision(18, 2);
+            entity.Property(x => x.ReversedAmount).HasPrecision(18, 2);
+            entity.Property(x => x.DisputeFeeAmount).HasPrecision(18, 2);
+            entity.Property(x => x.DisputeTaxAmount).HasPrecision(18, 2);
+            entity.Property(x => x.FinancialImpactAmount).HasPrecision(18, 2);
             entity.Property(x => x.GatewayDisputeId).HasMaxLength(150).IsRequired();
             entity.Property(x => x.GatewayPaymentId).HasMaxLength(150).IsRequired();
             entity.Property(x => x.Currency).HasMaxLength(10);
@@ -1794,6 +1803,15 @@ public class AppDbContext
         {
             entity.HasKey(x => x.Id);
             entity.Property(x => x.Amount).HasPrecision(18, 2);
+            entity.Property(x => x.OriginalPaymentAmount).HasPrecision(18, 2);
+            entity.Property(x => x.ChargebackAmount).HasPrecision(18, 2);
+            entity.Property(x => x.ReversedAmount).HasPrecision(18, 2);
+            entity.Property(x => x.DisputeFeeAmount).HasPrecision(18, 2);
+            entity.Property(x => x.DisputeTaxAmount).HasPrecision(18, 2);
+            entity.Property(x => x.ReversedFeeAmount).HasPrecision(18, 2);
+            entity.Property(x => x.ReversedTaxAmount).HasPrecision(18, 2);
+            entity.Property(x => x.FinancialImpactAmount).HasPrecision(18, 2);
+            entity.Property(x => x.FinancialReversalAmount).HasPrecision(18, 2);
             entity.Property(x => x.GatewayDisputeId).HasMaxLength(150).IsRequired();
             entity.Property(x => x.GatewayPaymentId).HasMaxLength(150).IsRequired();
             entity.Property(x => x.Mode).HasMaxLength(20).IsRequired();
@@ -1811,6 +1829,14 @@ public class AppDbContext
             entity.Property(x => x.Amount).HasPrecision(18, 2);
             entity.Property(x => x.FeeAmount).HasPrecision(18, 2);
             entity.Property(x => x.TaxAmount).HasPrecision(18, 2);
+            entity.Property(x => x.GrossAmount).HasPrecision(18, 2);
+            entity.Property(x => x.NetAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalCreditAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalDebitAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalRefundAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalChargebackAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalReversalAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalAdjustmentAmount).HasPrecision(18, 2);
             entity.Property(x => x.Mode).HasMaxLength(20).IsRequired();
             entity.Property(x => x.SettlementId).HasMaxLength(150).IsRequired();
             entity.Property(x => x.Status).HasMaxLength(30).IsRequired();
@@ -1822,6 +1848,9 @@ public class AppDbContext
             entity.Property(x => x.MatchedRefundAmount).HasPrecision(18, 2);
             entity.Property(x => x.ExpectedNetAmount).HasPrecision(18, 2);
             entity.Property(x => x.SettlementDifference).HasPrecision(18, 2);
+            entity.Property(x => x.MatchedChargebackAmount).HasPrecision(18, 2);
+            entity.Property(x => x.MatchedReversalAmount).HasPrecision(18, 2);
+            entity.Property(x => x.MatchedAdjustmentAmount).HasPrecision(18, 2);
             entity.Property(x => x.ReconciliationNotes).HasMaxLength(1000);
             entity.Property(x => x.ReconciliationAttemptCount).HasDefaultValue(0);
             entity.Property(x => x.RequiresManualReview).HasDefaultValue(false);
@@ -1846,6 +1875,22 @@ public class AppDbContext
             entity.Property(x => x.Amount).HasPrecision(18, 2);
             entity.Property(x => x.FeeAmount).HasPrecision(18, 2);
             entity.Property(x => x.TaxAmount).HasPrecision(18, 2);
+            entity.Property(x => x.GrossAmount).HasPrecision(18, 2);
+            entity.Property(x => x.NetAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalCreditAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalDebitAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalRefundAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalChargebackAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalReversalAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TotalAdjustmentAmount).HasPrecision(18, 2);
+            entity.Property(x => x.MatchedPaymentAmount).HasPrecision(18, 2);
+            entity.Property(x => x.MatchedRefundAmount).HasPrecision(18, 2);
+            entity.Property(x => x.ExpectedNetAmount).HasPrecision(18, 2);
+            entity.Property(x => x.SettlementDifference).HasPrecision(18, 2);
+            entity.Property(x => x.MatchedChargebackAmount).HasPrecision(18, 2);
+            entity.Property(x => x.MatchedReversalAmount).HasPrecision(18, 2);
+            entity.Property(x => x.MatchedAdjustmentAmount).HasPrecision(18, 2);
+            entity.Property(x => x.BankCreditAmount).HasPrecision(18, 2);
             entity.Property(x => x.Mode).HasMaxLength(20).IsRequired();
             entity.Property(x => x.SettlementId).HasMaxLength(150).IsRequired();
             entity.Property(x => x.Status).HasMaxLength(30).IsRequired();
@@ -1921,6 +1966,9 @@ public class AppDbContext
 
             entity.HasKey(x => x.Id);
 
+            entity.Property(x => x.Amount).HasPrecision(18, 2);
+            entity.Property(x => x.PaidAmount).HasPrecision(18, 2);
+
             entity.Property(x => x.TokenHash)
                 .HasMaxLength(64)
                 .IsRequired();
@@ -1944,54 +1992,233 @@ public class AppDbContext
                 .WithMany()
                 .HasForeignKey(x => x.BillingId)
                 .OnDelete(DeleteBehavior.Restrict);
+        });
 
+        modelBuilder.Entity<PatientAppointmentPayment>(entity =>
+        {
+            entity.ToTable("PatientAppointmentPayments");
 
-            modelBuilder.Entity<PatientAppointmentPayment>(entity =>
+            entity.HasKey(x => x.Id);
+
+            entity.Property(x => x.Amount)
+                .HasPrecision(18, 2);
+
+            entity.Property(x => x.VerifiedPaymentAmount)
+                .HasPrecision(18, 2);
+
+            entity.Property(x => x.Currency)
+                .HasMaxLength(3).IsRequired();
+
+            entity.Property(x => x.Mode)
+                .HasMaxLength(20).IsRequired();
+
+            entity.Property(x => x.Status)
+                .HasMaxLength(30).IsRequired();
+
+            entity.HasIndex(x => x.LocalOrderId)
+                .IsUnique();
+
+            entity.HasIndex(x => x.RazorpayOrderId)
+                .IsUnique()
+                ;
+
+            entity.HasIndex(x => x.RazorpayPaymentId)
+                .IsUnique()
+                ;
+
+            entity.HasIndex(x => new
             {
-                entity.ToTable("PatientAppointmentPayments");
-
-                entity.HasKey(x => x.Id);
-
-                entity.Property(x => x.Amount)
-                    .HasPrecision(18, 2);
-
-                entity.Property(x => x.Currency)
-                    .HasMaxLength(3).IsRequired();
-
-                entity.Property(x => x.Mode)
-                    .HasMaxLength(20).IsRequired();
-
-                entity.Property(x => x.Status)
-                    .HasMaxLength(30).IsRequired();
-
-                entity.HasIndex(x => x.LocalOrderId)
-                    .IsUnique();
-
-                entity.HasIndex(x => x.RazorpayOrderId)
-                    .IsUnique()
-                    ;
-
-                entity.HasIndex(x => x.RazorpayPaymentId)
-                    .IsUnique()
-                    ;
-
-                entity.HasIndex(x => new
-                {
-                    x.AppointmentId,
-                    x.Status
-                });
-
-                entity.HasOne(x => x.Appointment)
-                    .WithMany()
-                    .HasForeignKey(x => x.AppointmentId)
-                    .OnDelete(DeleteBehavior.Restrict);
-
-                entity.HasOne<RazorpayMerchantCredential>()
-                    .WithMany()
-                    .HasForeignKey(x => x.RazorpayCredentialId)
-                    .OnDelete(DeleteBehavior.Restrict);
+                x.AppointmentId,
+                x.Status
             });
 
+            entity.HasOne(x => x.Appointment)
+                .WithMany()
+                .HasForeignKey(x => x.AppointmentId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne<RazorpayMerchantCredential>()
+                .WithMany()
+                .HasForeignKey(x => x.RazorpayCredentialId)
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<CashfreeMerchantCredential>(entity =>
+        {
+            entity.ToTable("CashfreeMerchantCredentials", table =>
+            {
+                table.HasCheckConstraint(
+                    "CK_CashfreeMerchantCredentials_Provider",
+                    "Provider = 'Cashfree'");
+
+                table.HasCheckConstraint(
+                    "CK_CashfreeMerchantCredentials_MerchantType",
+                    "MerchantType IN ('CMS', 'Hospital')");
+
+                table.HasCheckConstraint(
+                    "CK_CashfreeMerchantCredentials_Mode",
+                    "Mode IN ('Test', 'Live')");
+
+                table.HasCheckConstraint(
+                    "CK_CashfreeMerchantCredentials_Hospital",
+                    "(MerchantType = 'CMS' AND HospitalId IS NULL) OR " +
+                    "(MerchantType = 'Hospital' AND HospitalId IS NOT NULL)");
+
+                table.HasCheckConstraint(
+                    "CK_CashfreeMerchantCredentials_Version",
+                    "Version >= 1");
+            });
+
+            entity.HasKey(x => x.Id);
+
+            entity.Property(x => x.Provider).HasMaxLength(30).IsRequired();
+            entity.Property(x => x.MerchantType).HasMaxLength(20).IsRequired();
+            entity.Property(x => x.Mode).HasMaxLength(20).IsRequired();
+            entity.Property(x => x.EncryptedAppId).IsRequired();
+            entity.Property(x => x.EncryptedSecretKey).IsRequired();
+            entity.Property(x => x.Version).HasDefaultValue(1).IsRequired();
+            entity.Property(x => x.IsActive).HasDefaultValue(false).IsRequired();
+            entity.Property(x => x.IsVerified).HasDefaultValue(false).IsRequired();
+            entity.Property(x => x.VerificationMessage).HasMaxLength(500);
+
+            entity.HasOne<Hospital>()
+                .WithMany()
+                .HasForeignKey(x => x.HospitalId)
+                .IsRequired(false)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasIndex(x => new { x.MerchantType, x.HospitalId, x.Mode, x.Version })
+                .IsUnique()
+                .HasDatabaseName("UX_CashfreeMerchantCredentials_Version");
+
+            entity.HasIndex(x => new { x.Provider, x.MerchantType, x.HospitalId, x.Mode, x.IsActive, x.IsVerified })
+                .HasDatabaseName("IX_CashfreeMerchantCredentials_Lookup");
+        });
+
+        modelBuilder.Entity<HospitalPaymentDisputeAction>(entity =>
+        {
+            entity.ToTable("HospitalPaymentDisputeActions");
+
+            entity.HasKey(x => x.Id);
+
+            entity.Property(x => x.Provider).HasMaxLength(30).IsRequired();
+            entity.Property(x => x.Mode).HasMaxLength(20).IsRequired();
+            entity.Property(x => x.GatewayDisputeId).HasMaxLength(150).IsRequired();
+            entity.Property(x => x.ActionType).HasMaxLength(40).IsRequired();
+            entity.Property(x => x.Status).HasMaxLength(40).IsRequired();
+            entity.Property(x => x.IdempotencyKey).HasMaxLength(100).IsRequired();
+            entity.Property(x => x.RequestFingerprint).HasMaxLength(64).IsRequired();
+            entity.Property(x => x.GatewayActionReference).HasMaxLength(150);
+            entity.Property(x => x.GatewayStatusBefore).HasMaxLength(100);
+            entity.Property(x => x.GatewayStatusAfter).HasMaxLength(100);
+            entity.Property(x => x.EvidenceType).HasMaxLength(100);
+            entity.Property(x => x.GatewayEvidenceReference).HasMaxLength(150);
+            entity.Property(x => x.EvidenceContentSha256).HasMaxLength(64);
+            entity.Property(x => x.FailureCode).HasMaxLength(100);
+            entity.Property(x => x.FailureReason).HasMaxLength(1000);
+            entity.Property(x => x.ReconciliationNotes).HasMaxLength(1000);
+
+            entity.HasOne(x => x.Dispute)
+                .WithMany(d => d.Actions)
+                .HasForeignKey(x => x.HospitalPaymentDisputeId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne<Hospital>()
+                .WithMany()
+                .HasForeignKey(x => x.HospitalId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne<CashfreeMerchantCredential>()
+                .WithMany()
+                .HasForeignKey(x => x.CashfreeCredentialId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasIndex(x => new { x.HospitalId, x.HospitalPaymentDisputeId, x.IdempotencyKey })
+                .IsUnique()
+                .HasDatabaseName("UX_HospitalPaymentDisputeActions_Idempotency");
+
+            entity.HasIndex(x => x.GatewayIdempotencyKey)
+                .IsUnique()
+                .HasDatabaseName("UX_HospitalPaymentDisputeActions_GatewayIdempotency");
+
+            entity.HasIndex(x => new { x.HospitalId, x.HospitalPaymentDisputeId, x.Status })
+                .HasDatabaseName("IX_HospitalPaymentDisputeActions_DisputeStatus");
+
+            entity.HasIndex(x => new { x.HospitalId, x.HospitalPaymentDisputeId, x.RequestedAtUtc })
+                .HasDatabaseName("IX_HospitalPaymentDisputeActions_DisputeRequestedAt");
+        });
+
+        modelBuilder.Entity<HospitalChargebackAdjustment>(entity =>
+        {
+            entity.ToTable("HospitalChargebackAdjustments");
+
+            entity.HasKey(x => x.Id);
+
+            entity.Property(x => x.Provider).HasMaxLength(30).IsRequired();
+            entity.Property(x => x.Mode).HasMaxLength(20).IsRequired();
+            entity.Property(x => x.GatewaySettlementId).HasMaxLength(150).IsRequired();
+            entity.Property(x => x.GatewayEventId).HasMaxLength(150).IsRequired();
+            entity.Property(x => x.GatewayEventType).HasMaxLength(100).IsRequired();
+            entity.Property(x => x.GatewayDisputeId).HasMaxLength(150);
+            entity.Property(x => x.GatewayPaymentId).HasMaxLength(150);
+            entity.Property(x => x.GatewayOrderId).HasMaxLength(150);
+            entity.Property(x => x.AdjustmentType).HasMaxLength(40);
+            entity.Property(x => x.Currency).HasMaxLength(10).IsRequired();
+            entity.Property(x => x.GrossAmount).HasPrecision(18, 2);
+            entity.Property(x => x.DebitAmount).HasPrecision(18, 2);
+            entity.Property(x => x.CreditAmount).HasPrecision(18, 2);
+            entity.Property(x => x.FeeAmount).HasPrecision(18, 2);
+            entity.Property(x => x.TaxAmount).HasPrecision(18, 2);
+            entity.Property(x => x.PostedAmount).HasPrecision(18, 2);
+            entity.Property(x => x.Status).HasMaxLength(40).IsRequired();
+            entity.Property(x => x.EvidenceHash).HasMaxLength(64).IsRequired();
+            entity.Property(x => x.GatewayApiVersion).HasMaxLength(30);
+            entity.Property(x => x.FailureCode).HasMaxLength(100);
+            entity.Property(x => x.ReviewNotes).HasMaxLength(1000);
+
+            entity.HasOne(x => x.Settlement)
+                .WithMany(s => s.ChargebackAdjustments)
+                .HasForeignKey(x => x.HospitalGatewaySettlementId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne<Hospital>()
+                .WithMany()
+                .HasForeignKey(x => x.HospitalId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne<CashfreeMerchantCredential>()
+                .WithMany()
+                .HasForeignKey(x => x.CashfreeCredentialId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne<HospitalPaymentDispute>()
+                .WithMany()
+                .HasForeignKey(x => x.HospitalPaymentDisputeId)
+                .IsRequired(false)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne<HospitalPaymentTransaction>()
+                .WithMany()
+                .HasForeignKey(x => x.HospitalPaymentTransactionId)
+                .IsRequired(false)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasIndex(x => new { x.HospitalId, x.Mode, x.GatewayEventType, x.GatewayEventId })
+                .IsUnique()
+                .HasDatabaseName("UX_HospitalChargebackAdjustments_EventIdentity");
+
+            entity.HasIndex(x => x.PostingIdempotencyKey)
+                .IsUnique()
+                .HasDatabaseName("UX_HospitalChargebackAdjustments_PostingIdempotencyKey");
+
+            entity.HasIndex(x => new { x.HospitalId, x.HospitalGatewaySettlementId })
+                .HasDatabaseName("IX_HospitalChargebackAdjustments_SettlementLookup");
+
+            entity.HasIndex(x => new { x.HospitalId, x.HospitalPaymentDisputeId })
+                .HasDatabaseName("IX_HospitalChargebackAdjustments_DisputeLookup");
+
+            entity.HasIndex(x => new { x.HospitalId, x.Mode, x.GatewaySettlementId, x.Status })
+                .HasDatabaseName("IX_HospitalChargebackAdjustments_StatusLookup");
         });
 
     }

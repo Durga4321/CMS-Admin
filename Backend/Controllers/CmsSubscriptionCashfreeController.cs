@@ -235,10 +235,11 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         await using var orderTx = await _db.Database
             .BeginTransactionAsync(IsolationLevel.Serializable);
 
-        var purchase = await _db.SubscriptionPurchases
+        var purchase = (await _db.SubscriptionPurchases
             .FromSqlInterpolated(
-                $"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {purchaseId}")
-            .SingleOrDefaultAsync();
+                $"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE")
+            .ToListAsync())
+            .SingleOrDefault();
 
         if (purchase == null)
             return NotFound();
@@ -371,8 +372,8 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         }
         _db.Entry(purchase).State = EntityState.Detached;
         await using var saveTx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var current = await _db.SubscriptionPurchases.FromSqlInterpolated(
-            $"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {purchaseId}").SingleAsync();
+        var current = (await _db.SubscriptionPurchases.FromSqlInterpolated(
+            $"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE").ToListAsync()).Single();
         if (current.GatewayOrderId != orderId || current.CashfreeCredentialId != credentialId ||
             current.GatewayMode != mode || current.Amount != purchase.Amount ||
             current.AdminUserId != admin.Id || current.HospitalId != admin.HospitalId ||
@@ -489,10 +490,11 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         await using var tx = await _db.Database
             .BeginTransactionAsync(IsolationLevel.Serializable);
 
-        var locked = await _db.SubscriptionPurchases
+        var locked = (await _db.SubscriptionPurchases
             .FromSqlInterpolated(
-                $"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {dto.PurchaseId}")
-            .FirstOrDefaultAsync();
+                $"SELECT * FROM SubscriptionPurchases WHERE Id = {dto.PurchaseId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault();
 
         if (locked == null)
         {
@@ -784,10 +786,11 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         await using (var tx = await _db.Database.BeginTransactionAsync(
             IsolationLevel.Serializable))
         {
-            var purchase = await _db.SubscriptionPurchases
+            var purchase = (await _db.SubscriptionPurchases
                 .FromSqlInterpolated(
-                    $"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {purchaseId}")
-                .SingleOrDefaultAsync();
+                    $"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE")
+                .ToListAsync())
+                .SingleOrDefault();
 
             if (purchase == null)
             {
@@ -931,10 +934,11 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             await using var resultTx = await _db.Database.BeginTransactionAsync(
                 IsolationLevel.Serializable);
 
-            var storedRefund = await _db.CmsSubscriptionRefunds
+            var storedRefund = (await _db.CmsSubscriptionRefunds
                 .FromSqlInterpolated(
-                    $"SELECT * FROM [CmsSubscriptionRefunds] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {refund.Id}")
-                .SingleAsync();
+                    $"SELECT * FROM CmsSubscriptionRefunds WHERE Id = {refund.Id} FOR UPDATE")
+                .ToListAsync())
+                .Single();
 
             if (storedRefund.SubscriptionPurchaseId != purchaseId || storedRefund.Mode != mode ||
                 storedRefund.GatewayPaymentId != paymentId || storedRefund.Amount != refund.Amount ||
@@ -1078,10 +1082,11 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             });
 
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var locked = await _db.CmsSubscriptionRefunds
+        var locked = (await _db.CmsSubscriptionRefunds
             .FromSqlInterpolated(
-                $"SELECT * FROM [CmsSubscriptionRefunds] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {refundId}")
-            .SingleOrDefaultAsync();
+                $"SELECT * FROM CmsSubscriptionRefunds WHERE Id = {refundId} FOR UPDATE")
+            .ToListAsync())
+            .SingleOrDefault();
 
         if (locked == null ||
             locked.SubscriptionPurchaseId != snapshot.SubscriptionPurchaseId ||

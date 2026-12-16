@@ -464,10 +464,11 @@ public sealed class CmsSubscriptionWebhookController
             await using var tx = await _db.Database.BeginTransactionAsync(
                 IsolationLevel.Serializable);
 
-            var refundEvent = await _db.CmsPaymentWebhookEvents
+            var refundEvent = (await _db.CmsPaymentWebhookEvents
                 .FromSqlInterpolated(
-                    $"SELECT * FROM [CmsPaymentWebhookEvents] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {recordId}")
-                .SingleOrDefaultAsync();
+                    $"SELECT * FROM CmsPaymentWebhookEvents WHERE Id = {recordId} FOR UPDATE")
+                .ToListAsync())
+                .SingleOrDefault();
 
             if (refundEvent == null)
             {
@@ -498,10 +499,11 @@ public sealed class CmsSubscriptionWebhookController
                 });
             }
 
-            var savedRefund = await _db.CmsSubscriptionRefunds
+            var savedRefund = (await _db.CmsSubscriptionRefunds
                 .FromSqlInterpolated(
-                    $"SELECT * FROM [CmsSubscriptionRefunds] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {originalRefund.Id}")
-                .SingleOrDefaultAsync();
+                    $"SELECT * FROM CmsSubscriptionRefunds WHERE Id = {originalRefund.Id} FOR UPDATE")
+                .ToListAsync())
+                .SingleOrDefault();
 
             if (savedRefund == null || savedRefund.Mode != refundEvent.Mode ||
                 savedRefund.GatewayRefundId != refundId ||
@@ -744,9 +746,10 @@ public sealed class CmsSubscriptionWebhookController
         {
             await using var tx = await _db.Database.BeginTransactionAsync(
                 IsolationLevel.Serializable, ct);
-            var stored = await _db.CmsPaymentWebhookEvents.FromSqlInterpolated(
-                $"SELECT * FROM [CmsPaymentWebhookEvents] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {snapshot.Id}")
-                .SingleOrDefaultAsync(ct);
+            var stored = (await _db.CmsPaymentWebhookEvents.FromSqlInterpolated(
+                $"SELECT * FROM CmsPaymentWebhookEvents WHERE Id = {snapshot.Id} FOR UPDATE")
+                .ToListAsync(ct))
+                .SingleOrDefault();
             if (stored == null || stored.EventId != eventId ||
                 stored.EventId != snapshot.EventId || stored.Mode != snapshot.Mode ||
                 stored.EventType != snapshot.EventType || stored.PayloadJson != snapshot.PayloadJson ||
@@ -835,9 +838,10 @@ public sealed class CmsSubscriptionWebhookController
             webhook.EventId != "cashfree:" + Convert.ToHexString(
                 SHA256.HashData(Encoding.UTF8.GetBytes(webhook.PayloadJson)))) return false;
 
-        var purchase = await _db.SubscriptionPurchases
-            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {webhook.SubscriptionPurchaseId.Value}")
-            .SingleOrDefaultAsync();
+        var purchase = (await _db.SubscriptionPurchases
+            .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {webhook.SubscriptionPurchaseId.Value} FOR UPDATE")
+            .ToListAsync())
+            .SingleOrDefault();
         if (purchase == null || purchase.GatewayOrderId != webhook.GatewayOrderId ||
             purchase.GatewayPaymentId != webhook.GatewayPaymentId ||
             purchase.GatewayMode != webhook.Mode ||

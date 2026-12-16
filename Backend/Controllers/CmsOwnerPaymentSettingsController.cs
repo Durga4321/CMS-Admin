@@ -288,7 +288,6 @@ public class CmsOwnerPaymentSettingsController : ControllerBase
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         var setting = await Setting(ct);
         if (setting != null && setting.Provider == "Cashfree") return Conflict(new { message = "Merchant exists. Use PUT." });
-        var creatingSetting = setting == null;
         if (setting == null)
         {
             // Preserve the singleton ID used by subscription and onboarding services.
@@ -306,26 +305,8 @@ public class CmsOwnerPaymentSettingsController : ControllerBase
         setting.UpdatedAt = DateTime.UtcNow;
         var credential = await Stage(dto.Mode, dto.AppId, dto.SecretKey, ct);
         Audit("CMS Cashfree Merchant Created", $"Mode={dto.Mode}; pending verification");
-        if (creatingSetting)
-        {
-            // The existing SQL Server schema uses an IDENTITY primary key.
-            // Keep this session setting scoped to the first insert and the current transaction.
-            try
-            {
-                await _db.Database.ExecuteSqlRawAsync(
-                    "SET IDENTITY_INSERT [dbo].[CmsOwnerMerchantSettings] ON;", ct);
-                await _db.SaveChangesAsync(ct);
-            }
-            finally
-            {
-                await _db.Database.ExecuteSqlRawAsync(
-                    "SET IDENTITY_INSERT [dbo].[CmsOwnerMerchantSettings] OFF;", CancellationToken.None);
-            }
-        }
-        else
-        {
-            await _db.SaveChangesAsync(ct);
-        }
+        // MySQL AUTO_INCREMENT permits inserting explicit Id = 1 directly within the transaction.
+        await _db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
         return StatusCode(201, new { message = "Credentials saved. Verify before enabling.", credentialId = credential.Id, setting.Mode, setting.IsEnabled });
     }

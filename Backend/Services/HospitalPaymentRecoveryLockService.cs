@@ -1,7 +1,6 @@
 ﻿
 using System;
 using System.Data;
-using System.Data.Common;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -9,15 +8,16 @@ using System.Threading.Tasks;
 using AuthDemo.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using MySqlConnector;
 
 namespace AuthDemo.Services;
 
 /// <summary>
-/// Provides a SQL Server transaction-scoped application lock
-/// for a hospital payment recovery operation.
+/// Provides a MySQL session-scoped named advisory lock paired with an EF Core
+/// database transaction for a hospital payment recovery operation.
 ///
-/// The lock is released when its transaction commits
-/// or rolls back.
+/// The lock is released only after the transaction commits or rolls back, or
+/// when the handle is disposed.
 /// </summary>
 public sealed class HospitalPaymentRecoveryLockService
 {
@@ -25,7 +25,7 @@ public sealed class HospitalPaymentRecoveryLockService
 
     public HospitalPaymentRecoveryLockService(AppDbContext db)
     {
-        _db = db;
+        _db = db ?? throw new ArgumentNullException(nameof(db));
     }
 
     public async Task<PaymentRecoveryLockHandle?> TryAcquireAsync(
@@ -64,93 +64,71 @@ public sealed class HospitalPaymentRecoveryLockService
                 "starting another transaction.");
         }
 
-        // Hash the payment ID to produce a bounded,
-        // consistent SQL application-lock resource.
+        var connectionString = _db.Database.GetConnectionString();
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            throw new InvalidOperationException(
+                "MySQL connection string is missing.");
+        }
+
+        // Hash the payment ID into a bounded (<= 64 char) MySQL lock name.
         var resource = CreateLockResource(
             hospitalId,
             gatewayPaymentId);
 
-        var transaction = await _db.Database
-            .BeginTransactionAsync(
-                IsolationLevel.Serializable,
-                cancellationToken);
+        var lockConnection = new MySqlConnection(connectionString);
+        bool acquired = false;
+        IDbContextTransaction? transaction = null;
 
         try
         {
-            var connection = _db.Database.GetDbConnection();
+            await lockConnection.OpenAsync(cancellationToken)
+                .ConfigureAwait(false);
 
-            await using var command = connection.CreateCommand();
+            acquired = await MySqlAdvisoryLockHelper.TryAcquireAsync(
+                lockConnection,
+                resource,
+                timeoutSeconds: 0,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            command.Transaction = transaction.GetDbTransaction();
-
-            command.CommandType = CommandType.Text;
-
-            command.CommandText = @"
-DECLARE @result INT;
-
-EXEC @result = sys.sp_getapplock
-    @Resource = @resource,
-    @LockMode = 'Exclusive',
-    @LockOwner = 'Transaction',
-    @LockTimeout = 0;
-
-SELECT @result;";
-
-            var parameter = command.CreateParameter();
-
-            parameter.ParameterName = "@resource";
-            parameter.DbType = DbType.String;
-            parameter.Size = 255;
-            parameter.Value = resource;
-
-            command.Parameters.Add(parameter);
-
-            var result = await command.ExecuteScalarAsync(
-                cancellationToken);
-
-            if (result == null || result == DBNull.Value)
+            if (!acquired)
             {
-                throw new InvalidOperationException(
-                    "SQL Server did not return a lock result.");
-            }
-
-            var lockResult = Convert.ToInt32(result);
-
-            // sp_getapplock returns >= 0 on success.
-            // -1 is a lock timeout (another worker owns it).
-            // Other negative values represent errors.
-            if (lockResult == -1)
-            {
-                await transaction.RollbackAsync(
-                    CancellationToken.None);
-
-                await transaction.DisposeAsync();
-
+                await lockConnection.DisposeAsync().ConfigureAwait(false);
                 return null;
             }
 
-            if (lockResult < 0)
-            {
-                throw new InvalidOperationException(
-                    $"SQL Server application lock failed " +
-                    $"with code {lockResult}.");
-            }
+            transaction = await _db.Database
+                .BeginTransactionAsync(
+                    IsolationLevel.Serializable,
+                    cancellationToken).ConfigureAwait(false);
 
             return new PaymentRecoveryLockHandle(
-                transaction);
+                transaction,
+                lockConnection,
+                resource);
         }
         catch
         {
-            try
+            if (transaction != null)
             {
-                await transaction.RollbackAsync(
-                    CancellationToken.None);
-            }
-            finally
-            {
-                await transaction.DisposeAsync();
+                try
+                {
+                    await transaction.RollbackAsync(CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    await transaction.DisposeAsync().ConfigureAwait(false);
+                }
             }
 
+            if (acquired)
+            {
+                await ReleaseOrClearPoolAsync(lockConnection, resource)
+                    .ConfigureAwait(false);
+            }
+
+            await lockConnection.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
@@ -164,25 +142,55 @@ SELECT @result;";
 
         var hash = Convert.ToHexString(bytes);
 
-        return $"HospitalPaymentRecovery:v1:{hospitalId}:{hash}";
+        return MySqlAdvisoryLockHelper.NormalizeLockName(
+            $"hpr:v1:{hospitalId}:{hash[..40]}");
+    }
+
+    internal static async Task ReleaseOrClearPoolAsync(
+        MySqlConnection connection,
+        string resource)
+    {
+        try
+        {
+            if (connection.State == ConnectionState.Open &&
+                await MySqlAdvisoryLockHelper.TryReleaseAsync(connection, resource)
+                    .ConfigureAwait(false))
+            {
+                return;
+            }
+        }
+        catch
+        {
+            // Fall through to clearing the pooled connection.
+        }
+
+        await MySqlAdvisoryLockHelper.ClearPoolIfMySqlAsync(connection)
+            .ConfigureAwait(false);
     }
 }
 
 /// <summary>
-/// Owns a database transaction and its SQL application lock.
-/// Disposing without committing rolls the transaction back.
+/// Owns a database transaction and its MySQL named advisory lock.
+/// Disposing without committing rolls the transaction back before releasing the lock.
 /// </summary>
 public sealed class PaymentRecoveryLockHandle : IAsyncDisposable
 {
     private readonly IDbContextTransaction _transaction;
+    private readonly MySqlConnection _lockConnection;
+    private readonly string _resource;
 
     private bool _completed;
+    private bool _lockReleased;
     private bool _disposed;
 
     internal PaymentRecoveryLockHandle(
-        IDbContextTransaction transaction)
+        IDbContextTransaction transaction,
+        MySqlConnection lockConnection,
+        string resource)
     {
         _transaction = transaction;
+        _lockConnection = lockConnection;
+        _resource = resource;
     }
 
     public async Task CommitAsync(
@@ -196,10 +204,17 @@ public sealed class PaymentRecoveryLockHandle : IAsyncDisposable
                 "Transaction has already been completed.");
         }
 
+        if (_lockConnection.State != ConnectionState.Open)
+        {
+            throw new InvalidOperationException(
+                "The MySQL payment recovery lock connection was lost before commit.");
+        }
+
         await _transaction.CommitAsync(
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         _completed = true;
+        await ReleaseLockAsync().ConfigureAwait(false);
     }
 
     public async Task RollbackAsync(
@@ -214,9 +229,21 @@ public sealed class PaymentRecoveryLockHandle : IAsyncDisposable
         }
 
         await _transaction.RollbackAsync(
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
 
         _completed = true;
+        await ReleaseLockAsync().ConfigureAwait(false);
+    }
+
+    private async Task ReleaseLockAsync()
+    {
+        if (_lockReleased)
+            return;
+
+        _lockReleased = true;
+        await HospitalPaymentRecoveryLockService
+            .ReleaseOrClearPoolAsync(_lockConnection, _resource)
+            .ConfigureAwait(false);
     }
 
     private void ThrowIfDisposed()
@@ -240,12 +267,20 @@ public sealed class PaymentRecoveryLockHandle : IAsyncDisposable
             if (!_completed)
             {
                 await _transaction.RollbackAsync(
-                    CancellationToken.None);
+                    CancellationToken.None).ConfigureAwait(false);
             }
         }
         finally
         {
-            await _transaction.DisposeAsync();
+            try
+            {
+                await ReleaseLockAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                await _transaction.DisposeAsync().ConfigureAwait(false);
+                await _lockConnection.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 }

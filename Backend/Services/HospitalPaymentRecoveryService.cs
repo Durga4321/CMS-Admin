@@ -54,8 +54,7 @@ public sealed class HospitalPaymentRecoveryService
     }
 
     /// <summary>
-    /// Starts a recovery attempt under the existing
-    /// SQL Server application lock.
+    /// Starts a recovery attempt under the MySQL advisory lock.
     ///
     /// Returns null when another process owns the lock.
     /// </summary>

@@ -147,16 +147,15 @@ public class PatientPortalController : ControllerBase
         return true;
     }
 
-    // All appointment writers must lock the same hospital row in a SQL Server
-    // SERIALIZABLE transaction before checking the shared clinic quota.
+    // All appointment writers must lock the same hospital row inside a MySQL
+    // transaction before checking the shared clinic quota.
     private async Task<bool> LockClinicForBookingAsync(int hospitalId)
     {
-        var lockedId = await _context.Hospitals
-            .FromSqlInterpolated($"SELECT * FROM [Hospitals] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {hospitalId}")
+        var locked = await _context.Hospitals
+            .FromSqlInterpolated($"SELECT * FROM Hospitals WHERE Id = {hospitalId} FOR UPDATE")
             .AsNoTracking()
-            .Select(x => x.Id)
-            .FirstOrDefaultAsync();
-        return lockedId == hospitalId;
+            .ToListAsync();
+        return locked.Any(x => x.Id == hospitalId);
     }
 
     private async Task<(int Limit, int Count, string? Error)> GetDailyCapacityAsync(

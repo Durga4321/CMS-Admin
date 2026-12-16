@@ -386,14 +386,3 @@ public sealed class CmsCashfreePaymentReconciliationService
                 : "Successful Live Cashfree payment verified.");
     }
 }
-
-// =====================================================
-// PAYMENTS - PAYMENT VERIFICATION RESULT
-//
-// Preserve the existing response contract so callers
-// do not require unnecessary business logic changes.
-// =====================================================
-
-public sealed record PaymentVerificationResult(
-    bool Verified,
-    string Message);

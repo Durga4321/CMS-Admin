@@ -359,13 +359,14 @@ public sealed class CmsCashfreeReconciliationService
         // =================================================
 
         var lockedPurchase =
-            await _db.SubscriptionPurchases
+            (await _db.SubscriptionPurchases
                 .FromSqlInterpolated(
                     $@"SELECT *
-                       FROM [SubscriptionPurchases]
-                       WITH (UPDLOCK, HOLDLOCK)
-                       WHERE [Id] = {purchase.Id}")
-                .SingleOrDefaultAsync();
+                       FROM SubscriptionPurchases
+                       WHERE Id = {purchase.Id}
+                       FOR UPDATE")
+                .ToListAsync())
+                .SingleOrDefault();
 
         if (lockedPurchase == null)
         {
@@ -379,13 +380,14 @@ public sealed class CmsCashfreeReconciliationService
         // =================================================
 
         var lockedEvent =
-            await _db.CmsPaymentWebhookEvents
+            (await _db.CmsPaymentWebhookEvents
                 .FromSqlInterpolated(
                     $@"SELECT *
-                       FROM [CmsPaymentWebhookEvents]
-                       WITH (UPDLOCK, HOLDLOCK)
-                       WHERE [Id] = {eventId}")
-                .SingleOrDefaultAsync();
+                       FROM CmsPaymentWebhookEvents
+                       WHERE Id = {eventId}
+                       FOR UPDATE")
+                .ToListAsync())
+                .SingleOrDefault();
 
         if (lockedEvent == null)
         {

@@ -2626,7 +2626,7 @@ public class BillingController : ControllerBase
     // UPDATE PAYMENT STATUS
     // =====================================================
 
-    // Caller must hold the invoice UPDLOCK/HOLDLOCK in a serializable transaction.
+    // Caller must hold the invoice FOR UPDATE row lock in a serializable transaction.
     // Uncertain gateway attempts remain reserved even after local expiry.
     private async Task<decimal?> GetReservedPaymentAmountAsync(int billId)
     {
@@ -2698,11 +2698,12 @@ public class BillingController : ControllerBase
         await using var tx = await _context.Database.BeginTransactionAsync(
             System.Data.IsolationLevel.Serializable);
 
-        var bill = await _context.Billings
-            .FromSqlInterpolated($"SELECT * FROM [Billings] WITH (UPDLOCK,HOLDLOCK) WHERE [Id]={billId} AND [HospitalId]={HospitalId}")
-            .Include(x => x.Appointment)
-            .FirstOrDefaultAsync(x => x.Id == billId && x.HospitalId == HospitalId);
+        var bill = (await _context.Billings
+            .FromSqlInterpolated($"SELECT * FROM Billings WHERE Id = {billId} AND HospitalId = {HospitalId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault();
         if (bill == null) return NotFound(new { message = "Bill not found." });
+        await _context.Entry(bill).Reference(x => x.Appointment).LoadAsync();
         var pharmacyOnlyError = RestrictPharmacistToPharmacy(bill.BillingType);
         if (pharmacyOnlyError != null) return pharmacyOnlyError;
         if ((User.IsInRole("Receptionist") || User.IsInRole("Pharmacist")) && bill.BranchId != BranchId)
@@ -2831,14 +2832,16 @@ public class BillingController : ControllerBase
             return BadRequest(new { message = "TaxType None requires GST percentage zero." });
 
         await using var tx = await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
-        var bill = await _context.Billings
-            .FromSqlInterpolated($"SELECT * FROM [Billings] WITH (UPDLOCK,HOLDLOCK) WHERE [Id]={id} AND [HospitalId]={HospitalId}")
-            .Include(x => x.Appointment)
-            .Include(x => x.Doctor)
-            .FirstOrDefaultAsync(x => x.Id == id && x.HospitalId == HospitalId);
+        var bill = (await _context.Billings
+            .FromSqlInterpolated($"SELECT * FROM Billings WHERE Id = {id} AND HospitalId = {HospitalId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault();
 
         if (bill == null)
             return NotFound(new { message = "Bill not found." });
+
+        await _context.Entry(bill).Reference(x => x.Appointment).LoadAsync();
+        await _context.Entry(bill).Reference(x => x.Doctor).LoadAsync();
 
         var pharmacyOnlyError = RestrictPharmacistToPharmacy(bill.BillingType);
         if (pharmacyOnlyError != null) return pharmacyOnlyError;
@@ -3036,11 +3039,10 @@ public class BillingController : ControllerBase
         if (scopeError != null) return scopeError;
 
         await using var tx = await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
-        var bill = await _context.Billings
-            .FromSqlInterpolated($"SELECT * FROM [Billings] WITH (UPDLOCK,HOLDLOCK) WHERE [Id]={id} AND [HospitalId]={HospitalId}")
-            .FirstOrDefaultAsync(x =>
-                x.Id == id &&
-                x.HospitalId == HospitalId);
+        var bill = (await _context.Billings
+            .FromSqlInterpolated($"SELECT * FROM Billings WHERE Id = {id} AND HospitalId = {HospitalId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault();
 
         if (bill == null)
             return NotFound(new

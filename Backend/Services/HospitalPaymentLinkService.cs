@@ -102,9 +102,10 @@ public sealed class HospitalPaymentLinkService
         HospitalPaymentLink link;
         await using (var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct))
         {
-            var current = await _db.Billings.FromSqlInterpolated(
-                $"SELECT * FROM [Billings] WITH (UPDLOCK,HOLDLOCK) WHERE [Id]={bill.Id} AND [HospitalId]={hospitalId}")
-                .AsNoTracking().SingleOrDefaultAsync(ct);
+            var current = (await _db.Billings.FromSqlInterpolated(
+                $"SELECT * FROM Billings WHERE Id = {bill.Id} AND HospitalId = {hospitalId} FOR UPDATE")
+                .AsNoTracking().ToListAsync(ct))
+                .SingleOrDefault();
             if (current == null || current.BranchId != bill.BranchId || current.PatientId != bill.PatientId ||
                 current.TotalAmount != bill.TotalAmount || Cancelled(current) || current.TotalAmount <= 0)
                 return Error(409, "Invoice changed or is not payable.");
@@ -307,12 +308,14 @@ public sealed class HospitalPaymentLinkService
             long orderId;
             await using (var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct))
             {
-                var bill = await _db.Billings.FromSqlInterpolated(
-                    $"SELECT * FROM [Billings] WITH (UPDLOCK,HOLDLOCK) WHERE [Id]={link.BillingId} AND [HospitalId]={hospitalId}")
-                    .AsNoTracking().SingleOrDefaultAsync(ct);
-                var current = await _db.HospitalPaymentLinks.FromSqlInterpolated(
-                    $"SELECT * FROM [HospitalPaymentLinks] WITH (UPDLOCK,HOLDLOCK) WHERE [Id]={linkId} AND [HospitalId]={hospitalId}")
-                    .SingleAsync(ct);
+                var bill = (await _db.Billings.FromSqlInterpolated(
+                    $"SELECT * FROM Billings WHERE Id = {link.BillingId} AND HospitalId = {hospitalId} FOR UPDATE")
+                    .AsNoTracking().ToListAsync(ct))
+                    .SingleOrDefault();
+                var current = (await _db.HospitalPaymentLinks.FromSqlInterpolated(
+                    $"SELECT * FROM HospitalPaymentLinks WHERE Id = {linkId} AND HospitalId = {hospitalId} FOR UPDATE")
+                    .ToListAsync(ct))
+                    .Single();
                 await _db.Entry(current).ReloadAsync(ct);
                 if (!SameIdentity(link, current) || bill == null || bill.PatientId != link.PatientId ||
                     bill.BranchId != link.BranchId || Cancelled(bill) || current.Status == "Cancelled" ||
@@ -372,9 +375,10 @@ public sealed class HospitalPaymentLinkService
             await _allocation.AllocateOrderAsync(hospitalId, orderId, verified.GatewayPaymentId, ct);
             _db.ChangeTracker.Clear();
             await using var finalTx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-            var final = await _db.HospitalPaymentLinks.FromSqlInterpolated(
-                $"SELECT * FROM [HospitalPaymentLinks] WITH (UPDLOCK,HOLDLOCK) WHERE [Id]={linkId} AND [HospitalId]={hospitalId}")
-                .SingleAsync(ct);
+            var final = (await _db.HospitalPaymentLinks.FromSqlInterpolated(
+                $"SELECT * FROM HospitalPaymentLinks WHERE Id = {linkId} AND HospitalId = {hospitalId} FOR UPDATE")
+                .ToListAsync(ct))
+                .Single();
             if (!SameIdentity(link, final) || final.HospitalPaymentOrderId != orderId ||
                 final.GatewayPaymentId != verified.GatewayPaymentId || final.GatewayOrderId != verified.GatewayOrderId ||
                 final.Status == "Cancelled") return Error(409, "Link mapping changed; review required.", linkId);
@@ -500,9 +504,10 @@ public sealed class HospitalPaymentLinkService
             return null;
 
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        var current = await _db.HospitalPaymentLinks.FromSqlInterpolated(
-            $"SELECT * FROM [HospitalPaymentLinks] WITH (UPDLOCK,HOLDLOCK) WHERE [Id]={link.Id} AND [HospitalId]={hospitalId}")
-            .SingleAsync(ct);
+        var current = (await _db.HospitalPaymentLinks.FromSqlInterpolated(
+            $"SELECT * FROM HospitalPaymentLinks WHERE Id = {link.Id} AND HospitalId = {hospitalId} FOR UPDATE")
+            .ToListAsync(ct))
+            .Single();
         await _db.Entry(current).ReloadAsync(ct);
         if (!SameIdentity(link, current) || current.Status != HospitalPaymentLink.StatusCreating)
             return null;
@@ -526,9 +531,10 @@ public sealed class HospitalPaymentLinkService
         int? userId, string? reason, CancellationToken ct)
     {
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        var current = await _db.HospitalPaymentLinks.FromSqlInterpolated(
-            $"SELECT * FROM [HospitalPaymentLinks] WITH (UPDLOCK,HOLDLOCK) WHERE [Id]={link.Id} AND [HospitalId]={hospitalId}")
-            .SingleAsync(ct);
+        var current = (await _db.HospitalPaymentLinks.FromSqlInterpolated(
+            $"SELECT * FROM HospitalPaymentLinks WHERE Id = {link.Id} AND HospitalId = {hospitalId} FOR UPDATE")
+            .ToListAsync(ct))
+            .Single();
         await _db.Entry(current).ReloadAsync(ct);
         if (!SameIdentity(link, current) || current.Status == HospitalPaymentLink.StatusPaid ||
             current.HospitalPaymentOrderId.HasValue || current.HospitalPaymentTransactionId.HasValue ||
