@@ -7,12 +7,12 @@ using AuthDemo.Data;
 using AuthDemo.Models;
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using MySqlConnector;
 
 namespace AuthDemo.Services;
 
@@ -178,9 +178,9 @@ public sealed class CmsWebhookRetryBackgroundService
         int maxAttempts,
         CancellationToken token)
     {
-        // SQL Server session-scoped application lock.
+        // MySQL session-scoped advisory lock.
         // A separate connection prevents EF transactions
-        // from releasing the lock prematurely.
+        // from interfering with the lock lifetime.
 
         await using var lockScope =
             _scopeFactory.CreateAsyncScope();
@@ -195,84 +195,32 @@ public sealed class CmsWebhookRetryBackgroundService
         {
             throw new InvalidOperationException(
                 "CMS Cashfree webhook retry requires " +
-                "a SQL Server connection string.");
+                "a MySQL connection string.");
         }
 
         await using var lockConnection =
-            new SqlConnection(connectionString);
+            new MySqlConnection(connectionString);
 
         await lockConnection.OpenAsync(token);
+
+        var lockName = MySqlAdvisoryLockHelper.NormalizeLockName(LockName);
 
         // =================================================
         // PAYMENTS - ACQUIRE DISTRIBUTED LOCK
         // =================================================
 
-        await using (
-            var command = lockConnection.CreateCommand())
+        var acquired = await MySqlAdvisoryLockHelper.TryAcquireAsync(
+            lockConnection,
+            lockName,
+            timeoutSeconds: 0,
+            cancellationToken: token);
+
+        if (!acquired)
         {
-            command.CommandText = "sp_getapplock";
-            command.CommandType =
-                CommandType.StoredProcedure;
+            _logger.LogDebug(
+                "CMS Cashfree retry lock unavailable.");
 
-            command.Parameters.Add(
-                new SqlParameter(
-                    "@Resource",
-                    SqlDbType.NVarChar,
-                    255)
-                {
-                    Value = LockName
-                });
-
-            command.Parameters.Add(
-                new SqlParameter(
-                    "@LockMode",
-                    SqlDbType.NVarChar,
-                    32)
-                {
-                    Value = "Exclusive"
-                });
-
-            command.Parameters.Add(
-                new SqlParameter(
-                    "@LockOwner",
-                    SqlDbType.NVarChar,
-                    32)
-                {
-                    Value = "Session"
-                });
-
-            command.Parameters.Add(
-                new SqlParameter(
-                    "@LockTimeout",
-                    SqlDbType.Int)
-                {
-                    Value = 0
-                });
-
-            var result = new SqlParameter(
-                "@Result",
-                SqlDbType.Int)
-            {
-                Direction =
-                    ParameterDirection.ReturnValue
-            };
-
-            command.Parameters.Add(result);
-
-            await command.ExecuteNonQueryAsync(token);
-
-            var lockResult =
-                Convert.ToInt32(result.Value);
-
-            if (lockResult < 0)
-            {
-                _logger.LogDebug(
-                    "CMS Cashfree retry lock unavailable. " +
-                    "LockResult={LockResult}",
-                    lockResult);
-
-                return;
-            }
+            return;
         }
 
         try
@@ -350,6 +298,11 @@ public sealed class CmsWebhookRetryBackgroundService
             foreach (var id in ids)
             {
                 token.ThrowIfCancellationRequested();
+                if (lockConnection.State != ConnectionState.Open)
+                {
+                    _logger.LogWarning("CMS Cashfree webhook retry lock connection lost; stopping batch.");
+                    break;
+                }
                 if (!_configuration.GetValue<bool>("Payments:CmsWebhookRetry:Enabled") ||
                     AllowedModes(db).Length == 0) break;
 
@@ -368,39 +321,13 @@ public sealed class CmsWebhookRetryBackgroundService
 
             try
             {
-                await using var command =
-                    lockConnection.CreateCommand();
-
-                command.CommandText =
-                    "sp_releaseapplock";
-
-                command.CommandType =
-                    CommandType.StoredProcedure;
-
-                command.Parameters.Add(
-                    new SqlParameter(
-                        "@Resource",
-                        SqlDbType.NVarChar,
-                        255)
-                    {
-                        Value = LockName
-                    });
-
-                command.Parameters.Add(
-                    new SqlParameter(
-                        "@LockOwner",
-                        SqlDbType.NVarChar,
-                        32)
-                    {
-                        Value = "Session"
-                    });
-
-                var releaseResult = new SqlParameter("@Result", SqlDbType.Int)
-                { Direction = ParameterDirection.ReturnValue };
-                command.Parameters.Add(releaseResult);
-                await command.ExecuteNonQueryAsync(CancellationToken.None);
-                if (Convert.ToInt32(releaseResult.Value) < 0)
-                    throw new InvalidOperationException("SQL application lock release failed.");
+                if (lockConnection.State != ConnectionState.Open ||
+                    !await MySqlAdvisoryLockHelper.TryReleaseAsync(lockConnection, lockName))
+                {
+                    _logger.LogWarning(
+                        "CMS Cashfree webhook retry lock release incomplete; clearing pool.");
+                    await MySqlAdvisoryLockHelper.ClearPoolIfMySqlAsync(lockConnection);
+                }
             }
             catch (Exception ex)
             {
@@ -409,9 +336,9 @@ public sealed class CmsWebhookRetryBackgroundService
                     "CMS Cashfree webhook retry lock " +
                     "release failed.");
 
-                // Prevent a potentially locked SQL session
+                // Prevent a potentially locked session
                 // from being reused through connection pooling.
-                SqlConnection.ClearPool(lockConnection);
+                await MySqlAdvisoryLockHelper.ClearPoolIfMySqlAsync(lockConnection);
             }
         }
     }
@@ -749,9 +676,10 @@ public sealed class CmsWebhookRetryBackgroundService
         if (!IsFinancialEnvironmentAllowed(_db, webhook.Mode) ||
             !HasValidInboxIdentity(webhook.EventId, webhook.PayloadJson)) return false;
 
-        var purchase = await _db.SubscriptionPurchases
-            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {webhook.SubscriptionPurchaseId.Value}")
-            .SingleOrDefaultAsync(ct);
+        var purchase = (await _db.SubscriptionPurchases
+            .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {webhook.SubscriptionPurchaseId.Value} FOR UPDATE")
+            .ToListAsync(ct))
+            .SingleOrDefault();
         if (purchase == null || purchase.GatewayOrderId != webhook.GatewayOrderId ||
             purchase.GatewayPaymentId != webhook.GatewayPaymentId ||
             purchase.GatewayMode != webhook.Mode ||

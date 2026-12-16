@@ -332,12 +332,12 @@ public class SubscriptionController : ControllerBase
     // other database failures must not be misreported as duplicate plans.
     private static bool IsPlanDuplicateKeyViolation(DbUpdateException exception)
     {
-        var sqlException = exception.GetBaseException() as Microsoft.Data.SqlClient.SqlException;
-        if (sqlException == null || (sqlException.Number != 2601 && sqlException.Number != 2627))
+        var mysqlException = exception.GetBaseException() as MySqlConnector.MySqlException;
+        if (mysqlException == null || mysqlException.Number != 1062)
             return false;
 
-        return sqlException.Message.Contains(
-            "IX_SubscriptionPlans_PlanType_IncludesCms_IncludesLab_IncludesPharmacy_DurationMonths",
+        return mysqlException.Message.Contains(
+            "IX_SubscriptionPlans_PlanType_IncludesCms_IncludesLab_IncludesPh",
             StringComparison.OrdinalIgnoreCase);
     }
 
@@ -777,9 +777,9 @@ public class SubscriptionController : ControllerBase
 
     // All checkout paths acquire the same clinic lock inside a serializable transaction.
     private async Task<bool> LockClinicAsync(int hospitalId) =>
-        await _context.Hospitals.FromSqlInterpolated(
-            $"SELECT * FROM [Hospitals] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {hospitalId}")
-            .AsNoTracking().AnyAsync();
+        (await _context.Hospitals.FromSqlInterpolated(
+            $"SELECT * FROM Hospitals WHERE Id = {hospitalId} FOR UPDATE")
+            .AsNoTracking().ToListAsync()).Count > 0;
 
     private async Task<IActionResult?> CheckUnresolvedAsync(int hospitalId, int adminId)
     {
@@ -865,9 +865,10 @@ public class SubscriptionController : ControllerBase
 
         // Prevent concurrent initial checkouts for the same clinic/Admin.
         await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var admin = await _context.Users
-            .FromSqlInterpolated($"SELECT * FROM [Users] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {adminId}")
-            .FirstOrDefaultAsync(x => x.Role == "Admin" && x.IsActive);
+        var admin = (await _context.Users
+            .FromSqlInterpolated($"SELECT * FROM Users WHERE Id = {adminId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault(x => x.Role == "Admin" && x.IsActive);
         if (admin == null) return Unauthorized();
         if (!admin.EmailVerified)
             return StatusCode(403, new { message = "Verify your email before purchasing a subscription." });
@@ -1040,9 +1041,10 @@ public class SubscriptionController : ControllerBase
         // Lock the purchase row until the transaction completes to avoid two
         // concurrent requests both confirming a payment.
         await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var purchase = await _context.SubscriptionPurchases
-            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {dto.PurchaseId}")
-            .FirstOrDefaultAsync();
+        var purchase = (await _context.SubscriptionPurchases
+            .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {dto.PurchaseId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault();
 
         if (purchase == null)
             return NotFound(new { message = "Subscription purchase not found." });
@@ -1144,9 +1146,10 @@ public class SubscriptionController : ControllerBase
             failureReason = "SIMULATED_BANK_DECLINED";
 
         await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var purchase = await _context.SubscriptionPurchases
-            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {dto.PurchaseId}")
-            .FirstOrDefaultAsync();
+        var purchase = (await _context.SubscriptionPurchases
+            .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {dto.PurchaseId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault();
 
         if (purchase == null || !ValidateDemoToken(purchase, dto.DemoToken))
             return Unauthorized(new { message = "Invalid or expired demo payment token." });
@@ -1251,8 +1254,9 @@ public class SubscriptionController : ControllerBase
 
         var userId = GetCurrentUserId();
         await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var admin = await _context.Users.FromSqlInterpolated($"SELECT * FROM [Users] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {userId}")
-            .FirstOrDefaultAsync(x => x.Id == userId && x.Role == "Admin" && x.IsActive);
+        var admin = (await _context.Users.FromSqlInterpolated($"SELECT * FROM Users WHERE Id = {userId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault(x => x.Id == userId && x.Role == "Admin" && x.IsActive);
         if (admin == null) return Unauthorized();
         if (!admin.HospitalId.HasValue)
             return Conflict(new { message = "Create your clinic before renewing." });
@@ -1358,8 +1362,10 @@ public class SubscriptionController : ControllerBase
 
         var userId = GetCurrentUserId();
         await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var admin = await _context.Users.FromSqlInterpolated($"SELECT * FROM [Users] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {userId}").FirstOrDefaultAsync(x =>
-            x.Id == userId && x.Role == "Admin" && x.IsActive);
+        var admin = (await _context.Users.FromSqlInterpolated($"SELECT * FROM Users WHERE Id = {userId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault(x =>
+                x.Id == userId && x.Role == "Admin" && x.IsActive);
         if (admin == null) return Unauthorized();
         if (!admin.HospitalId.HasValue) return Conflict(new { message = "Clinic onboarding required." });
         var method = NormalizePaymentMethod(dto.PaymentMethod);
@@ -1471,9 +1477,10 @@ public class SubscriptionController : ControllerBase
         if (admin == null) return Unauthorized();
         if (!admin.HospitalId.HasValue) return Conflict(new { message = "Clinic onboarding required." });
         await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var purchase = await _context.SubscriptionPurchases
-            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {purchaseId}")
-            .FirstOrDefaultAsync(x => x.PurchaseType == "Upgrade" && x.AdminUserId == admin.Id && x.HospitalId == admin.HospitalId);
+        var purchase = (await _context.SubscriptionPurchases
+            .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault(x => x.PurchaseType == "Upgrade" && x.AdminUserId == admin.Id && x.HospitalId == admin.HospitalId);
         if (purchase == null) return NotFound(new { message = "Upgrade purchase not found." });
         if (purchase.ActivatedAt.HasValue)
             return Ok(new { message = "Upgrade already activated.", purchaseId, subscriptionActivated = true, alreadyProcessed = true });
@@ -1488,9 +1495,10 @@ public class SubscriptionController : ControllerBase
             });
         if (!purchase.OriginalSubscriptionId.HasValue)
             return Conflict(new { message = "Original subscription missing." });
-        var current = await _context.ClinicSubscriptions
-            .FromSqlInterpolated($"SELECT * FROM [ClinicSubscriptions] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {purchase.OriginalSubscriptionId.Value}")
-            .FirstOrDefaultAsync();
+        var current = (await _context.ClinicSubscriptions
+            .FromSqlInterpolated($"SELECT * FROM ClinicSubscriptions WHERE Id = {purchase.OriginalSubscriptionId.Value} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault();
         var now = DateTime.UtcNow;
         if (current == null || current.HospitalId != admin.HospitalId || current.Status != "Active" ||
             current.StartDate > now || current.EndDate <= now || current.SupersededAt.HasValue)
@@ -1620,14 +1628,15 @@ public class SubscriptionController : ControllerBase
             return Conflict(new { message = "Clinic onboarding is required." });
 
         // Lock this renewal purchase for the duration of the transaction.
-        // Without UPDLOCK, simultaneous activation requests can both read
+        // Without a row lock, simultaneous activation requests can both read
         // ActivatedAt == null before either one commits.
-        var purchase = await _context.SubscriptionPurchases
-            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {purchaseId}")
-            .Include(x => x.SubscriptionPlan)
-            .FirstOrDefaultAsync(x => x.AdminUserId == admin.Id &&
+        var purchase = (await _context.SubscriptionPurchases
+            .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE")
+            .ToListAsync())
+            .FirstOrDefault(x => x.AdminUserId == admin.Id &&
                 x.HospitalId == admin.HospitalId && x.AdminCreationStatus == "Created" && x.PurchaseType == "Renewal");
         if (purchase == null) return NotFound(new { message = "Renewal purchase not found." });
+        await _context.Entry(purchase).Reference(x => x.SubscriptionPlan).LoadAsync();
         if (purchase.PurchaseType != "Renewal")
             return Conflict(new { message = "Initial subscription purchases cannot be activated as renewals." });
         if (purchase.ActivatedAt.HasValue)

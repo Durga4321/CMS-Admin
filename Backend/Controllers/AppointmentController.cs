@@ -103,8 +103,6 @@ public class AppointmentController
         // Gateway payments must begin with an unpaid appointment and OP invoice.
         // Never trust a client-supplied Paid status or gateway transaction ID.
         var paymentMode = dto.PaymentMode?.Trim();
-        if (string.Equals(paymentMode, "Razorpay", StringComparison.OrdinalIgnoreCase))
-            return BadRequest(new { message = "Razorpay is no longer supported for new appointments." });
 
         if (string.Equals(paymentMode, "Cashfree", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(paymentMode, "Online", StringComparison.OrdinalIgnoreCase))

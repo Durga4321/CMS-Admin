@@ -81,7 +81,7 @@ public sealed class CmsWebhookReconciliationController
                     {
                         eventId,
                         status = result,
-                        message = "Razorpay payment verification did not succeed."
+                        message = "Cashfree payment verification did not succeed."
                     });
 
                 case "PurchaseNotFound":

@@ -346,14 +346,15 @@ public sealed class HospitalPaymentAllocationService
         // PAYMENTS - LOCK HOSPITAL PAYMENT ORDER
         // =================================================
 
-        var order = await _db.HospitalPaymentOrders
+        var order = (await _db.HospitalPaymentOrders
             .FromSqlInterpolated(
                 $@"SELECT *
-                   FROM [HospitalPaymentOrders]
-                   WITH (UPDLOCK, HOLDLOCK)
-                   WHERE [Id] = {orderId}
-                   AND [HospitalId] = {hospitalId}")
-            .SingleOrDefaultAsync(cancellationToken);
+                   FROM HospitalPaymentOrders
+                   WHERE Id = {orderId}
+                   AND HospitalId = {hospitalId}
+                   FOR UPDATE")
+            .ToListAsync(cancellationToken))
+            .SingleOrDefault();
 
         if (order == null)
             return false;
@@ -618,14 +619,15 @@ public sealed class HospitalPaymentAllocationService
         // its outstanding balance.
         // =================================================
 
-        var bill = await _db.Billings
+        var bill = (await _db.Billings
             .FromSqlInterpolated(
                 $@"SELECT *
-                   FROM [Billings]
-                   WITH (UPDLOCK, HOLDLOCK)
-                   WHERE [Id] = {order.BillingId}
-                   AND [HospitalId] = {hospitalId}")
-            .SingleOrDefaultAsync(cancellationToken);
+                   FROM Billings
+                   WHERE Id = {order.BillingId}
+                   AND HospitalId = {hospitalId}
+                   FOR UPDATE")
+            .ToListAsync(cancellationToken))
+            .SingleOrDefault();
 
         if (bill == null)
             return false;

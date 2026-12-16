@@ -186,12 +186,12 @@ public class AppointmentService : IAppointmentService
         await using var transaction = await _context.Database.BeginTransactionAsync(
             IsolationLevel.Serializable);
 
-        var lockedHospitalId = await _context.Hospitals
-            .FromSqlInterpolated($"SELECT * FROM [Hospitals] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {hospitalId}")
+        var lockedHospitalExists = (await _context.Hospitals
+            .FromSqlInterpolated($"SELECT * FROM Hospitals WHERE Id = {hospitalId} FOR UPDATE")
             .AsNoTracking()
-            .Select(x => x.Id)
-            .FirstOrDefaultAsync();
-        if (lockedHospitalId == 0)
+            .ToListAsync())
+            .Count > 0;
+        if (!lockedHospitalExists)
             throw new InvalidOperationException("Clinic not found.");
 
         // Resolve the merchant environment from persisted hospital settings.

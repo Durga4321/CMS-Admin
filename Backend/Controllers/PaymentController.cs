@@ -94,7 +94,7 @@ public class PaymentController : ControllerBase
 
             // This legacy endpoint has no gateway signature verification. It is
             // retained for cash confirmation only; online payments must use the
-            // hospital-scoped Razorpay order/verify/webhook endpoints.
+            // hospital-scoped Cashfree order/verify/webhook endpoints.
             if (!string.Equals(pendingPayment.PaymentMode, "Cash", StringComparison.OrdinalIgnoreCase))
                 return Conflict(new { message = "Client-submitted success is not accepted for online payments. Create and verify a hospital payment order instead." });
 

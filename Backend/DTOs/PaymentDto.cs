@@ -43,24 +43,6 @@ public sealed class VerifyHospitalPaymentDto
 
     [MaxLength(150)]
     public string? CashfreePaymentId { get; set; }
-
-    // =================================================
-    // TEMPORARY LEGACY COMPATIBILITY
-    //
-    // Remove these properties during final Razorpay
-    // dependency cleanup after checking all callers.
-    //
-    // Never use these fields for Cashfree verification.
-    // =================================================
-
-    [Obsolete("Legacy Razorpay field. Use CashfreeOrderId.")]
-    public string RazorpayOrderId { get; set; } = "";
-
-    [Obsolete("Legacy Razorpay field. Use CashfreePaymentId.")]
-    public string RazorpayPaymentId { get; set; } = "";
-
-    [Obsolete("Cashfree payments require server-side verification.")]
-    public string RazorpaySignature { get; set; } = "";
 }
 
 // =====================================================

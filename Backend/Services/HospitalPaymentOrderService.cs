@@ -86,9 +86,10 @@ public sealed class HospitalPaymentOrderService
             await using var billCreationTx = await _db.Database.BeginTransactionAsync(
                 IsolationLevel.Serializable, ct);
 
-            var lockedAppointment = await _db.Appointments
-                .FromSqlInterpolated($"SELECT * FROM [Appointments] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {appointmentId} AND [HospitalId] = {hospitalId}")
-                .SingleOrDefaultAsync(ct);
+            var lockedAppointment = (await _db.Appointments
+                .FromSqlInterpolated($"SELECT * FROM Appointments WHERE Id = {appointmentId} AND HospitalId = {hospitalId} FOR UPDATE")
+                .ToListAsync(ct))
+                .SingleOrDefault();
 
             if (lockedAppointment == null ||
                 lockedAppointment.PatientId != patientId ||
@@ -315,9 +316,10 @@ public sealed class HospitalPaymentOrderService
             await _db.Database.BeginTransactionAsync(
                 IsolationLevel.Serializable, ct))
         {
-            var currentBill = await _db.Billings
-                .FromSqlInterpolated($"SELECT * FROM [Billings] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {bill.Id} AND [HospitalId] = {hospitalId}")
-                .AsNoTracking().SingleOrDefaultAsync(ct);
+            var currentBill = (await _db.Billings
+                .FromSqlInterpolated($"SELECT * FROM Billings WHERE Id = {bill.Id} AND HospitalId = {hospitalId} FOR UPDATE")
+                .AsNoTracking().ToListAsync(ct))
+                .SingleOrDefault();
             if (currentBill == null || currentBill.PatientId != bill.PatientId ||
                 currentBill.BranchId != bill.BranchId || currentBill.TotalAmount != bill.TotalAmount ||
                 currentBill.Status is "Cancelled" or "Canceled" or "Voided")
@@ -853,10 +855,10 @@ public sealed class HospitalPaymentOrderService
         var minExpiry = DateTime.UtcNow.AddMinutes(1);
         var candidates = qr
             ? await _db.HospitalPaymentOrders
-                .FromSqlInterpolated($"SELECT * FROM [HospitalPaymentOrders] WITH (UPDLOCK, HOLDLOCK) WHERE [HospitalId] = {hospitalId} AND [BillingId] = {bill.Id} AND [Status] IN (N'Pending', N'QrInitiating', N'QrIssued', N'Expired', N'Failed')")
+                .FromSqlInterpolated($"SELECT * FROM HospitalPaymentOrders WHERE HospitalId = {hospitalId} AND BillingId = {bill.Id} AND Status IN ('Pending', 'QrInitiating', 'QrIssued', 'Expired', 'Failed') FOR UPDATE")
                 .ToListAsync(ct)
             : await _db.HospitalPaymentOrders
-                .FromSqlInterpolated($"SELECT * FROM [HospitalPaymentOrders] WITH (UPDLOCK, HOLDLOCK) WHERE [HospitalId] = {hospitalId} AND [BillingId] = {bill.Id} AND [Status] = N'Pending'")
+                .FromSqlInterpolated($"SELECT * FROM HospitalPaymentOrders WHERE HospitalId = {hospitalId} AND BillingId = {bill.Id} AND Status = 'Pending' FOR UPDATE")
                 .ToListAsync(ct);
 
         HospitalPaymentOrder? match = null;
@@ -1261,9 +1263,10 @@ public sealed class HospitalPaymentOrderService
         }
 
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        var current = await _db.HospitalPaymentOrders
-            .FromSqlInterpolated($"SELECT * FROM [HospitalPaymentOrders] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {orderSnapshot.Id} AND [HospitalId] = {hospitalId}")
-            .SingleOrDefaultAsync(ct);
+        var current = (await _db.HospitalPaymentOrders
+            .FromSqlInterpolated($"SELECT * FROM HospitalPaymentOrders WHERE Id = {orderSnapshot.Id} AND HospitalId = {hospitalId} FOR UPDATE")
+            .ToListAsync(ct))
+            .SingleOrDefault();
 
         if (current == null || current.BillingId != bill.Id ||
             current.BranchId != bill.BranchId || current.PatientId != bill.PatientId ||
@@ -1283,7 +1286,7 @@ public sealed class HospitalPaymentOrderService
             return new ConflictObjectResult(new { message = "Order state changed during cancellation. Reservation retained." });
 
         var linkedAttempts = await _db.PatientAppointmentPayments
-            .FromSqlInterpolated($"SELECT * FROM [PatientAppointmentPayments] WITH (UPDLOCK, HOLDLOCK) WHERE [HospitalLocalOrderId] = {current.LocalOrderId} AND [HospitalId] = {hospitalId} AND [BillingId] = {bill.Id}")
+            .FromSqlInterpolated($"SELECT * FROM PatientAppointmentPayments WHERE HospitalLocalOrderId = {current.LocalOrderId} AND HospitalId = {hospitalId} AND BillingId = {bill.Id} FOR UPDATE")
             .ToListAsync(ct);
 
         if (linkedAttempts.Any(x => x.GatewayPaymentVerified || x.AllocationCompleted || x.Status == "Captured"))

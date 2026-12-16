@@ -18,10 +18,12 @@ using System.Text;
 var builder = WebApplication.CreateBuilder(args);
 
 // ======================================================
-// RAZORPAY - PERSISTENT LOCAL WINDOWS DATA PROTECTION
+// PAYMENTS - PERSISTENT DATA PROTECTION KEY RING
 // ======================================================
 // Keep this key ring secure and backed up. Windows uses DPAPI; Linux
 // deployments persist the key ring in a private Docker volume.
+// Preserve the existing Data Protection application name discriminator so
+// already-encrypted Cashfree merchant credentials remain readable.
 var dataProtectionFolder = OperatingSystem.IsWindows()
     ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Adminclinic", "DataProtectionKeys")
     : Environment.GetEnvironmentVariable("DATA_PROTECTION_KEYS_PATH") ?? "/var/lib/adminclinic/dataprotection";
@@ -37,16 +39,22 @@ if (OperatingSystem.IsWindows())
     dataProtection.ProtectKeysWithDpapi();
 }
 
-builder.Services.AddScoped<RazorpayCredentialStore>();
+builder.Services.AddScoped<CashfreeCredentialStore>();
+builder.Services.AddScoped<CashfreeCredentialStoreService>();
 
 // ======================================================
 // 1. DATABASE CONFIGURATION
 // ======================================================
 
+var defaultConnectionString =
+    builder.Configuration.GetConnectionString("DefaultConnection");
+
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseMySql(
-        builder.Configuration.GetConnectionString("DefaultConnection"),
-        ServerVersion.AutoDetect(builder.Configuration.GetConnectionString("DefaultConnection"))
+        defaultConnectionString,
+        EF.IsDesignTime
+            ? new MySqlServerVersion(new Version(8, 0, 36))
+            : ServerVersion.AutoDetect(defaultConnectionString)
     )
 );
 
@@ -69,7 +77,7 @@ builder.Services.AddScoped<NotificationService>();
 builder.Services.AddHostedService<
     AuthDemo.Services.CmsWebhookRetryBackgroundService>();
 
-// PAYMENTS - Shared HTTP client factory for location lookups and Razorpay.
+// PAYMENTS - Shared HTTP client factory for location lookups and Cashfree.
 // Register once; all services use the same factory.
 builder.Services.AddHttpClient();
 // ======================================================
@@ -84,60 +92,50 @@ builder.Services.AddControllers()
 
 builder.Services.AddEndpointsApiExplorer();
 
-//======================================================
-//PAYMENTMERCHANT
-//======================================================
-builder.Services.AddScoped<
-    AuthDemo.Services.PaymentMerchantRouter>();
-builder.Services.AddScoped<AuthDemo.Services.HospitalRazorpayGatewayService>();
-// Shared hospital Razorpay order creation service.
+// ======================================================
+// PAYMENTS - CASHFREE GATEWAY & HOSPITAL BILLING SERVICES
+// ======================================================
+
+builder.Services.AddScoped<PaymentMerchantRouter>();
+builder.Services.AddScoped<HospitalCashfreeGatewayService>();
+builder.Services.AddScoped<CashfreeSettlementGatewayService>();
+builder.Services.AddScoped<ICashfreeSettlementSummaryProvider>(sp =>
+    sp.GetRequiredService<CashfreeSettlementGatewayService>());
+builder.Services.AddScoped<ICashfreeSettlementEvidenceProvider>(sp =>
+    sp.GetRequiredService<CashfreeSettlementGatewayService>());
+
+// Hospital Cashfree order, link, allocation, webhook, refund, dispute & chargeback services.
 builder.Services.AddScoped<HospitalPaymentOrderService>();
-// Read-only reconciliation of uncertain hospital Razorpay refunds.
+builder.Services.AddScoped<HospitalPaymentAllocationService>();
+builder.Services.AddScoped<HospitalPaymentLinkService>();
+builder.Services.AddScoped<HospitalPaymentWebhookService>();
+builder.Services.AddScoped<HospitalPaymentRefundService>();
 builder.Services.AddScoped<HospitalRefundReconciliationService>();
-// Change #19: Hospital settlement reconciliation (manual invocation only).
-// Do not enable automatic matching until gateway evidence is verified.
-// Shared database lock for manual and background settlement reconciliation.
+builder.Services.AddScoped<HospitalPaymentDisputeActionService>();
+builder.Services.AddScoped<HospitalPaymentDisputeService>();
+builder.Services.AddScoped<HospitalChargebackAdjustmentService>();
+builder.Services.AddScoped<HospitalChargebackReconciliationService>();
+
+// Hospital settlement & payment recovery reconciliation.
 builder.Services.AddScoped<HospitalSettlementReconciliationLockService>();
 builder.Services.AddScoped<HospitalSettlementReconciliationService>();
-// Change #19: opt-in background reconciliation; disabled unless explicitly configured.
 builder.Services.AddHostedService<HospitalSettlementReconciliationBackgroundService>();
-builder.Services.AddHostedService<AuthDemo.Services.RazorpaySettlementSyncBackgroundService>();
+builder.Services.AddHostedService<CashfreeSettlementSyncBackgroundService>();
 builder.Services.AddScoped<HospitalPaymentRecoveryService>();
 builder.Services.AddScoped<HospitalPaymentRecoveryLockService>();
 builder.Services.AddHostedService<HospitalReconciliationDiscoveryWorker>();
-builder.Services.AddScoped<HospitalPaymentAllocationService>();
 builder.Services.AddScoped<HospitalPaymentRecoveryExecutor>();
 
-
-
-
 // =====================================================
-// PAYMENTS - CMS OWNER RAZORPAY SERVICES
+// PAYMENTS - CMS OWNER CASHFREE SUBSCRIPTION SERVICES
 // =====================================================
 
-builder.Services.AddScoped<
-    AuthDemo.Services.CmsSubscriptionRazorpayService>();
-
-// =====================================================
-// PAYMENTS - CMS SUBSCRIPTION WEBHOOK VERIFICATION
-// =====================================================
-
-builder.Services.AddScoped<
-    AuthDemo.Services.CmsRazorpayWebhookVerifier>();
-
-// =====================================================
-// PAYMENTS - CMS RAZORPAY PAYMENT RECONCILIATION
-// =====================================================
-
-builder.Services.AddScoped<
-    CmsRazorpayPaymentReconciliationService>();
-
-// =====================================================
-// PAYMENTS - CMS WEBHOOK RECONCILIATION SERVICE
-// =====================================================
-
-builder.Services.AddScoped<
-    CmsRazorpayReconciliationService>();
+builder.Services.AddScoped<CmsSubscriptionCashfreeService>();
+builder.Services.AddScoped<CmsCashfreeWebhookVerifier>();
+builder.Services.AddScoped<CmsCashfreePaymentReconciliationService>();
+builder.Services.AddScoped<CmsCashfreeReconciliationService>();
+builder.Services.AddScoped<CmsSettlementReconciliationService>();
+builder.Services.AddScoped<CmsSubscriptionDisputeService>();
 
 // ======================================================
 // 4. CORS CONFIGURATION
@@ -218,13 +216,18 @@ builder.Services.AddSwaggerGen(options =>
 
 var jwtKey = builder.Configuration["Jwt:Key"];
 
-if (string.IsNullOrWhiteSpace(jwtKey) ||
-    Encoding.UTF8.GetByteCount(jwtKey) < 32)
+if (!EF.IsDesignTime &&
+    (string.IsNullOrWhiteSpace(jwtKey) ||
+     Encoding.UTF8.GetByteCount(jwtKey) < 32))
 {
     throw new InvalidOperationException(
         "Jwt:Key must contain at least 32 UTF-8 bytes."
     );
 }
+
+var effectiveJwtKey = !string.IsNullOrWhiteSpace(jwtKey)
+    ? jwtKey
+    : new string('0', 32);
 
 builder.Services
     .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
@@ -240,7 +243,7 @@ builder.Services
 
                 IssuerSigningKey =
                     new SymmetricSecurityKey(
-                        Encoding.UTF8.GetBytes(jwtKey)
+                        Encoding.UTF8.GetBytes(effectiveJwtKey)
                     ),
 
                 ValidateLifetime = true,

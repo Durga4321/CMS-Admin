@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -12,6 +13,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using MySqlConnector;
 
 namespace AuthDemo.Services;
 
@@ -224,30 +226,26 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
         }
     }
 
+    private const string LockResource = "Adminclinic:HospitalReconciliationDiscovery:v1";
+
     private async Task RunIterationAsync(CancellationToken ct)
     {
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
 
-        // A SQL Server session lease prevents overlapping worker iterations
-        // across application instances sharing the same database.
-        await db.Database.OpenConnectionAsync(ct);
-        var connection = db.Database.GetDbConnection();
+        var connectionString = db.Database.GetConnectionString();
+        if (string.IsNullOrWhiteSpace(connectionString))
+            throw new InvalidOperationException("MySQL connection string is missing.");
+
+        // A MySQL session-scoped advisory lock on a dedicated connection prevents
+        // overlapping worker iterations across application instances.
+        await using var lockConnection = new MySqlConnection(connectionString);
+        await lockConnection.OpenAsync(ct);
         var acquired = false;
         try
         {
-            await using (var command = connection.CreateCommand())
-            {
-                command.CommandText = @"
-DECLARE @result INT;
-EXEC @result = sp_getapplock
-    @Resource = N'Adminclinic:HospitalReconciliationDiscovery:v1',
-    @LockMode = N'Exclusive',
-    @LockOwner = N'Session',
-    @LockTimeout = 0;
-SELECT @result;";
-                acquired = Convert.ToInt32(await command.ExecuteScalarAsync(ct)) >= 0;
-            }
+            acquired = await MySqlAdvisoryLockHelper.TryAcquireAsync(
+                lockConnection, LockResource, timeoutSeconds: 0, cancellationToken: ct);
 
             if (!acquired)
             {
@@ -423,6 +421,11 @@ SELECT @result;";
                         continue;
                     }
 
+                    if (lockConnection.State != ConnectionState.Open)
+                    {
+                        _logger.LogWarning("Reconciliation discovery lease connection dropped; stopping batch.");
+                        break;
+                    }
                     try
                     {
                         await using var itemScope = _scopes.CreateAsyncScope();
@@ -465,19 +468,19 @@ SELECT @result;";
             {
                 try
                 {
-                    await using var release = connection.CreateCommand();
-                    release.CommandText = @"
-EXEC sp_releaseapplock
-    @Resource = N'Adminclinic:HospitalReconciliationDiscovery:v1',
-    @LockOwner = N'Session';";
-                    await release.ExecuteNonQueryAsync(CancellationToken.None);
+                    if (lockConnection.State != ConnectionState.Open ||
+                        !await MySqlAdvisoryLockHelper.TryReleaseAsync(lockConnection, LockResource))
+                    {
+                        _logger.LogWarning("Reconciliation discovery lock release incomplete; clearing pool.");
+                        await MySqlAdvisoryLockHelper.ClearPoolIfMySqlAsync(lockConnection);
+                    }
                 }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Failed to release reconciliation session lease.");
+                    await MySqlAdvisoryLockHelper.ClearPoolIfMySqlAsync(lockConnection);
                 }
             }
-            await db.Database.CloseConnectionAsync();
         }
 
         // Separate from discovery lease; stale attempts always require review.

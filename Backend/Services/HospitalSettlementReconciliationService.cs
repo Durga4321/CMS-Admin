@@ -310,11 +310,12 @@ public sealed class HospitalSettlementReconciliationService
         var now = DateTime.UtcNow;
         await using var tx = await _db.Database.BeginTransactionAsync(
             System.Data.IsolationLevel.Serializable, cancellationToken);
-        var current = await _db.HospitalGatewaySettlements
-            .FromSqlInterpolated($"SELECT * FROM [HospitalGatewaySettlements] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {settlementRecordId} AND [HospitalId] = {hospitalId}")
-            .SingleAsync(x => x.Id == settlementRecordId &&
+        var current = (await _db.HospitalGatewaySettlements
+            .FromSqlInterpolated($"SELECT * FROM HospitalGatewaySettlements WHERE Id = {settlementRecordId} AND HospitalId = {hospitalId} FOR UPDATE")
+            .ToListAsync(cancellationToken))
+            .Single(x => x.Id == settlementRecordId &&
                 x.HospitalId == hospitalId && x.Mode == settlement.Mode &&
-                x.SettlementId == settlement.SettlementId, cancellationToken);
+                x.SettlementId == settlement.SettlementId);
 
         await _db.Entry(current).ReloadAsync(cancellationToken);
 
