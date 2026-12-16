@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { resendPurchaseCredentials } from '../../../utils/paymentApi';
 import DataTable from "../../../components/superadmin/DataTable";
 import { fetchPendingAdminCreations, fetchPendingAdminCreation, createAdminFromPurchase, formatPurchasedModules } from "../../../utils/subscriptionFlow";
 import { useToast } from "../../../components/ToastProvider";
@@ -41,7 +42,7 @@ export default function PendingAdminCreations({ onCreated }) {
     try {
       await createAdminFromPurchase(selected.id);
       setSelected(null); toast.success("Admin created from paid purchase. Password setup OTP requested.");
-      await load(); await onCreated();
+      await load(); if (onCreated) await onCreated();
     } catch (failure) { setError(failure.message); }
     finally { setBusy(false); }
   };
@@ -52,6 +53,7 @@ export default function PendingAdminCreations({ onCreated }) {
     <div className="sa-subscription-table-scroll sa-pending-admin-table"><DataTable loading={loading} rows={rows} emptyMessage="No paid purchases awaiting Admin creation." columns={[
       { key: "name", label: "Customer", render: row => row.name ?? row.customerName ?? row.Name ?? "-" },
       { key: "email", label: "Email", render: row => row.email ?? row.Email ?? "-" },
+      { key: "mode", label: "Payment environment", render: row => row.mode || row.paymentMode || row.payment?.mode || 'Not returned' },
       { key: "modules", label: "Purchased modules", width: "260px", render: formatPurchasedModules },
       { key: "actions", label: "Action", render: row => <button type="button" className="sa-btn" disabled={busy || row.id == null} onClick={() => view(row)}>View</button> }
     ]} /></div>
@@ -60,6 +62,7 @@ export default function PendingAdminCreations({ onCreated }) {
         {Object.entries(selected.details || {}).map(([key, value]) => <div className="sa-form-field sa-pending-admin-detail" key={key}><label>{key}</label><div>{value == null ? "-" : typeof value === "object" ? JSON.stringify(value) : String(value)}</div></div>)}
       </div><div className="sa-page-actions sa-pending-admin-actions">
         <button type="button" className="sa-btn" disabled={busy} onClick={() => setSelected(null)}>Close</button>
+        <button type="button" className="sa-btn" disabled={busy} onClick={async () => { setBusy(true); setError(''); try { await resendPurchaseCredentials(selected.id); toast.success('Credential delivery requested. Delivery follows the payment environment safeguards.'); } catch (failure) { setError(failure.message); } finally { setBusy(false); } }}>Resend credentials</button>
         <button type="button" className="sa-btn sa-btn-primary" disabled={busy || !isAdminCreationEligible(selected.details)} onClick={create}>{busy ? "Creating..." : "Create Admin from paid purchase"}</button>
       </div>
     </div> : null}

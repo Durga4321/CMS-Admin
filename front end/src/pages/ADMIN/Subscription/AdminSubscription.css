@@ -136,3 +136,29 @@
   display: block !important;
   background: #f1f5f9 !important;
 }
+/* Keep renewal payment headings and values on matching tracks within the panel. */
+.admin-subscription-page .sa-subscription-table-section .sa-table-head,
+.admin-subscription-page .sa-subscription-table-section .sa-table-row {
+  width: 100% !important;
+  min-width: 0 !important;
+  grid-template-columns: 72px 85px minmax(155px, 1.3fr) 105px 155px minmax(180px, 1.4fr) 85px 95px 190px 115px !important;
+  column-gap: 8px !important;
+  padding-inline: 12px !important;
+  box-sizing: border-box !important;
+}
+
+.admin-subscription-page .sa-subscription-table-section .sa-table-head > *,
+.admin-subscription-page .sa-subscription-table-section .sa-table-cell {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  text-align: left !important;
+  white-space: nowrap !important;
+  overflow-wrap: normal !important;
+  word-break: normal !important;
+  min-width: 0 !important;
+}
+/* Hide static renewal guidance while retaining dynamic checkout notices. */
+.admin-subscription-page .sa-form-card:has(#purchase-type) > p:not(.sa-state) {
+  display: none !important;
+}

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import DatePickerField from "../../components/DatePickerField";
+import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
 
 import "./ReportsTheme.css";
 import "./RevenueReport.css";
@@ -388,14 +389,7 @@ function RevenueReport() {
       localStorage.getItem("hospitalAddress") ||
       "";
     const branding = getClinicInvoiceBranding({ clinicId: storedHospitalId, clinicName });
-    const generatedAt = new Date().toLocaleString("en-IN", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-    });
+    const generatedAt = formatUtcDateTimeIST(new Date());
 
     const printWindow = window.open("", "_blank", "width=1120,height=780");
     if (!printWindow) return;

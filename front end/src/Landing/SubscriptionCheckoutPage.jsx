@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   Clock3,
   HeartPulse,
-  RefreshCw,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
@@ -15,19 +14,40 @@ import {
   fetchSubscriptionPaymentMethods,
   fetchSubscriptionPaymentStatus,
   fetchSubscriptionPlans,
-  fetchMySubscription,
   hasVerifiedAdminSession,
+  fetchAdminSubscriptionAccount,
+  fetchSubscriptionHistory,
+  fetchMySubscription,
+  rememberSubscriptionPlan,
+  SUBSCRIPTION_RETURN_PATH_KEY,
   getSubscriptionPurchaseId,
   initiateSubscriptionPayment,
+  resumeSubscriptionPayment,
 } from "../utils/subscriptionFlow";
-import { fetchCurrentAdminProfile } from "../utils/adminAuthSession";
 import { formatIndianCurrency } from "../utils/format";
 import "./LandingPage.css";
+import AdminRegistration from '../components/payments/AdminRegistration';
 
 const getPaymentOutcome = (response) => {
   const statuses = [
     response?.paymentStatus,
     response?.PaymentStatus,
+    response?.paymentLifecycleStatus,
+    response?.PaymentLifecycleStatus,
+    response?.lifecycleStatus,
+    response?.LifecycleStatus,
+    response?.gatewayPaymentStatus,
+    response?.GatewayPaymentStatus,
+    response?.paymentState,
+    response?.PaymentState,
+    response?.gatewayStatus,
+    response?.GatewayStatus,
+    response?.activationStatus,
+    response?.ActivationStatus,
+    response?.activationState,
+    response?.ActivationState,
+    response?.subscriptionStatus,
+    response?.SubscriptionStatus,
     response?.purchaseStatus,
     response?.PurchaseStatus,
     response?.status,
@@ -44,6 +64,22 @@ const getPaymentOutcome = (response) => {
     response?.Payment?.PaymentStatus,
     response?.data?.paymentStatus,
     response?.data?.PaymentStatus,
+    response?.data?.paymentLifecycleStatus,
+    response?.data?.PaymentLifecycleStatus,
+    response?.data?.lifecycleStatus,
+    response?.data?.LifecycleStatus,
+    response?.data?.gatewayPaymentStatus,
+    response?.data?.GatewayPaymentStatus,
+    response?.data?.paymentState,
+    response?.data?.PaymentState,
+    response?.data?.gatewayStatus,
+    response?.data?.GatewayStatus,
+    response?.data?.activationStatus,
+    response?.data?.ActivationStatus,
+    response?.data?.activationState,
+    response?.data?.ActivationState,
+    response?.data?.subscriptionStatus,
+    response?.data?.SubscriptionStatus,
     response?.data?.purchaseStatus,
     response?.data?.PurchaseStatus,
     response?.data?.purchase?.paymentStatus,
@@ -61,7 +97,8 @@ const getPaymentOutcome = (response) => {
     response?.data?.Message,
   ].filter(Boolean).map((value) => String(value).trim().toLowerCase());
   const pendingPayment = [...normalized, ...messages].some((value) =>
-    /\b(payment|transaction)\b.*\b(pending|initiated|processing)\b/.test(value)
+    /\b(payment|transaction|activation)\b.*\b(pending|initiated|processing|awaiting)\b/.test(value) ||
+    /\b(pending|initiated|processing|awaiting payment|requires action)\b/.test(value)
   );
   const rejectedStatus = normalized.some((value) =>
     ["rejected", "failed", "failure", "declined", "cancelled", "canceled"].includes(value)
@@ -72,7 +109,7 @@ const getPaymentOutcome = (response) => {
   if (rejectedStatus || rejectedMessage || response?.isApproved === false || response?.IsApproved === false) return "rejected";
   if (
     normalized.some((value) =>
-      ["approved", "success", "successful", "succeeded", "paid", "completed", "verified"].includes(value)
+      ["approved", "success", "successful", "succeeded", "paid", "completed", "verified", "active", "activated"].includes(value)
     ) ||
     response?.isApproved === true ||
     response?.IsApproved === true
@@ -85,6 +122,22 @@ const getPaymentOutcome = (response) => {
 const getPaymentMessage = (response, fallback) =>
   response?.message || response?.Message || response?.data?.message || response?.data?.Message || fallback;
 
+const readHistoryValue = (record, ...keys) => {
+  for (const key of keys) {
+    const value = key.split(".").reduce((current, part) => current?.[part], record);
+    if (value !== undefined && value !== null && String(value).trim() !== "") return value;
+  }
+  return "";
+};
+
+const getPendingInitialPurchase = (records) => (Array.isArray(records) ? records : []).find((record) => {
+  const type = String(readHistoryValue(record, "purchaseType", "PurchaseType", "type", "Type", "purchaseKind", "kind", "purchase.purchaseType", "purchase.type")).toLowerCase();
+  if (/renew|upgrade/.test(type) || record.isRenewal || record.IsRenewal || record.isUpgrade || record.IsUpgrade || record.purchase?.isRenewal || record.purchase?.IsRenewal || record.purchase?.isUpgrade || record.purchase?.IsUpgrade) return false;
+  const paymentStatus = String(readHistoryValue(record, "paymentStatus", "PaymentStatus", "paymentLifecycleStatus", "PaymentLifecycleStatus", "lifecycleStatus", "LifecycleStatus", "payment.status", "Payment.Status", "purchase.paymentStatus", "purchase.status")).toLowerCase().replace(/[_-]+/g, " ");
+  const purchaseStatus = String(readHistoryValue(record, "status", "Status", "purchaseStatus", "PurchaseStatus", "activationStatus", "ActivationStatus", "purchase.status", "purchase.activationStatus")).toLowerCase().replace(/[_-]+/g, " ");
+  return [paymentStatus, purchaseStatus].some((status) => ["pending", "initiated", "processing", "created", "unpaid", "awaiting payment", "requires action", "action required"].some((item) => status.includes(item))) && Boolean(getSubscriptionPurchaseId(record));
+});
+
 export default function SubscriptionCheckoutPage() {
   const { planId } = useParams();
   const navigate = useNavigate();
@@ -94,65 +147,77 @@ export default function SubscriptionCheckoutPage() {
   const [loading, setLoading] = useState(true);
   const [paymentMethods, setPaymentMethods] = useState([]);
   const [gatewayConfigured, setGatewayConfigured] = useState(false);
-  const [merchantSetupOpen, setMerchantSetupOpen] = useState(false);
-  const [checkingPaymentConfiguration, setCheckingPaymentConfiguration] = useState(false);
-  const [adminRole, setAdminRole] = useState("");
   const [paymentMethodsError, setPaymentMethodsError] = useState("");
-  const [details, setDetails] = useState({
-    name: "",
-    email: "",
-    phone: "",
-  });
+  const [account, setAccount] = useState(null);
+  const [accountLoading, setAccountLoading] = useState(true);
+  const [accountError, setAccountError] = useState("");
+  const submitLock = useRef(false);
   const [paymentMethod, setPaymentMethod] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const [purchaseId, setPurchaseId] = useState("");
+  const [resumingPayment, setResumingPayment] = useState(false);
   const [paymentOutcome, setPaymentOutcome] = useState(null);
   const [checkingPaymentStatus, setCheckingPaymentStatus] = useState(false);
-  const [subscriptionActive, setSubscriptionActive] = useState(false);
-  const paymentSubmitLock = useRef(false);
-  const configurationRetryLock = useRef(false);
 
   useEffect(() => {
     let active = true;
-    const readSessionValue = (key) => sessionStorage.getItem(key) || localStorage.getItem(key) || "";
     if (!hasVerifiedAdminSession()) {
-      navigate("/login", { replace: true, state: { returnTo: window.location.pathname } });
-      return () => { active = false; };
+      setAccountLoading(false);
+      return undefined;
     }
+    fetchAdminSubscriptionAccount().then(value => {
+      if (!active) return;
+      if (!localStorage.getItem("hospitalId")) {
+        sessionStorage.removeItem(SUBSCRIPTION_RETURN_PATH_KEY);
+        sessionStorage.removeItem("cmsSelectedSubscriptionPlan");
+        navigate("/clinic/setup", { replace: true });
+        return;
+      }
+      setAccount(value);
+    }).catch(failure => {
+      if (active) setAccountError(failure.message || "Unable to verify your Admin session. Sign in again to continue.");
+    }).finally(() => { if (active) setAccountLoading(false); });
+    return () => { active = false; };
+  }, [navigate]);
 
-    Promise.all([fetchCurrentAdminProfile(), fetchSubscriptionPlans(), fetchSubscriptionPaymentMethods()])
-      .then(([profile, items, paymentOptions]) => {
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setPaymentMethodsError("");
+    const historyRequest = hasVerifiedAdminSession() ? fetchSubscriptionHistory() : Promise.resolve([]);
+    Promise.all([fetchSubscriptionPlans(), fetchSubscriptionPaymentMethods(), historyRequest])
+      .then(([items, paymentOptions, history]) => {
         if (!active) return;
-        const clinicId = profile.hospitalId || profile.HospitalId || profile.clinicId || profile.ClinicId || readSessionValue("hospitalId") || readSessionValue("clinicId");
-        if (!clinicId) {
-          navigate("/clinic/setup", { replace: true });
-          return;
-        }
-        const name = profile.name ?? profile.fullName ?? profile.adminName ?? profile.Name ?? readSessionValue("adminName");
-        const email = profile.email ?? profile.adminEmail ?? profile.Email ?? readSessionValue("adminEmail");
-        setAdminRole(String(profile.role ?? profile.Role ?? readSessionValue("adminRole") ?? readSessionValue("userRole") ?? ""));
-        const phone = profile.mobileNumber ?? profile.phoneNumber ?? profile.phone ?? profile.MobileNumber ?? readSessionValue("mobileNumber");
-        setDetails((current) => ({ name: name || current.name, email: email || current.email, phone: phone || current.phone }));
         const activePlans = items.filter((item) => item.isActive);
         const selected = activePlans.find((item) => String(item.id) === String(planId));
         setPlans(activePlans);
         setPlan(selected);
+        if (selected) rememberSubscriptionPlan(selected);
         setPaymentMethods(paymentOptions.methods);
         setGatewayConfigured(paymentOptions.gatewayConfigured);
         setPaymentMethod((current) =>
-          paymentOptions.methods.some((method) => method.code === current && method.enabled)
+          paymentOptions.methods.some((method) => method.code === current)
             ? current
-            : paymentOptions.methods.find((method) => method.enabled)?.code || ""
+            : paymentOptions.methods[0]?.code || ""
         );
+        const pending = getPendingInitialPurchase(history);
+        if (pending) {
+          const pendingId = getSubscriptionPurchaseId(pending);
+          setPurchaseId(pendingId);
+          setPaymentOutcome({ status: "pending", message: "An existing subscription purchase is awaiting payment. Resume it to continue without creating a duplicate." });
+          const pendingPlanId = readHistoryValue(pending, "subscriptionPlanId", "SubscriptionPlanId", "planId", "PlanId", "purchase.subscriptionPlanId", "purchase.planId");
+          const matchingPlan = activePlans.find((item) => String(item.id) === String(pendingPlanId));
+          if (matchingPlan) setPlan(matchingPlan);
+        }
       })
       .catch((failure) => {
         if (!active) return;
         setPlans([]);
         setPlan(null);
         setPaymentMethods([]);
-        setPaymentMethodsError(failure.message || "Unable to load the signed-in Admin, plans, and payment methods.");
+        setPaymentMethodsError(failure.message || "Unable to load current plans and payment methods.");
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -161,26 +226,7 @@ export default function SubscriptionCheckoutPage() {
     return () => {
       active = false;
     };
-  }, [planId, navigate]);
-
-  useEffect(() => {
-    const refreshAvailability = () => {
-      if (document.visibilityState !== "visible") return;
-      fetchSubscriptionPaymentMethods().then((configuration) => {
-        setPaymentMethods(configuration.methods);
-        setGatewayConfigured(configuration.gatewayConfigured);
-        setPaymentMethod((current) => configuration.methods.some((method) => method.code === current && method.enabled)
-          ? current
-          : configuration.methods.find((method) => method.enabled)?.code || "");
-      }).catch(() => {});
-    };
-    window.addEventListener("focus", refreshAvailability);
-    document.addEventListener("visibilitychange", refreshAvailability);
-    return () => {
-      window.removeEventListener("focus", refreshAvailability);
-      document.removeEventListener("visibilitychange", refreshAvailability);
-    };
-  }, []);
+  }, [planId]);
 
   const accessVariants = useMemo(() => {
     if (!plan) return { without: null, with: null };
@@ -206,55 +252,51 @@ export default function SubscriptionCheckoutPage() {
     if (!selected) return;
     setPlan(selected);
     setConfirmed(false);
-    sessionStorage.setItem(
-      "cmsSelectedSubscriptionPlan",
-      JSON.stringify(selected)
-    );
+    rememberSubscriptionPlan(selected);
+    navigate(`/subscribe/${encodeURIComponent(selected.id)}`, { replace: true });
+  };
+
+  const continueToDashboardIfActivated = async () => {
+    try {
+      const subscription = await fetchMySubscription();
+      if (String(subscription?.status || "").trim().toLowerCase() !== "active") return false;
+      sessionStorage.removeItem(SUBSCRIPTION_RETURN_PATH_KEY);
+      navigate("/dashboard", { replace: true });
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const submit = async (event) => {
     event.preventDefault();
-    if (paymentSubmitLock.current) return;
-    if (!hasVerifiedAdminSession()) {
+    if (submitLock.current) return;
+    if (!account || !hasVerifiedAdminSession()) {
       setSubmitError("Sign in with a verified Admin account before starting subscription checkout.");
       return;
     }
-    paymentSubmitLock.current = true;
+    if (!plan || !confirmed || !paymentMethod || !paymentMethods.some(method => method.code === paymentMethod)) {
+      setSubmitError("Select an available payment method and confirm your plan before continuing.");
+      return;
+    }
+    if (!gatewayConfigured) {
+      setSubmitError("Online payment is currently unavailable. Please contact the platform administrator.");
+      return;
+    }
+    submitLock.current = true;
     setSubmitting(true);
     setSubmitError("");
-    setPaymentMethodsError("");
     const request = {
       plan,
       includesLab: Boolean(plan.includesLab),
-      customer: details,
+      customer: { name: account.name, email: account.email, phone: account.mobileNumber },
       paymentMethod,
       paymentConfirmed: confirmed,
     };
     let activePurchaseId = purchaseId;
     try {
-      setCheckingPaymentConfiguration(true);
-      const latestConfiguration = await fetchSubscriptionPaymentMethods();
-      setPaymentMethods(latestConfiguration.methods);
-      setGatewayConfigured(latestConfiguration.gatewayConfigured);
-      setPaymentMethod((current) => latestConfiguration.methods.some((method) => method.code === current && method.enabled)
-        ? current
-        : latestConfiguration.methods.find((method) => method.enabled)?.code || "");
-      setCheckingPaymentConfiguration(false);
-      if (!latestConfiguration.gatewayConfigured) {
-        setMerchantSetupOpen(true);
-        return;
-      }
-      if (!latestConfiguration.methods.some((method) => method.code === paymentMethod && method.enabled)) {
-        setSubmitError(latestConfiguration.methods.some((method) => method.enabled)
-          ? "Payment options were updated. Select an available payment method and try again."
-          : "No payment methods are currently available. Please contact the CMS Owner.");
-        return;
-      }
       if (!activePurchaseId) {
         const purchase = await createSubscriptionCheckout({
-          name: details.name,
-          email: details.email,
-          mobileNumber: details.phone,
           subscriptionPlanId: plan.id,
           paymentMethod,
         });
@@ -269,34 +311,22 @@ export default function SubscriptionCheckoutPage() {
         status: getPaymentOutcome(payment),
         message: getPaymentMessage(payment, "The payment service returned no status details."),
       };
+      let latestOutcome = initiatedOutcome;
       setPaymentOutcome(initiatedOutcome);
       try {
         const status = await fetchSubscriptionPaymentStatus(activePurchaseId);
         const statusOutcome = getPaymentOutcome(status);
-        const confirmedOutcome = statusOutcome === "unknown" ? initiatedOutcome.status : statusOutcome;
-        setPaymentOutcome({
-          status: confirmedOutcome,
+        latestOutcome = {
+          status: statusOutcome === "unknown" ? initiatedOutcome.status : statusOutcome,
           message: getPaymentMessage(status, initiatedOutcome.message),
-        });
-        if (confirmedOutcome === "approved") {
-          try {
-            const currentSubscription = await fetchMySubscription();
-            const activeSubscription = String(currentSubscription?.status || "").trim().toLowerCase() === "active" && currentSubscription?.includesCms === true;
-            setSubscriptionActive(activeSubscription);
-            if (activeSubscription) {
-              window.dispatchEvent(new Event("cms:subscription-updated"));
-              navigate("/dashboard", { replace: true });
-            }
-            else setPaymentOutcome((current) => ({ ...current, activationPending: true }));
-          } catch {
-            setPaymentOutcome((current) => ({ ...current, activationPending: true }));
-          }
-        }
+        };
+        setPaymentOutcome(latestOutcome);
       } catch (statusFailure) {
-        setPaymentOutcome({
+        latestOutcome = {
           ...initiatedOutcome,
           statusCheckError: statusFailure.message || "Unable to confirm the payment status.",
-        });
+        };
+        setPaymentOutcome(latestOutcome);
       }
       sessionStorage.setItem(
         "cmsSelectedSubscriptionPlan",
@@ -306,6 +336,7 @@ export default function SubscriptionCheckoutPage() {
         "cmsSubscriptionRequest",
         JSON.stringify(request)
       );
+      if (latestOutcome.status === "approved") await continueToDashboardIfActivated();
     } catch (failure) {
       const rejected = getPaymentOutcome(failure.payload) === "rejected" || failure.status === 402;
       if (activePurchaseId && rejected) {
@@ -317,30 +348,8 @@ export default function SubscriptionCheckoutPage() {
         setSubmitError(failure.message || "Unable to submit the subscription request.");
       }
     } finally {
-      setCheckingPaymentConfiguration(false);
+      submitLock.current = false;
       setSubmitting(false);
-      paymentSubmitLock.current = false;
-    }
-  };
-  const retryPaymentConfiguration = async () => {
-    if (configurationRetryLock.current) return;
-    configurationRetryLock.current = true;
-    setCheckingPaymentConfiguration(true);
-    setPaymentMethodsError("");
-    try {
-      const latestConfiguration = await fetchSubscriptionPaymentMethods();
-      setPaymentMethods(latestConfiguration.methods);
-      setGatewayConfigured(latestConfiguration.gatewayConfigured);
-      setPaymentMethod((current) => latestConfiguration.methods.some((method) => method.code === current && method.enabled)
-        ? current
-        : latestConfiguration.methods.find((method) => method.enabled)?.code || "");
-      if (latestConfiguration.gatewayConfigured) setMerchantSetupOpen(false);
-      else setPaymentMethodsError("Razorpay merchant setup is still required before payment can proceed.");
-    } catch (failure) {
-      setPaymentMethodsError(failure.message || "Unable to refresh payment configuration. Please retry.");
-    } finally {
-      setCheckingPaymentConfiguration(false);
-      configurationRetryLock.current = false;
     }
   };
   const checkPaymentStatus = async () => {
@@ -348,21 +357,12 @@ export default function SubscriptionCheckoutPage() {
     setCheckingPaymentStatus(true);
     try {
       const status = await fetchSubscriptionPaymentStatus(purchaseId);
-      const statusOutcome = getPaymentOutcome(status);
-      setPaymentOutcome({
-        status: statusOutcome,
+      const outcome = {
+        status: getPaymentOutcome(status),
         message: getPaymentMessage(status, "The payment service returned no status details."),
-      });
-      if (statusOutcome === "approved") {
-        const currentSubscription = await fetchMySubscription().catch(() => null);
-        const activeSubscription = String(currentSubscription?.status || "").trim().toLowerCase() === "active" && currentSubscription?.includesCms === true;
-        setSubscriptionActive(activeSubscription);
-        if (activeSubscription) {
-          window.dispatchEvent(new Event("cms:subscription-updated"));
-          navigate("/dashboard", { replace: true });
-        }
-        else setPaymentOutcome((current) => ({ ...current, activationPending: true }));
-      }
+      };
+      setPaymentOutcome(outcome);
+      if (outcome.status === "approved") await continueToDashboardIfActivated();
     } catch (failure) {
       setPaymentOutcome((current) => ({
         ...current,
@@ -372,8 +372,30 @@ export default function SubscriptionCheckoutPage() {
       setCheckingPaymentStatus(false);
     }
   };
-  const continueAfterApproval = () => {
-    navigate(subscriptionActive ? "/dashboard" : "/subscription", { replace: true });
+  const resumeExistingPayment = async () => {
+    if (!purchaseId || resumingPayment) return;
+    setResumingPayment(true);
+    setSubmitError("");
+    try {
+      const resumed = await resumeSubscriptionPayment(purchaseId);
+      let latest = resumed;
+      try {
+        const status = await fetchSubscriptionPaymentStatus(purchaseId);
+        if (getPaymentOutcome(status) !== "unknown") latest = status;
+      } catch { /* Preserve the verified resume response if status refresh is unavailable. */ }
+      const outcome = { status: getPaymentOutcome(latest), message: getPaymentMessage(latest, "Payment status refreshed.") };
+      setPaymentOutcome(outcome);
+      if (outcome.status === "approved") await continueToDashboardIfActivated();
+    } catch (failure) {
+      setSubmitError(failure.message || "Unable to resume this subscription payment.");
+    } finally {
+      setResumingPayment(false);
+    }
+  };
+  const continueAfterApproval = async () => {
+    if (await continueToDashboardIfActivated()) return;
+    sessionStorage.removeItem(SUBSCRIPTION_RETURN_PATH_KEY);
+    navigate("/subscription");
   };
 
   return (
@@ -401,9 +423,12 @@ export default function SubscriptionCheckoutPage() {
         </div>
       ) : (
         <section className="subscription-form-page">
-          {!hasVerifiedAdminSession() ? (
+          {accountLoading ? <div className="landing-plan-state" role="status">Checking your Admin account...</div> : null}
+          {!accountLoading && !account && !hasVerifiedAdminSession() ? <AdminRegistration returnTo={`/subscribe/${plan.id}`} /> : null}
+          {!accountLoading && !account ? (
             <div className="landing-payment-error" role="status">
-              Subscription checkout requires a verified Admin account. <Link to="/login">Sign in as Admin</Link>, then return to this plan.
+              {accountError || "Already registered and verified? Sign in to purchase this plan using your saved account details."}{" "}
+              <Link to="/login" state={{ from: `/subscribe/${plan.id}` }}>Sign in to purchase this plan</Link>
             </div>
           ) : null}
           <div className="landing-checkout">
@@ -414,7 +439,7 @@ export default function SubscriptionCheckoutPage() {
                 {plan.durationMonths === 1 ? "month" : "months"}
               </h3>
               <strong>{formatIndianCurrency(plan.price)}</strong>
-              <p>{plan.name}</p><p>Branches: {plan.maxBranches ?? "Not specified"} ? Appointments/day: {plan.dailyAppointmentLimit ?? "Not specified"}</p><ul>{plan.benefits.map(benefit => <li key={benefit}>{benefit}</li>)}</ul>
+              <p>{plan.name}</p><p>Branches: {plan.maxBranches ?? "Not specified"} · Appointments/day: {plan.dailyAppointmentLimit ?? "Not specified"}</p><ul>{plan.benefits.map(benefit => <li key={benefit}>{benefit}</li>)}</ul>
               <p className="landing-lab-summary">
                 {plan.includesLab ? "With Lab" : "Without Lab"}
               </p>
@@ -439,12 +464,13 @@ export default function SubscriptionCheckoutPage() {
                         : "Payment Status Unconfirmed"}
                 </h2>
                 <p>{paymentOutcome.message}</p>
+                {submitError ? <p className="landing-payment-error" role="alert">{submitError}</p> : null}
                 {paymentOutcome.statusCheckError ? <p className="landing-payment-error" role="alert">Payment initiation was recorded, but the payment status could not be confirmed: {paymentOutcome.statusCheckError}</p> : null}
                 {paymentOutcome.status === "approved" ? (
                   <>
-                    <p className="landing-payment-result-note">Purchase ID: {purchaseId}. {paymentOutcome.activationPending ? "Payment is verified and the subscription is awaiting activation. Refresh the subscription page to check access." : subscriptionActive ? "Your subscription is active." : "Checking subscription activation."}</p>
+                    <p className="landing-payment-result-note">Purchase ID: {purchaseId}. Payment is confirmed for your Admin account. Subscription activation is being checked before dashboard access.</p>
                     <button type="button" onClick={continueAfterApproval}>
-                      {subscriptionActive ? "Continue to clinic" : "Check subscription"} <ArrowRight size={17} />
+                      View my subscription <ArrowRight size={17} />
                     </button>
                   </>
                 ) : paymentOutcome.status === "rejected" ? (
@@ -454,15 +480,18 @@ export default function SubscriptionCheckoutPage() {
                 ) : (
                   <>
                     <p className="landing-payment-result-note">Purchase ID: {purchaseId}. Do not create another checkout; check this purchase status before retrying.</p>
+                    <button type="button" onClick={resumeExistingPayment} disabled={resumingPayment || checkingPaymentStatus}>
+                      {resumingPayment ? "Resuming payment..." : "Resume payment"}
+                    </button>
                     <button type="button" onClick={checkPaymentStatus} disabled={checkingPaymentStatus}>
                       {checkingPaymentStatus ? "Checking status..." : "Check payment status"}
                     </button>
                   </>
                 )}
               </section>
-            ) : (
+            ) : account ? (
             <form className="landing-checkout-form" onSubmit={submit}>
-              <fieldset className="landing-lab-options">
+              <fieldset className="landing-lab-options" disabled={submitting || Boolean(purchaseId)}>
                 <legend>
                   <span>Choose {accessModule === "lab" ? "lab" : "pharmacy"} access</span>
                   <label className="landing-access-module-select">
@@ -513,69 +542,34 @@ export default function SubscriptionCheckoutPage() {
                 ))}
               </fieldset>
 
-              <h3>Basic details</h3>
-              <div className="landing-checkout-fields">
-                <label>
-                  Full name
-                  <input
-                    required
-                    autoComplete="name"
-                    value={details.name}
-                    onChange={(event) =>
-                      setDetails({ ...details, name: event.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  Email address
-                  <input
-                    required
-                    type="email"
-                    autoComplete="email"
-                    maxLength={254}
-                    value={details.email}
-                    onChange={(event) =>
-                      setDetails({ ...details, email: event.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  Phone number
-                  <input
-                    required
-                    type="tel"
-                    inputMode="numeric"
-                    pattern="^(?!([0-9])\\1{9})[6-9][0-9]{9}$"
-                    autoComplete="tel"
-                    maxLength={10}
-                    title="Enter a valid 10-digit Indian mobile number starting with 6-9."
-                    value={details.phone}
-                    onChange={(event) =>
-                      setDetails({ ...details, phone: event.target.value })
-                    }
-                  />
-                </label>
-              </div>
+              <section className="landing-checkout-account" aria-label="Purchasing Admin account">
+                <h3>Purchasing with your Admin account</h3>
+                <p>Your registered account details are used automatically.</p>
+                <dl>
+                  {account.name && <><dt>Name</dt><dd>{account.name}</dd></>}
+                  <dt>Email</dt><dd>{account.email}</dd>
+                  {account.mobileNumber && <><dt>Mobile number</dt><dd>{account.mobileNumber}</dd></>}
+                </dl>
+              </section>
 
-              <fieldset className="landing-payment-methods" disabled={submitting}>
+              <fieldset className="landing-payment-methods" disabled={!gatewayConfigured || !paymentMethods.length || submitting || Boolean(purchaseId)}>
                 <legend>Payment option</legend>
                 {paymentMethods.map((method) => (
-                  <label key={method.code} className={gatewayConfigured && !method.enabled ? "is-unavailable" : ""}>
+                  <label key={method.code}>
                     <input
                       type="radio"
                       name="paymentMethod"
                       value={method.code}
                       checked={paymentMethod === method.code}
-                      disabled={submitting || (gatewayConfigured && !method.enabled)}
                       onChange={(event) =>
                         setPaymentMethod(event.target.value)
                       }
                     />
-                    <span>{method.name}{!gatewayConfigured ? " (Setup required)" : !method.enabled ? " (Unavailable)" : ""}</span>
+                    <span>{method.name}</span>
                   </label>
                 ))}
               </fieldset>
-              {!gatewayConfigured ? <p className="landing-payment-note">Payment options are shown but unavailable until CMS Razorpay merchant setup is complete.</p> : null}
+              {!gatewayConfigured || !paymentMethods.length ? <p className="landing-payment-error" role="status">Online payment is currently unavailable. Please contact the platform administrator to enable subscription payments.</p> : null}
               {paymentMethodsError ? <div className="landing-payment-error" role="alert">{paymentMethodsError}</div> : null}
 
               <label className="landing-payment-confirm">
@@ -600,46 +594,21 @@ export default function SubscriptionCheckoutPage() {
               <button
                 className="landing-pay-button"
                 type="submit"
-                disabled={!hasVerifiedAdminSession() || !plan || !details.name.trim() || !details.email.trim() || !details.phone.trim() || !confirmed || submitting}
+                disabled={!account || !confirmed || submitting || !gatewayConfigured || !paymentMethod || !paymentMethods.length}
               >
-                {checkingPaymentConfiguration
-                  ? "Checking payment setup..."
-                  : submitting
+                {submitting
                   ? "Initiating payment..."
                   : "Initiate Payment"}{" "}
                 <ArrowRight size={17} />
               </button>
               <small className="landing-payment-note">
-                <ShieldCheck size={14} /> Your selection will continue through
-                the existing subscription flow.
+                <ShieldCheck size={14} /> Your subscription will be linked to your signed-in Admin account.
               </small>
             </form>
-            )}
+            ) : <section className="landing-checkout-form"><h3>{accountLoading ? "Checking your account" : "Sign in to continue"}</h3><p>Your selected plan will be ready after sign-in. Your registered account details will be used automatically.</p></section>}
           </div>
         </section>
       )}
-      {merchantSetupOpen ? (
-        <div className="landing-merchant-modal-backdrop" role="presentation">
-          <section className="landing-merchant-modal" role="dialog" aria-modal="true" aria-labelledby="merchant-setup-title">
-            <h2 id="merchant-setup-title">CMS Razorpay merchant setup is required before payment can proceed.</h2>
-            {/(super\s*admin|superadmin|cms\s*owner|cmsowner)/i.test(adminRole) ? (
-              <p>Configure the CMS Razorpay merchant details in the authorized settings page, then retry.</p>
-            ) : (
-              <p>Please contact the CMS Owner to configure subscription payments.</p>
-            )}
-            {/(super\s*admin|superadmin|cms\s*owner|cmsowner)/i.test(adminRole) ? (
-              <Link to="/superadmin/settings" className="landing-merchant-settings-link">Open merchant settings</Link>
-            ) : null}
-            {paymentMethodsError ? <p className="landing-payment-error" role="alert">{paymentMethodsError}</p> : null}
-            <div className="landing-merchant-modal-actions">
-              <button type="button" onClick={retryPaymentConfiguration} disabled={checkingPaymentConfiguration}>
-                <RefreshCw size={16} /> {checkingPaymentConfiguration ? "Checking..." : "Retry"}
-              </button>
-              <button type="button" onClick={() => setMerchantSetupOpen(false)} disabled={checkingPaymentConfiguration}>Close</button>
-            </div>
-          </section>
-        </div>
-      ) : null}
     </main>
   );
 }

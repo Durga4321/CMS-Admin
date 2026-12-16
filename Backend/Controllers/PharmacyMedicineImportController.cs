@@ -79,13 +79,6 @@ public class PharmacyMedicineImportController : ControllerBase
             string Cell(IXLRow row, string key)
                 => columns.TryGetValue(key, out int index) ? row.Cell(index).GetFormattedString().Trim() : "";
 
-            string CellAny(IXLRow row, params string[] keys)
-            {
-                foreach (string key in keys)
-                    if (columns.ContainsKey(key)) return Cell(row, key);
-                return "";
-            }
-
             string? OptionalText(IXLRow row, string key, int max)
             {
                 string value = Cell(row, key);
@@ -94,26 +87,71 @@ public class PharmacyMedicineImportController : ControllerBase
                 return value;
             }
 
-            decimal ParseDecimal(string value, string field)
+            decimal ParseDecimalCell(IXLRow row, string key)
             {
+                if (!columns.TryGetValue(key, out int index))
+                    throw new FormatException($"Invalid {key}.");
+                var cell = row.Cell(index);
+                if (cell.DataType == XLDataType.Number && cell.TryGetValue<double>(out double numeric))
+                {
+                    try
+                    {
+                        return Convert.ToDecimal(numeric, CultureInfo.InvariantCulture);
+                    }
+                    catch (OverflowException)
+                    {
+                        throw new OverflowException($"Invalid {key}.");
+                    }
+                }
+                string value = cell.GetFormattedString().Trim();
                 if (!decimal.TryParse(value, NumberStyles.Number, CultureInfo.InvariantCulture, out var result))
-                    throw new FormatException($"Invalid {field}.");
+                    throw new FormatException($"Invalid {key}.");
                 return result;
             }
 
             decimal? OptionalDecimal(IXLRow row, string key, decimal max)
             {
-                string value = Cell(row, key);
-                if (string.IsNullOrWhiteSpace(value)) return null;
-                decimal number = ParseDecimal(value, key);
+                if (!columns.TryGetValue(key, out int index)) return null;
+                var cell = row.Cell(index);
+                if (cell.IsEmpty()) return null;
+                string value = cell.GetFormattedString().Trim();
+                if (cell.DataType != XLDataType.Number && string.IsNullOrWhiteSpace(value)) return null;
+                decimal number = ParseDecimalCell(row, key);
                 if (number < 0 || number > max || decimal.Round(number, 2) != number)
                     throw new FormatException($"{key} must be between 0 and {max}, with up to two decimals.");
                 return number;
             }
 
+            int ParseQuantity(IXLRow row)
+            {
+                int index = columns.TryGetValue("stockquantity", out int sq) ? sq : columns["quantity"];
+                var cell = row.Cell(index);
+                if (cell.DataType == XLDataType.Number && cell.TryGetValue<double>(out double numeric))
+                {
+                    if (double.IsNaN(numeric) || double.IsInfinity(numeric) || numeric != Math.Truncate(numeric) ||
+                        numeric <= 0 || numeric > int.MaxValue)
+                        throw new FormatException("Quantity must be a whole number greater than zero.");
+                    return (int)numeric;
+                }
+                string raw = cell.GetFormattedString().Trim();
+                if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int qty) || qty <= 0)
+                    throw new FormatException("Quantity must be a whole number greater than zero.");
+                return qty;
+            }
+
             int? OptionalInt(IXLRow row, string key)
             {
-                string value = Cell(row, key);
+                if (!columns.TryGetValue(key, out int index)) return null;
+                var cell = row.Cell(index);
+                if (cell.IsEmpty()) return null;
+                if (cell.DataType == XLDataType.Number && cell.TryGetValue<double>(out double numeric))
+                {
+                    if (double.IsNaN(numeric) || double.IsInfinity(numeric) || numeric != Math.Truncate(numeric) ||
+                        numeric < 0 || numeric > int.MaxValue)
+                        throw new FormatException($"{key} must be a non-negative whole number.");
+                    return (int)numeric;
+                }
+                string value = cell.GetFormattedString().Trim();
                 if (string.IsNullOrWhiteSpace(value)) return null;
                 if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int number) || number < 0)
                     throw new FormatException($"{key} must be a non-negative whole number.");
@@ -126,8 +164,31 @@ public class PharmacyMedicineImportController : ControllerBase
                 var cell = row.Cell(index);
                 if (cell.IsEmpty()) return null;
                 if (cell.TryGetValue<DateTime>(out var date)) return date.Date;
+                if (cell.DataType == XLDataType.Number && cell.TryGetValue<double>(out double oaSerial))
+                {
+                    try
+                    {
+                        return DateTime.FromOADate(oaSerial).Date;
+                    }
+                    catch (ArgumentException)
+                    {
+                        throw new FormatException($"Invalid {key}.");
+                    }
+                }
                 string value = cell.GetFormattedString().Trim();
                 if (string.IsNullOrWhiteSpace(value)) return null;
+                if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double textSerial) &&
+                    textSerial >= 20000 && textSerial <= 100000)
+                {
+                    try
+                    {
+                        return DateTime.FromOADate(textSerial).Date;
+                    }
+                    catch (ArgumentException) { }
+                }
+                if (DateTime.TryParseExact(value, new[] { "yyyy-MM-dd", "dd-MM-yyyy", "dd/MM/yyyy", "MM/dd/yyyy" },
+                        CultureInfo.InvariantCulture, DateTimeStyles.None, out date))
+                    return date.Date;
                 if (DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out date))
                     return date.Date;
                 if (DateTime.TryParse(value, CultureInfo.GetCultureInfo("en-IN"), DateTimeStyles.None, out date))
@@ -148,11 +209,9 @@ public class PharmacyMedicineImportController : ControllerBase
                     if (code.Length > 50 || name.Length > 200 || batch.Length > 100)
                         throw new FormatException("Medicine code, name or batch is too long.");
 
-                    if (!int.TryParse(CellAny(row, "stockquantity", "quantity"), NumberStyles.Integer,
-                            CultureInfo.InvariantCulture, out int quantity) || quantity <= 0)
-                        throw new FormatException("Quantity must be a whole number greater than zero.");
+                    int quantity = ParseQuantity(row);
 
-                    decimal price = ParseDecimal(Cell(row, "sellingprice"), "sellingprice");
+                    decimal price = ParseDecimalCell(row, "sellingprice");
                     if (price < 0 || price > 9999999999999999.99m || decimal.Round(price, 2) != price)
                         throw new FormatException("Invalid sellingprice.");
 
@@ -216,11 +275,17 @@ public class PharmacyMedicineImportController : ControllerBase
         await using var transaction = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
         try
         {
+            var existingMedicines = (await _db.Medicines
+                    .Where(x => x.HospitalId == hospitalId)
+                    .ToListAsync())
+                .GroupBy(x => x.MedicineCode, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            var newMedicines = new List<Medicine>();
+            var resolvedRows = new List<(ImportRow Row, Medicine Medicine)>(rows.Count);
             foreach (var row in rows)
             {
-                var medicine = await _db.Medicines.FirstOrDefaultAsync(x =>
-                    x.HospitalId == hospitalId && x.MedicineCode == row.Code);
-                if (medicine == null)
+                if (!existingMedicines.TryGetValue(row.Code, out var medicine))
                 {
                     medicine = new Medicine
                     {
@@ -236,8 +301,8 @@ public class PharmacyMedicineImportController : ControllerBase
                         Manufacturer = row.Manufacturer,
                         PackSize = row.PackSize
                     };
-                    _db.Medicines.Add(medicine);
-                    await _db.SaveChangesAsync();
+                    newMedicines.Add(medicine);
+                    existingMedicines[row.Code] = medicine;
                     medicinesCreated++;
                 }
                 else
@@ -251,9 +316,27 @@ public class PharmacyMedicineImportController : ControllerBase
                     if (medicine.Strength == null && row.Strength != null) { medicine.Strength = row.Strength; changed = true; }
                     if (medicine.Manufacturer == null && row.Manufacturer != null) { medicine.Manufacturer = row.Manufacturer; changed = true; }
                     if (medicine.PackSize == null && row.PackSize != null) { medicine.PackSize = row.PackSize; changed = true; }
-                    if (changed) { await _db.SaveChangesAsync(); medicinesUpdated++; }
+                    if (changed) medicinesUpdated++;
                 }
 
+                resolvedRows.Add((row, medicine));
+            }
+
+            if (newMedicines.Count > 0)
+                await _db.Medicines.AddRangeAsync(newMedicines);
+
+            if (medicinesCreated > 0 || medicinesUpdated > 0)
+                await _db.SaveChangesAsync();
+
+            var existingBatches = (await _db.PharmacyStockBatches
+                    .Where(x => x.HospitalId == hospitalId && x.BranchId == branchId)
+                    .ToListAsync())
+                .GroupBy(x => $"{x.MedicineId}:{x.BatchNumber.ToUpperInvariant()}")
+                .ToDictionary(g => g.Key, g => g.First());
+
+            var newBatches = new List<PharmacyStockBatch>();
+            foreach (var (row, medicine) in resolvedRows)
+            {
                 string batchKey = $"{medicine.Id}:{row.Batch}";
                 if (!processedBatches.Add(batchKey))
                 {
@@ -261,10 +344,7 @@ public class PharmacyMedicineImportController : ControllerBase
                     continue;
                 }
 
-                var existingBatch = await _db.PharmacyStockBatches.FirstOrDefaultAsync(x =>
-                    x.HospitalId == hospitalId && x.BranchId == branchId &&
-                    x.MedicineId == medicine.Id && x.BatchNumber == row.Batch);
-                if (existingBatch != null)
+                if (existingBatches.TryGetValue($"{medicine.Id}:{row.Batch.ToUpperInvariant()}", out var existingBatch))
                 {
                     // Backfill missing metadata only. Never reset current stock, selling price,
                     // or expiry date during a historical re-import.
@@ -288,16 +368,12 @@ public class PharmacyMedicineImportController : ControllerBase
                     if (string.IsNullOrWhiteSpace(existingBatch.StorageLocation) && row.StorageLocation != null)
                     { existingBatch.StorageLocation = row.StorageLocation; changed = true; }
 
-                    if (changed)
-                    {
-                        await _db.SaveChangesAsync();
-                        batchesUpdated++;
-                    }
+                    if (changed) batchesUpdated++;
                     else duplicatesSkipped++;
                     continue;
                 }
 
-                _db.PharmacyStockBatches.Add(new PharmacyStockBatch
+                var newBatch = new PharmacyStockBatch
                 {
                     HospitalId = hospitalId,
                     BranchId = branchId,
@@ -315,10 +391,17 @@ public class PharmacyMedicineImportController : ControllerBase
                     MaximumStock = row.MaximumStock,
                     ReorderLevel = row.ReorderLevel,
                     StorageLocation = row.StorageLocation
-                });
-                await _db.SaveChangesAsync();
+                };
+                newBatches.Add(newBatch);
+                existingBatches[$"{medicine.Id}:{row.Batch.ToUpperInvariant()}"] = newBatch;
                 batchesCreated++;
             }
+
+            if (newBatches.Count > 0)
+                await _db.PharmacyStockBatches.AddRangeAsync(newBatches);
+
+            if (batchesCreated > 0 || batchesUpdated > 0)
+                await _db.SaveChangesAsync();
 
             await transaction.CommitAsync();
             return Ok(new
@@ -358,9 +441,11 @@ public class PharmacyMedicineImportController : ControllerBase
             return Forbid();
 
         int hospitalId = currentUser.HospitalId.Value;
-        var medicines = await _db.Medicines.AsNoTracking()
+        var medicines = (await _db.Medicines.AsNoTracking()
             .Where(x => x.HospitalId == hospitalId && x.IsActive)
-            .OrderBy(x => x.Name).ToListAsync();
+            .ToListAsync())
+            .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         var batchesQuery = _db.PharmacyStockBatches.AsNoTracking()
             .Where(x => x.HospitalId == hospitalId);

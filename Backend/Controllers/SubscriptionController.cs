@@ -1,3 +1,5 @@
+using System.Linq;
+using AuthDemo.Services;
 using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.AspNetCore.Authorization;
@@ -17,12 +19,15 @@ public class SubscriptionController : ControllerBase
     private readonly AppDbContext _context;
     private readonly IWebHostEnvironment _environment;
     private readonly IConfiguration _configuration;
+    private readonly PaymentMerchantRouter _merchantRouter;
 
-    public SubscriptionController(AppDbContext context, IWebHostEnvironment environment, IConfiguration configuration)
+    public SubscriptionController(AppDbContext context, IWebHostEnvironment environment, IConfiguration configuration,
+        PaymentMerchantRouter? merchantRouter = null)
     {
         _context = context;
         _environment = environment;
         _configuration = configuration;
+        _merchantRouter = merchantRouter ?? new PaymentMerchantRouter(context);
     }
 
     // Subscription dashboard alerts are exclusively targeted at SuperAdmin.
@@ -43,19 +48,58 @@ public class SubscriptionController : ControllerBase
     }
 
     // ============================================================
-    // PAYMENTS - REQUIRE VERIFIED CMS RAZORPAY PAYMENT
+    // PAYMENTS - REQUIRE VERIFIED CMS CASHFREE PAYMENT
     // A simulated Paid status is not proof of captured payment.
     // This guard must be used by both renewal and upgrade activation.
     // ============================================================
-    private static bool HasVerifiedCmsGatewayPayment(SubscriptionPurchase purchase)
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _context, mode, _environment);
+
+    private async Task<bool> HasVerifiedCmsGatewayPaymentAsync(SubscriptionPurchase purchase)
     {
-        return purchase.PaymentStatus == "Paid"
-            && purchase.PaidAt.HasValue
-            && purchase.IsGatewayPaymentVerified
-            && purchase.GatewayVerifiedAt.HasValue
-            && (purchase.GatewayMode == "Test" || purchase.GatewayMode == "Live")
-            && !string.IsNullOrWhiteSpace(purchase.GatewayOrderId)
-            && !string.IsNullOrWhiteSpace(purchase.GatewayPaymentId);
+        if (!purchase.HasVerifiedCashfreePayment || purchase.PaymentStatus != "Paid" || !purchase.PaidAt.HasValue ||
+            !purchase.IsGatewayPaymentVerified || !purchase.GatewayVerifiedAt.HasValue ||
+            !IsFinancialEnvironmentAllowed(purchase.GatewayMode) ||
+            purchase.CashfreeCredentialId is null or <= 0 || purchase.Amount <= 0m ||
+            decimal.Round(purchase.Amount, 2) != purchase.Amount ||
+            string.IsNullOrWhiteSpace(purchase.GatewayOrderId) ||
+            string.IsNullOrWhiteSpace(purchase.GatewayPaymentId) ||
+            !purchase.PurchasedIncludesCms || !IsValidDuration(purchase.PurchasedDurationMonths) ||
+            purchase.PurchasedMaxBranches < 1 || purchase.PurchasedDailyAppointmentLimit < 1)
+            return false;
+
+        var credential = await _context.CashfreeMerchantCredentials.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == purchase.CashfreeCredentialId &&
+                x.MerchantType == "CMS" && x.HospitalId == null && x.Mode == purchase.GatewayMode);
+        if (credential == null || !credential.HasStoredCredentials() ||
+            !PaymentModePolicy.IsModeAllowed(purchase.GatewayMode, credential.Mode) || !credential.IsVerified)
+            return false;
+
+        // Refunded, disputed or reserved funds cannot authorize a new entitlement.
+        return !await _context.CmsSubscriptionRefunds.AnyAsync(x =>
+                   x.SubscriptionPurchaseId == purchase.Id && x.Status != "failed") &&
+               !await _context.CmsSubscriptionDisputes.AnyAsync(x =>
+                   x.SubscriptionPurchaseId == purchase.Id || x.GatewayPaymentId == purchase.GatewayPaymentId);
+    }
+
+    private async Task<string?> GetReadyGatewayModeAsync()
+    {
+        // Use the same merchant and credential eligibility checks as new orders.
+        // Do not automatically enable a merchant or bypass credential verification.
+        try
+        {
+            var (merchant, _) = await _merchantRouter.GetSubscriptionMerchantContextAsync(
+                HttpContext.RequestAborted);
+
+            // Preserve the separate Sandbox database guard for financial operations.
+            return IsFinancialEnvironmentAllowed(merchant.Mode) ? merchant.Mode : null;
+        }
+        catch (InvalidOperationException)
+        {
+            // Missing, disabled, unverified or conflicting merchant configuration
+            // must fail closed. Do not disclose internal configuration publicly.
+            return null;
+        }
     }
 
     // ============================================================
@@ -288,8 +332,8 @@ public class SubscriptionController : ControllerBase
     // other database failures must not be misreported as duplicate plans.
     private static bool IsPlanDuplicateKeyViolation(DbUpdateException exception)
     {
-        var sqlException = exception.GetBaseException() as MySqlConnector.MySqlException;
-        if (sqlException == null || sqlException.Number != 1062)
+        var sqlException = exception.GetBaseException() as Microsoft.Data.SqlClient.SqlException;
+        if (sqlException == null || (sqlException.Number != 2601 && sqlException.Number != 2627))
             return false;
 
         return sqlException.Message.Contains(
@@ -366,122 +410,299 @@ public class SubscriptionController : ControllerBase
     // CLINIC USERS - GET CURRENT CLINIC SUBSCRIPTION
     // ============================================================
 
-    [Authorize(
-        Roles = "Admin,Doctor,Receptionist,LabTechnician")]
+    [Authorize(Roles = "Admin,Doctor,Receptionist,LabTechnician")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [HttpGet("my")]
     public async Task<IActionResult> My()
     {
-        // --------------------------------------------------------
-        // Get HospitalId from JWT
-        // --------------------------------------------------------
-
         var userId = GetCurrentUserId();
         var currentUser = await _context.Users.AsNoTracking()
             .FirstOrDefaultAsync(x => x.Id == userId && x.IsActive);
-        var hospitalId = currentUser?.HospitalId ?? 0;
+        if (currentUser == null) return Unauthorized();
 
+        var hospitalId = currentUser.HospitalId ?? 0;
+        var isAdmin = User.IsInRole("Admin") && currentUser.Role == "Admin";
         if (hospitalId <= 0)
         {
             return Ok(new
             {
                 active = false,
-
                 onboardingRequired = true,
-
+                paidAmount = (decimal?)null,
+                paymentStatus = (string?)null,
+                paymentReference = (string?)null,
+                lastPaymentDate = (DateTime?)null,
+                paidAt = (DateTime?)null,
+                isGatewayPaymentVerified = (bool?)null,
+                gatewayMode = (string?)null,
+                subscriptionStatus = "OnboardingRequired",
+                hasSubscriptionHistory = false,
+                currentSubscription = (object?)null,
+                pendingPurchase = (object?)null,
+                allowedActions = new { purchase = false, renew = false, upgrade = false, resumePayment = false, checkPaymentStatus = false },
                 includesCms = false,
                 includesLab = false,
                 includesPharmacy = false,
-
-                message =
-                    "Clinic assignment not found."
+                message = "Clinic assignment not found."
             });
         }
 
         var now = DateTime.UtcNow;
-
-        // --------------------------------------------------------
-        // Find ACTIVE + CURRENT subscription
-        // --------------------------------------------------------
-
-        var subscription =
-            await _context.ClinicSubscriptions
-                .AsNoTracking()
-
-                .Include(x => x.SubscriptionPlan)
-
-                .Where(x =>
-                    x.HospitalId == hospitalId &&
-
-                    x.Status == "Active" &&
-
-                    x.StartDate <= now &&
-
-                    x.EndDate > now)
-
-                .OrderByDescending(x => x.CreatedAt)
-
-                .Select(x => new
-                {
-                    active = true,
-
-                    subscriptionId = x.Id,
-
-                    hospitalId = x.HospitalId,
-
-                    x.StartDate,
-
-                    x.EndDate,
-
-                    x.Amount,
-
-                    x.Status,
-
-                    // Frontend uses this value
-                    // to show/hide Lab module.
-                    includesCms = x.IncludesCms,
-                    includesLab = x.IncludesLab,
-                    includesPharmacy = x.IncludesPharmacy,
-                    maxBranches = x.PurchasedMaxBranches,
-                    dailyAppointmentLimit = x.PurchasedDailyAppointmentLimit,
-
-                    planId =
-                        x.SubscriptionPlanId,
-
-                    planName =
-                        x.SubscriptionPlan != null
-                            ? x.SubscriptionPlan.Name
-                            : null,
-                    planType = x.SubscriptionPlan != null ? x.SubscriptionPlan.PlanType : null
-                })
-
-                .FirstOrDefaultAsync();
-
-        // --------------------------------------------------------
-        // No active/current subscription
-        // --------------------------------------------------------
-
-        if (subscription == null)
+        var clinicSubscriptions = _context.ClinicSubscriptions.AsNoTracking()
+            .Where(x => x.HospitalId == hospitalId);
+        var details = clinicSubscriptions.Select(x => new
         {
-            return Ok(new
+            subscriptionId = x.Id,
+            hospitalId = x.HospitalId,
+            x.StartDate,
+            x.EndDate,
+            x.Amount,
+            x.Status,
+            x.SupersededAt,
+            includesCms = x.IncludesCms,
+            includesLab = x.IncludesLab,
+            includesPharmacy = x.IncludesPharmacy,
+            maxBranches = x.PurchasedMaxBranches,
+            dailyAppointmentLimit = x.PurchasedDailyAppointmentLimit,
+            planId = x.SubscriptionPlanId,
+            planName = x.SubscriptionPlan != null ? x.SubscriptionPlan.Name : null,
+            planType = x.SubscriptionPlan != null ? x.SubscriptionPlan.PlanType : null,
+            durationMonths = x.SubscriptionPlan != null ? x.SubscriptionPlan.DurationMonths : (int?)null
+        });
+        var current = await details.Where(x => x.Status == "Active" &&
+                x.StartDate <= now && x.EndDate > now && x.SupersededAt == null)
+            .OrderByDescending(x => x.StartDate).ThenByDescending(x => x.subscriptionId)
+            .FirstOrDefaultAsync();
+        var latest = await details.OrderByDescending(x => x.EndDate)
+            .ThenByDescending(x => x.subscriptionId).FirstOrDefaultAsync();
+        var scheduled = await details.Where(x => x.Status == "Active" &&
+                x.StartDate > now && x.EndDate > x.StartDate && x.SupersededAt == null)
+            .OrderBy(x => x.StartDate).ThenBy(x => x.subscriptionId).FirstOrDefaultAsync();
+
+        // Scope payment information to the authenticated Admin. Clinic-wide
+        // unresolved purchases block another checkout, even if made by a different Admin.
+        var unresolved = UnresolvedPurchases(hospitalId, userId);
+        var hasUnresolvedPurchase = isAdmin && await unresolved.AnyAsync();
+        var pending = isAdmin ? await unresolved.Where(x => x.AdminUserId == userId)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+            .Select(x => new
             {
-                active = false,
+                purchaseId = x.Id,
+                x.PurchaseType,
+                planId = x.SubscriptionPlanId,
+                planName = x.SubscriptionPlan != null ? x.SubscriptionPlan.Name : null,
+                x.Amount,
+                x.PaymentMethod,
+                x.PaymentStatus,
+                x.IsGatewayPaymentVerified,
+                x.CreatedAt,
+                x.PaidAt
+            }).FirstOrDefaultAsync() : null;
+        var hasHistory = latest != null || (isAdmin && await _context.SubscriptionPurchases.AsNoTracking()
+            .AnyAsync(x => x.HospitalId == hospitalId && x.ActivatedAt != null));
+        var lifecycle = current != null ? "Active" : scheduled != null ? "Scheduled" :
+            !hasHistory ? "NeverSubscribed" : latest != null && latest.EndDate <= now &&
+            (latest.Status == "Active" || latest.Status == "Expired") ? "Expired" : "Inactive";
+        var pendingStatus = pending?.PurchaseType switch
+        {
+            "Initial" => "PendingPurchase",
+            "Renewal" => "PendingRenewal",
+            "Upgrade" => "PendingUpgrade",
+            _ => hasUnresolvedPurchase ? "PendingReview" : null
+        };
+        var canManage = isAdmin && currentUser.EmailVerified && !currentUser.MustChangePassword;
+        var canCheckout = canManage && !hasUnresolvedPurchase;
+        var tier = Tier(current?.planType);
+        var canUpgrade = canCheckout && current != null && scheduled == null && tier > 0 && tier < 3;
+        var active = current != null;
 
-                onboardingRequired = false,
+        // Clinic details are scoped to the authenticated user's assigned hospital.
+        var ct = HttpContext.RequestAborted;
+        var clinicName = await _context.Hospitals.AsNoTracking()
+            .Where(x => x.Id == hospitalId)
+            .Select(x => x.Name)
+            .FirstOrDefaultAsync(ct);
 
-                includesCms = false,
-                includesLab = false,
-                includesPharmacy = false,
-
-                message =
-                    "No active subscription assigned to this clinic."
-            });
+        // Admin contact and purchase information must not be exposed to staff.
+        // Resolve the mapped address property without assuming a particular
+        // Hospital model revision. Do not substitute an Admin's personal address.
+        string? clinicAddress = null;
+        if (isAdmin)
+        {
+            var hospitalModel = _context.Hospitals.EntityType;
+            var addressProperty = new[] { "Address", "FullAddress", "FinalAddress" }
+                .FirstOrDefault(name => hospitalModel.FindProperty(name)?.ClrType == typeof(string));
+            if (addressProperty != null)
+            {
+                clinicAddress = await _context.Hospitals.AsNoTracking()
+                    .Where(x => x.Id == hospitalId)
+                    .Select(x => EF.Property<string>(x, addressProperty))
+                    .FirstOrDefaultAsync(ct);
+            }
         }
 
-        // --------------------------------------------------------
-        // Active subscription found
-        // --------------------------------------------------------
+        var currentPurchase = isAdmin && current != null
+            ? await FindMatchedPurchaseAsync(current.subscriptionId, current.planId, current.Amount, hospitalId, userId, ct)
+            : null;
+        var scheduledPurchase = isAdmin && scheduled != null
+            ? await FindMatchedPurchaseAsync(scheduled.subscriptionId, scheduled.planId, scheduled.Amount, hospitalId, userId, ct)
+            : null;
 
-        return Ok(subscription);
+        var scheduledDetails = scheduled == null ? null : new
+        {
+            scheduled.subscriptionId,
+            scheduled.hospitalId,
+            scheduled.StartDate,
+            scheduled.EndDate,
+            scheduled.Amount,
+            scheduled.Status,
+            scheduled.SupersededAt,
+            scheduled.includesCms,
+            scheduled.includesLab,
+            scheduled.includesPharmacy,
+            scheduled.maxBranches,
+            scheduled.dailyAppointmentLimit,
+            scheduled.planId,
+            scheduled.planName,
+            scheduled.planType,
+            scheduled.durationMonths,
+            purchaseId = scheduledPurchase?.PurchaseId,
+            purchaseType = scheduledPurchase?.PurchaseType,
+            paymentMethod = scheduledPurchase?.PaymentMethod,
+            paidAmount = scheduledPurchase?.PaidAmount,
+            paymentStatus = scheduledPurchase?.PaymentStatus,
+            paymentReference = scheduledPurchase?.PaymentReference,
+            lastPaymentDate = scheduledPurchase?.LastPaymentDate,
+            paidAt = scheduledPurchase?.LastPaymentDate,
+            isGatewayPaymentVerified = scheduledPurchase?.IsGatewayPaymentVerified,
+            gatewayMode = scheduledPurchase?.GatewayMode
+        };
+
+        return Ok(new
+        {
+            active,
+            onboardingRequired = false,
+            hospitalId,
+            clinicId = hospitalId,
+            clinicName,
+            adminName = isAdmin ? currentUser.Name : null,
+            email = isAdmin ? currentUser.Email : null,
+            mobileNumber = isAdmin ? currentUser.MobileNumber : null,
+            address = clinicAddress,
+            paymentMethod = currentPurchase?.PaymentMethod,
+            purchaseType = currentPurchase?.PurchaseType,
+            recordSource = currentPurchase?.PurchaseType,
+            activePurchaseId = currentPurchase?.PurchaseId,
+            paidAmount = currentPurchase?.PaidAmount,
+            paymentStatus = currentPurchase?.PaymentStatus,
+            paymentReference = currentPurchase?.PaymentReference,
+            lastPaymentDate = currentPurchase?.LastPaymentDate,
+            paidAt = currentPurchase?.LastPaymentDate,
+            isGatewayPaymentVerified = currentPurchase?.IsGatewayPaymentVerified,
+            gatewayMode = currentPurchase?.GatewayMode,
+            subscriptionStatus = lifecycle,
+            pendingStatus,
+            hasSubscriptionHistory = hasHistory,
+            hasUnresolvedPurchase,
+            currentSubscription = current,
+            previousSubscription = current == null ? latest : null,
+            scheduledSubscription = scheduledDetails,
+            pendingPurchase = pending,
+            allowedActions = new
+            {
+                purchase = canCheckout && lifecycle == "NeverSubscribed",
+                renew = canCheckout && scheduled == null && (lifecycle == "Active" || lifecycle == "Expired"),
+                upgrade = canUpgrade,
+                resumePayment = canManage && pending != null &&
+                    (pending.PaymentStatus == "Pending" || pending.PaymentStatus == "Failed"),
+                checkPaymentStatus = isAdmin && pending != null
+            },
+            // Keep legacy top-level fields for existing module access checks.
+            subscriptionId = current?.subscriptionId,
+            startDate = current?.StartDate,
+            endDate = current?.EndDate,
+            amount = current?.Amount,
+            status = current?.Status,
+            includesCms = current?.includesCms ?? false,
+            includesLab = current?.includesLab ?? false,
+            includesPharmacy = current?.includesPharmacy ?? false,
+            maxBranches = current?.maxBranches,
+            dailyAppointmentLimit = current?.dailyAppointmentLimit,
+            planId = current?.planId,
+            planName = current?.planName,
+            planType = current?.planType,
+            durationMonths = current?.durationMonths,
+            message = active ? "Active subscription found." : "No active subscription assigned to this clinic."
+        });
+    }
+
+    private sealed record MatchedSubscriptionPurchase(
+        int PurchaseId,
+        string? PaymentMethod,
+        string PurchaseType,
+        decimal PaidAmount,
+        string PaymentStatus,
+        string? PaymentReference,
+        DateTime? LastPaymentDate,
+        bool IsGatewayPaymentVerified,
+        string? GatewayMode);
+
+    // The existing activation paths use the same UTC instant for the
+    // subscription CreatedAt and the purchase ActivatedAt. Match that instant,
+    // plan, clinic, creator and amount; fail closed unless uniquely matched.
+    private async Task<MatchedSubscriptionPurchase?> FindMatchedPurchaseAsync(
+        int subscriptionId, int planId, decimal amount, int hospitalId, int adminUserId, CancellationToken ct)
+    {
+        var subscriptionKey = await _context.ClinicSubscriptions.AsNoTracking()
+            .Where(x => x.Id == subscriptionId && x.HospitalId == hospitalId)
+            .Select(x => new { x.CreatedAt, x.CreatedByUserId })
+            .FirstOrDefaultAsync(ct);
+        if (subscriptionKey == null || subscriptionKey.CreatedByUserId != adminUserId)
+            return null;
+
+        var matchingPurchases = await _context.SubscriptionPurchases.AsNoTracking()
+            .Where(x => x.HospitalId == hospitalId && x.AdminUserId == adminUserId &&
+                x.SubscriptionPlanId == planId && x.Amount == amount &&
+                x.ActivatedAt == subscriptionKey.CreatedAt && x.PaymentStatus == "Paid" &&
+                x.IsGatewayPaymentVerified &&
+                (x.PurchaseType == "Initial" || x.PurchaseType == "Renewal" || x.PurchaseType == "Upgrade"))
+            .Select(x => new
+            {
+                x.Id,
+                x.PaymentMethod,
+                x.PurchaseType,
+                x.Amount,
+                x.PaymentStatus,
+                x.GatewayPaymentId,
+                x.TransactionReference,
+                x.PaidAt,
+                x.IsGatewayPaymentVerified,
+                x.GatewayMode
+            })
+            .Take(2).ToListAsync(ct);
+        if (matchingPurchases.Count != 1)
+            return null;
+
+        var matched = matchingPurchases[0];
+        var reference = !string.IsNullOrWhiteSpace(matched.GatewayPaymentId)
+            ? matched.GatewayPaymentId
+            : matched.TransactionReference;
+        var paidAtUtc = matched.PaidAt.HasValue
+            ? DateTime.SpecifyKind(matched.PaidAt.Value, DateTimeKind.Utc)
+            : (DateTime?)null;
+
+        // Report the captured purchase amount, not the gross plan price
+        // or cumulative payments. Test mode does not collect real money.
+        return new MatchedSubscriptionPurchase(
+            matched.Id,
+            matched.PaymentMethod,
+            matched.PurchaseType,
+            matched.Amount,
+            matched.PaymentStatus,
+            reference,
+            paidAtUtc,
+            matched.IsGatewayPaymentVerified,
+            matched.GatewayMode);
     }
 
     // ============================================================
@@ -516,7 +737,7 @@ public class SubscriptionController : ControllerBase
             .Where(x => x.HospitalId == hospitalId &&
                         x.Status == "Active" &&
                         x.StartDate <= now &&
-                        x.EndDate > now)
+                        x.EndDate > now && x.SupersededAt == null)
             .OrderByDescending(x => x.CreatedAt)
             .Select(x => new
             {
@@ -548,54 +769,200 @@ public class SubscriptionController : ControllerBase
     }
 
 
+    private IQueryable<SubscriptionPurchase> UnresolvedPurchases(int hospitalId, int adminId) =>
+        _context.SubscriptionPurchases.AsNoTracking().Where(x =>
+            (x.HospitalId == hospitalId || (x.HospitalId == null && x.AdminUserId == adminId)) &&
+            x.ActivatedAt == null &&
+            (x.PurchaseType == "Initial" || x.PurchaseType == "Renewal" || x.PurchaseType == "Upgrade"));
+
+    // All checkout paths acquire the same clinic lock inside a serializable transaction.
+    private async Task<bool> LockClinicAsync(int hospitalId) =>
+        await _context.Hospitals.FromSqlInterpolated(
+            $"SELECT * FROM [Hospitals] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {hospitalId}")
+            .AsNoTracking().AnyAsync();
+
+    private async Task<IActionResult?> CheckUnresolvedAsync(int hospitalId, int adminId)
+    {
+        var existing = await UnresolvedPurchases(hospitalId, adminId)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).FirstOrDefaultAsync();
+        if (existing == null) return null;
+        return Conflict(new
+        {
+            message = "An unresolved subscription purchase exists. Resolve it before starting another checkout.",
+            purchaseId = existing.AdminUserId == adminId ? (int?)existing.Id : null,
+            paymentStatus = existing.AdminUserId == adminId ? existing.PaymentStatus : null,
+            purchaseType = existing.AdminUserId == adminId ? existing.PurchaseType : null,
+            requiresReview = existing.AdminUserId != adminId
+        });
+    }
+
+    [Authorize(Roles = "Admin")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    [HttpGet("history")]
+    public async Task<IActionResult> PurchaseHistory([FromQuery] int page = 1, [FromQuery] int pageSize = 50)
+    {
+        var admin = await _context.Users.AsNoTracking().FirstOrDefaultAsync(x =>
+            x.Id == GetCurrentUserId() && x.IsActive && x.Role == "Admin");
+        if (admin == null) return Unauthorized();
+        if (page < 1 || page > 100000 || pageSize < 1 || pageSize > 100)
+            return BadRequest(new { message = "Invalid pagination." });
+        var query = _context.SubscriptionPurchases.AsNoTracking().Where(x =>
+            x.AdminUserId == admin.Id && (x.HospitalId == null || x.HospitalId == admin.HospitalId));
+        var totalCount = await query.CountAsync();
+        var items = await query.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize).Select(x => new
+            {
+                purchaseId = x.Id,
+                x.PurchaseType,
+                x.HospitalId,
+                x.SubscriptionPlanId,
+                planName = x.SubscriptionPlan.Name,
+                planType = x.SubscriptionPlan.PlanType,
+                x.Amount,
+                x.PaymentStatus,
+                status = x.ActivatedAt.HasValue ? "Activated" : x.PaymentStatus,
+                x.PaymentMethod,
+                x.GatewayPaymentId,
+                x.TransactionReference,
+                x.IsGatewayPaymentVerified,
+                x.GatewayMode,
+                x.CreatedAt,
+                x.PaidAt,
+                x.ActivatedAt,
+                x.PurchasedDurationMonths,
+                x.PurchasedMaxBranches,
+                x.PurchasedDailyAppointmentLimit,
+                x.PurchasedIncludesCms,
+                x.PurchasedIncludesLab,
+                x.PurchasedIncludesPharmacy,
+                x.GrossNewPlanAmount,
+                x.UnusedCreditAmount,
+                x.FinalPayableAmount
+            }).ToListAsync();
+        return Ok(new { page, pageSize, totalCount, items });
+    }
+
     // ============================================================
-    // PUBLIC - CREATE DIRECT SUBSCRIPTION CHECKOUT
+    // ADMIN - INITIAL CHECKOUT AFTER CLINIC CREATION
     // POST /api/subscriptions/checkout
-    // This records a pending purchase. It DOES NOT process or verify payment.
+    // Creates a pending purchase linked to the Admin's existing clinic.
+    // Does not activate any subscription or confirm payment.
     // ============================================================
     [Authorize(Roles = "Admin")]
     [HttpPost("checkout")]
     public async Task<IActionResult> Checkout([FromBody] DirectSubscriptionCheckoutDto dto)
     {
-        if (dto == null) return BadRequest(new { message = "Checkout details are required." });
-        if (!int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var adminId))
-            return Unauthorized(new { message = "Invalid Admin token." });
-        var admin = await _context.Users.FirstOrDefaultAsync(x => x.Id == adminId && x.Role == "Admin" && x.IsActive);
-        if (admin == null) return Unauthorized();
-        if (!admin.EmailVerified) return StatusCode(403, new { message = "Verify your email before purchasing a subscription." });
-        if (admin.HospitalId.HasValue) return Conflict(new { message = "This Admin already has a clinic. Use renewal or upgrade checkout." });
-        if (dto.SubscriptionPlanId <= 0) return BadRequest(new { message = "Valid subscription plan is required." });
+        if (dto == null || dto.SubscriptionPlanId <= 0)
+            return BadRequest(new { message = "Valid subscription plan is required." });
+
         var method = NormalizePaymentMethod(dto.PaymentMethod);
-        if (method == null) return BadRequest(new { message = "Payment method must be UPI, Card, or NetBanking." });
-        var plan = await _context.SubscriptionPlans.AsNoTracking().FirstOrDefaultAsync(x => x.Id == dto.SubscriptionPlanId && x.IsActive);
-        if (plan == null) return NotFound(new { message = "Active subscription plan not found." });
-        if (plan.Price <= 0 || !IsValidDuration(plan.DurationMonths) || !plan.IncludesCms)
+        if (method == null)
+            return BadRequest(new { message = "Payment method must be UPI, Card, or NetBanking." });
+
+        var adminId = GetCurrentUserId();
+        if (adminId <= 0)
+            return Unauthorized(new { message = "Invalid Admin token." });
+
+        // Prevent concurrent initial checkouts for the same clinic/Admin.
+        await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+        var admin = await _context.Users
+            .FromSqlInterpolated($"SELECT * FROM [Users] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {adminId}")
+            .FirstOrDefaultAsync(x => x.Role == "Admin" && x.IsActive);
+        if (admin == null) return Unauthorized();
+        if (!admin.EmailVerified)
+            return StatusCode(403, new { message = "Verify your email before purchasing a subscription." });
+        if (admin.MustChangePassword)
+            return StatusCode(403, new { message = "Change your temporary password before subscription checkout." });
+        if (!admin.HospitalId.HasValue)
+            return Conflict(new { message = "Create your clinic before selecting a subscription.", clinicCreationRequired = true });
+
+        var hospitalId = admin.HospitalId.Value;
+        var clinicExists = await LockClinicAsync(hospitalId);
+        if (!clinicExists)
+            return Conflict(new { message = "The Admin's assigned clinic was not found." });
+
+        // An initial purchase is only valid for a clinic that has never
+        // activated a subscription. Expired clinics must use renewal.
+        if (await _context.ClinicSubscriptions.AsNoTracking()
+            .AnyAsync(x => x.HospitalId == hospitalId))
+            return Conflict(new { message = "This clinic already has subscription history. Use renewal or upgrade checkout." });
+
+        if (await _context.SubscriptionPurchases.AnyAsync(x => x.HospitalId == hospitalId && x.ActivatedAt != null))
+            return Conflict(new { message = "Existing activated purchase requires subscription history review." });
+        var blocked = await CheckUnresolvedAsync(hospitalId, admin.Id);
+        if (blocked != null) return blocked;
+
+        var plan = await _context.SubscriptionPlans.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == dto.SubscriptionPlanId && x.IsActive);
+        if (plan == null)
+            return NotFound(new { message = "Active subscription plan not found." });
+        if (!plan.IsAvailableForPurchase)
             return BadRequest(new { message = "Selected subscription plan is not available for checkout." });
-        var existing = await _context.SubscriptionPurchases.FirstOrDefaultAsync(x => x.AdminUserId == admin.Id && x.PurchaseType == "Initial" && x.HospitalId == null && x.ActivatedAt == null);
-        if (existing != null)
-            return Conflict(new { message = "An Initial subscription purchase already exists. Retry or complete that purchase instead of creating another.", purchaseId = existing.Id, paymentStatus = existing.PaymentStatus });
+
+        // Reject new checkout when the saved merchant cannot accept payments.
+        // Existing purchases remain recoverable through their original payment APIs.
+        if (await GetReadyGatewayModeAsync() == null)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+            {
+                message = "Online payment is currently unavailable. Please contact the platform administrator.",
+                code = "PAYMENT_GATEWAY_UNAVAILABLE",
+                paymentGatewayReady = false
+            });
+
         var purchase = new SubscriptionPurchase
         {
-            Name = admin.Name ?? string.Empty, Email = admin.Email ?? string.Empty, MobileNumber = admin.MobileNumber ?? string.Empty,
-            AdminUserId = admin.Id, AdminCreationStatus = "Created",
-            SubscriptionPlanId = plan.Id, PurchaseType = "Initial", PurchasedDurationMonths = plan.DurationMonths,
-            PurchasedIncludesCms = true, PurchasedIncludesLab = plan.IncludesLab, PurchasedIncludesPharmacy = plan.IncludesPharmacy,
-            PurchasedMaxBranches = plan.MaxBranches, PurchasedDailyAppointmentLimit = plan.DailyAppointmentLimit,
-            Amount = plan.Price, GrossNewPlanAmount = plan.Price, FinalPayableAmount = plan.Price,
-            PaymentMethod = method, PaymentStatus = "Pending", CreatedAt = DateTime.UtcNow
+            Name = admin.Name ?? string.Empty,
+            Email = admin.Email ?? string.Empty,
+            MobileNumber = admin.MobileNumber ?? string.Empty,
+            AdminUserId = admin.Id,
+            HospitalId = hospitalId,
+            AdminCreationStatus = "Created",
+            SubscriptionPlanId = plan.Id,
+            PurchaseType = "Initial",
+            PurchasedDurationMonths = plan.DurationMonths,
+            PurchasedIncludesCms = true,
+            PurchasedIncludesLab = plan.IncludesLab,
+            PurchasedIncludesPharmacy = plan.IncludesPharmacy,
+            PurchasedMaxBranches = plan.MaxBranches,
+            PurchasedDailyAppointmentLimit = plan.DailyAppointmentLimit,
+            Amount = plan.Price,
+            GrossNewPlanAmount = plan.Price,
+            FinalPayableAmount = plan.Price,
+            PaymentMethod = method,
+            PaymentStatus = "Pending",
+            CreatedAt = DateTime.UtcNow
         };
+
         _context.SubscriptionPurchases.Add(purchase);
         await _context.SaveChangesAsync();
-        QueueSuperAdminSubscriptionNotification("Initial subscription checkout created", $"Admin {admin.Email} created Initial purchase #{purchase.Id} for plan {plan.Name}; payment pending.");
+        QueueSuperAdminSubscriptionNotification(
+            "Initial subscription checkout created",
+            $"Admin {admin.Email} created Initial purchase #{purchase.Id} for clinic #{hospitalId}, plan {plan.Name}; payment pending.");
         await _context.SaveChangesAsync();
+        await tx.CommitAsync();
+
         return StatusCode(201, new
         {
-            message = "Initial subscription purchase created. Continue to Razorpay payment.",
-            purchaseId = purchase.Id, planId = plan.Id, planName = plan.Name, planType = plan.PlanType,
-            durationMonths = plan.DurationMonths, includesCms = true, includesLab = plan.IncludesLab,
-            includesPharmacy = plan.IncludesPharmacy, maxBranches = purchase.PurchasedMaxBranches,
-            dailyAppointmentLimit = purchase.PurchasedDailyAppointmentLimit, amount = purchase.Amount,
-            currency = "INR", paymentMethod = purchase.PaymentMethod, paymentStatus = purchase.PaymentStatus, paymentGatewayReady = true
+            message = "Initial subscription purchase created for the clinic. Continue to Cashfree payment.",
+            purchaseId = purchase.Id,
+            hospitalId,
+            clinicId = hospitalId,
+            purchaseType = purchase.PurchaseType,
+            planId = plan.Id,
+            planName = plan.Name,
+            planType = plan.PlanType,
+            durationMonths = plan.DurationMonths,
+            includesCms = purchase.PurchasedIncludesCms,
+            includesLab = purchase.PurchasedIncludesLab,
+            includesPharmacy = purchase.PurchasedIncludesPharmacy,
+            maxBranches = purchase.PurchasedMaxBranches,
+            dailyAppointmentLimit = purchase.PurchasedDailyAppointmentLimit,
+            amount = purchase.Amount,
+            currency = "INR",
+            paymentMethod = purchase.PaymentMethod,
+            paymentStatus = purchase.PaymentStatus,
+            paymentGatewayReady = await GetReadyGatewayModeAsync() != null,
+            subscriptionActive = false
         });
     }
 
@@ -610,21 +977,20 @@ public class SubscriptionController : ControllerBase
 
 
     // ============================================================
-    // PUBLIC - LIST PAYMENT METHODS (GATEWAY NOT YET CONFIGURED)
+    // PUBLIC - LIST CMS OWNER PAYMENT METHODS
     // GET /api/subscriptions/payment-methods
+    // Merchant readiness is resolved from the same database credential records
+    // used by the CMS payment settings workflow, not hard-coded appsettings.
+    // This is an availability hint; order creation must independently enforce
+    // merchant readiness and verify credentials before contacting Cashfree.
     // ============================================================
     [AllowAnonymous]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [HttpGet("payment-methods")]
     public async Task<IActionResult> GetPaymentMethods()
     {
-        var settings = await _context.CmsOwnerMerchantSettings.AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == 1);
-        var mode = settings?.Mode;
-        var prefix = $"Payments:CmsOwner:Razorpay:{mode}:";
-        var configured = settings != null && settings.IsEnabled && settings.KycStatus == "Approved" && !string.IsNullOrWhiteSpace(settings.ProviderMerchantAccountId) &&
-            (mode == "Test" || mode == "Live") &&
-            !string.IsNullOrWhiteSpace(_configuration[prefix + "KeyId"]) &&
-            !string.IsNullOrWhiteSpace(_configuration[prefix + "KeySecret"]);
+        var mode = await GetReadyGatewayModeAsync();
+        var configured = mode != null;
         return Ok(new
         {
             gatewayConfigured = configured,
@@ -655,7 +1021,8 @@ public class SubscriptionController : ControllerBase
             return BadRequest(new { message = "Valid purchase ID is required." });
 
         // Never simulate a payment outside Development, including repeat calls.
-        if (!_environment.IsDevelopment())
+        if (!_environment.IsDevelopment() || !_configuration.GetValue<bool>("DemoPayments:Enabled") ||
+            !IsFinancialEnvironmentAllowed("Test"))
             return StatusCode(StatusCodes.Status403Forbidden, new
             {
                 message = "Dummy payments are available only in Development. No money was collected."
@@ -674,11 +1041,15 @@ public class SubscriptionController : ControllerBase
         // concurrent requests both confirming a payment.
         await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
         var purchase = await _context.SubscriptionPurchases
-            .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {dto.PurchaseId} FOR UPDATE")
+            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {dto.PurchaseId}")
             .FirstOrDefaultAsync();
 
         if (purchase == null)
             return NotFound(new { message = "Subscription purchase not found." });
+
+        if (purchase.CashfreeCredentialId.HasValue || !string.IsNullOrWhiteSpace(purchase.GatewayOrderId) ||
+            purchase.IsGatewayPaymentVerified || purchase.ActivatedAt.HasValue)
+            return Conflict(new { message = "A gateway payment attempt cannot be simulated." });
 
         if (!string.Equals(purchase.PaymentMethod, method, StringComparison.OrdinalIgnoreCase))
             return BadRequest(new { message = "Payment method does not match checkout selection." });
@@ -774,7 +1145,7 @@ public class SubscriptionController : ControllerBase
 
         await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
         var purchase = await _context.SubscriptionPurchases
-            .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {dto.PurchaseId} FOR UPDATE")
+            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {dto.PurchaseId}")
             .FirstOrDefaultAsync();
 
         if (purchase == null || !ValidateDemoToken(purchase, dto.DemoToken))
@@ -782,6 +1153,10 @@ public class SubscriptionController : ControllerBase
 
         if (purchase.PurchaseType != "Initial")
             return Conflict(new { message = "Public demo confirmation supports initial checkout only." });
+        if (purchase.CashfreeCredentialId.HasValue || !string.IsNullOrWhiteSpace(purchase.GatewayOrderId) ||
+            purchase.IsGatewayPaymentVerified || purchase.ActivatedAt.HasValue)
+            return Conflict(new { message = "A gateway payment attempt cannot be simulated." });
+
         if (!string.Equals(purchase.PaymentMethod, method, StringComparison.OrdinalIgnoreCase))
             return BadRequest(new { message = "Payment method does not match checkout." });
         if (purchase.PaymentStatus != "Pending" && purchase.PaymentStatus != "Failed")
@@ -835,7 +1210,7 @@ public class SubscriptionController : ControllerBase
     // This feature deliberately does not use DemoPayments:Enabled.
     // Development-only simulation; writes Paid/PaidAt for end-to-end testing. Never enable for real customers.
     private bool DemoPreviewEnabled() =>
-        _environment.IsDevelopment() &&
+        _environment.IsDevelopment() && IsFinancialEnvironmentAllowed("Test") &&
         _configuration.GetValue<bool>("DemoPayments:PreviewEnabled") &&
         Encoding.UTF8.GetByteCount(_configuration["DemoPayments:SigningKey"] ?? "") >= 32;
 
@@ -851,7 +1226,7 @@ public class SubscriptionController : ControllerBase
 
     private bool ValidateDemoToken(SubscriptionPurchase purchase, string suppliedToken)
     {
-        // CreatedAt is stored in UTC; MySQL typically reads it back
+        // CreatedAt is stored in UTC; SQL Server typically reads it back
         // with DateTimeKind.Unspecified, so interpret it explicitly as UTC.
         var createdAtUtc = DateTime.SpecifyKind(purchase.CreatedAt, DateTimeKind.Utc);
         if (createdAtUtc.AddMinutes(30) < DateTime.UtcNow)
@@ -875,7 +1250,8 @@ public class SubscriptionController : ControllerBase
             return BadRequest(new { message = "Valid subscription plan is required." });
 
         var userId = GetCurrentUserId();
-        var admin = await _context.Users.AsNoTracking()
+        await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+        var admin = await _context.Users.FromSqlInterpolated($"SELECT * FROM [Users] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {userId}")
             .FirstOrDefaultAsync(x => x.Id == userId && x.Role == "Admin" && x.IsActive);
         if (admin == null) return Unauthorized();
         if (!admin.HospitalId.HasValue)
@@ -885,29 +1261,35 @@ public class SubscriptionController : ControllerBase
         if (method == null)
             return BadRequest(new { message = "Payment method must be UPI, Card, or NetBanking." });
 
+        if (!admin.EmailVerified || admin.MustChangePassword)
+            return StatusCode(403, new { message = "Complete account verification before checkout." });
+        if (!await LockClinicAsync(admin.HospitalId.Value)) return Conflict(new { message = "Clinic not found." });
+        var blocked = await CheckUnresolvedAsync(admin.HospitalId.Value, admin.Id);
+        if (blocked != null) return blocked;
+        var now = DateTime.UtcNow;
         var plan = await _context.SubscriptionPlans.AsNoTracking()
             .FirstOrDefaultAsync(x => x.Id == dto.SubscriptionPlanId && x.IsActive);
-        if (plan == null || plan.Price <= 0 || !IsValidDuration(plan.DurationMonths) || !plan.IncludesCms)
+        if (plan == null || !plan.IsAvailableForPurchase)
             return BadRequest(new { message = "Valid active paid plan is required." });
 
-        // Downgrades need an explicit active-branch selection workflow before activation.
-        var currentActive = await _context.ClinicSubscriptions.AsNoTracking()
-            .Include(x => x.SubscriptionPlan)
-            .Where(x => x.HospitalId == admin.HospitalId && x.Status == "Active" &&
-                        x.StartDate <= DateTime.UtcNow && x.EndDate > DateTime.UtcNow)
-            .OrderByDescending(x => x.StartDate).FirstOrDefaultAsync();
-        if (currentActive != null && Tier(plan.PlanType) < Tier(currentActive.SubscriptionPlan?.PlanType))
-            return Conflict(new { message = "Downgrade requires choosing the branches that remain active. This workflow is not implemented yet." });
+        var previous = await _context.ClinicSubscriptions.AsNoTracking().Include(x => x.SubscriptionPlan)
+            .Where(x => x.HospitalId == admin.HospitalId && x.SupersededAt == null &&
+                x.SupersededBySubscriptionId == null)
+            .OrderByDescending(x => x.EndDate).ThenByDescending(x => x.Id).FirstOrDefaultAsync();
+        if (previous == null || !plan.CanRenewFrom(previous, now))
+            return Conflict(new { message = "Renewal requires an eligible active or expired subscription and compatible plan." });
+        if (await _context.Branches.CountAsync(x => x.HospitalId == admin.HospitalId && x.IsActive) > plan.MaxBranches)
+            return Conflict(new { message = "Selected plan cannot accommodate the current active branches." });
 
-        var existing = await _context.SubscriptionPurchases.AsNoTracking()
-            .Where(x => x.AdminUserId == admin.Id && x.HospitalId == admin.HospitalId &&
-                        (x.PaymentStatus == "Pending" || x.PaymentStatus == "Failed" ||
-                         (x.PaymentStatus == "Paid" && x.ActivatedAt == null)) &&
-                        x.AdminCreationStatus == "Created" && x.PurchaseType == "Renewal")
-            .OrderByDescending(x => x.CreatedAt)
-            .FirstOrDefaultAsync();
-        if (existing != null)
-            return Conflict(new { message = "An unactivated renewal already exists. Retry its payment or activate it before creating another.", purchaseId = existing.Id, paymentStatus = existing.PaymentStatus });
+        // Reject new checkout when the saved merchant cannot accept payments.
+        // Existing purchases remain recoverable through their original payment APIs.
+        if (await GetReadyGatewayModeAsync() == null)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+            {
+                message = "Online payment is currently unavailable. Please contact the platform administrator.",
+                code = "PAYMENT_GATEWAY_UNAVAILABLE",
+                paymentGatewayReady = false
+            });
 
         var purchase = new SubscriptionPurchase
         {
@@ -940,6 +1322,7 @@ public class SubscriptionController : ControllerBase
             $"Admin #{admin.Id}. Plan: {plan.Name}; amount: ₹{purchase.Amount:F2}. " +
             "Payment pending; no money collected.");
         await _context.SaveChangesAsync();
+        await tx.CommitAsync();
         return Ok(new
         {
             message = "Renewal checkout created. No payment was collected.",
@@ -957,7 +1340,7 @@ public class SubscriptionController : ControllerBase
             amount = purchase.Amount,
             paymentMethod = purchase.PaymentMethod,
             paymentStatus = purchase.PaymentStatus,
-            paymentGatewayReady = false
+            paymentGatewayReady = await GetReadyGatewayModeAsync() != null
         });
     }
 
@@ -973,15 +1356,24 @@ public class SubscriptionController : ControllerBase
         if (dto == null || dto.SubscriptionPlanId <= 0)
             return BadRequest(new { message = "Valid new subscription plan is required." });
 
-        var admin = await _context.Users.AsNoTracking().FirstOrDefaultAsync(x =>
-            x.Id == GetCurrentUserId() && x.Role == "Admin" && x.IsActive);
+        var userId = GetCurrentUserId();
+        await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+        var admin = await _context.Users.FromSqlInterpolated($"SELECT * FROM [Users] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {userId}").FirstOrDefaultAsync(x =>
+            x.Id == userId && x.Role == "Admin" && x.IsActive);
         if (admin == null) return Unauthorized();
         if (!admin.HospitalId.HasValue) return Conflict(new { message = "Clinic onboarding required." });
         var method = NormalizePaymentMethod(dto.PaymentMethod);
         if (method == null) return BadRequest(new { message = "Invalid payment method." });
 
         var now = DateTime.UtcNow;
-        await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+        if (!admin.EmailVerified || admin.MustChangePassword)
+            return StatusCode(403, new { message = "Complete account verification before checkout." });
+        if (!await LockClinicAsync(admin.HospitalId.Value)) return Conflict(new { message = "Clinic not found." });
+        var blocked = await CheckUnresolvedAsync(admin.HospitalId.Value, admin.Id);
+        if (blocked != null) return blocked;
+        if (await _context.ClinicSubscriptions.AnyAsync(x => x.HospitalId == admin.HospitalId &&
+            x.Status == "Active" && x.StartDate > now && x.SupersededAt == null))
+            return Conflict(new { message = "A scheduled renewal exists; upgrade requires review." });
         var current = await _context.ClinicSubscriptions
             .Include(x => x.SubscriptionPlan)
             .Where(x => x.HospitalId == admin.HospitalId && x.Status == "Active" &&
@@ -992,14 +1384,8 @@ public class SubscriptionController : ControllerBase
             x.Id == dto.SubscriptionPlanId && x.IsActive && x.IncludesCms);
         if (plan == null || plan.Price <= 0 || !IsValidDuration(plan.DurationMonths))
             return BadRequest(new { message = "Valid active new plan required." });
-        var oldTier = Tier(current.SubscriptionPlan?.PlanType);
-        var newTier = Tier(plan.PlanType);
-        if (oldTier < 1 || newTier <= oldTier)
-            return Conflict(new { message = "Upgrade requires a higher tier: Basic to Super/Premium, or Super to Premium." });
-        if (await _context.SubscriptionPurchases.AnyAsync(x =>
-            x.HospitalId == admin.HospitalId && x.PurchaseType == "Upgrade" &&
-            x.ActivatedAt == null && (x.PaymentStatus == "Pending" || x.PaymentStatus == "Paid")))
-            return Conflict(new { message = "Complete or cancel the existing upgrade checkout first." });
+        if (!plan.CanUpgradeFrom(current, now))
+            return Conflict(new { message = "Upgrade requires a higher tier and preservation of purchased entitlements." });
 
         // Use elapsed ticks rather than rounded whole days for the unused portion.
         // Current.Amount is the eligible paid amount stored on the active subscription.
@@ -1009,6 +1395,17 @@ public class SubscriptionController : ControllerBase
             current.Amount * remainingTicks / totalTicks, 2, MidpointRounding.AwayFromZero);
         credit = Math.Min(Math.Max(0m, credit), plan.Price);
         var payable = plan.Price - credit;
+        if (payable <= 0m) return Conflict(new { message = "Zero-balance upgrades require a separate authorization workflow." });
+
+        // Reject new checkout when the saved merchant cannot accept payments.
+        // Existing purchases remain recoverable through their original payment APIs.
+        if (await GetReadyGatewayModeAsync() == null)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+            {
+                message = "Online payment is currently unavailable. Please contact the platform administrator.",
+                code = "PAYMENT_GATEWAY_UNAVAILABLE",
+                paymentGatewayReady = false
+            });
 
         var purchase = new SubscriptionPurchase
         {
@@ -1056,14 +1453,14 @@ public class SubscriptionController : ControllerBase
             maxBranches = purchase.PurchasedMaxBranches,
             dailyAppointmentLimit = purchase.PurchasedDailyAppointmentLimit,
             paymentStatus = "Pending",
-            paymentGatewayReady = false,
+            paymentGatewayReady = await GetReadyGatewayModeAsync() != null,
             message = payable == 0m
                 ? "Zero-balance upgrade quote created. Requires trusted server-side authorization before activation."
                 : "Upgrade checkout created. No payment collected."
         });
     }
 
-    // PAYMENTS - Only independently verified Razorpay purchases can activate.
+    // PAYMENTS - Only independently verified Cashfree purchases can activate.
     // A simulated Paid flag cannot activate a real subscription.
     [Authorize(Roles = "Admin")]
     [HttpPost("upgrades/{purchaseId:int}/activate")]
@@ -1075,16 +1472,16 @@ public class SubscriptionController : ControllerBase
         if (!admin.HospitalId.HasValue) return Conflict(new { message = "Clinic onboarding required." });
         await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
         var purchase = await _context.SubscriptionPurchases
-            .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE")
+            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {purchaseId}")
             .FirstOrDefaultAsync(x => x.PurchaseType == "Upgrade" && x.AdminUserId == admin.Id && x.HospitalId == admin.HospitalId);
         if (purchase == null) return NotFound(new { message = "Upgrade purchase not found." });
         if (purchase.ActivatedAt.HasValue)
-            return Conflict(new { message = "Upgrade already activated." });
+            return Ok(new { message = "Upgrade already activated.", purchaseId, subscriptionActivated = true, alreadyProcessed = true });
         // PAYMENTS - UPGRADE ACTIVATION SECURITY
-        if (!HasVerifiedCmsGatewayPayment(purchase))
+        if (!await HasVerifiedCmsGatewayPaymentAsync(purchase))
             return Conflict(new
             {
-                message = "Upgrade requires a verified Razorpay payment.",
+                message = "Upgrade requires a verified Cashfree payment.",
                 purchaseId = purchase.Id,
                 paymentStatus = purchase.PaymentStatus,
                 isGatewayPaymentVerified = purchase.IsGatewayPaymentVerified
@@ -1092,7 +1489,7 @@ public class SubscriptionController : ControllerBase
         if (!purchase.OriginalSubscriptionId.HasValue)
             return Conflict(new { message = "Original subscription missing." });
         var current = await _context.ClinicSubscriptions
-            .FromSqlInterpolated($"SELECT * FROM ClinicSubscriptions WHERE Id = {purchase.OriginalSubscriptionId.Value} FOR UPDATE")
+            .FromSqlInterpolated($"SELECT * FROM [ClinicSubscriptions] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {purchase.OriginalSubscriptionId.Value}")
             .FirstOrDefaultAsync();
         var now = DateTime.UtcNow;
         if (current == null || current.HospitalId != admin.HospitalId || current.Status != "Active" ||
@@ -1125,13 +1522,17 @@ public class SubscriptionController : ControllerBase
         current.SupersededAt = now;
         current.SupersededBySubscriptionId = replacement.Id;
         purchase.ActivatedAt = now;
-        QueueSuperAdminSubscriptionNotification("Subscription Upgrade Activated",
-            $"Upgrade #{purchase.Id} activated for clinic #{current.HospitalId} after verified Razorpay payment.");
+        QueueSuperAdminSubscriptionNotification(
+            PaymentModePolicy.GetNotificationTitle("Subscription Upgrade Activated", purchase.GatewayMode),
+            PaymentModePolicy.GetNotificationMessage($"Upgrade #{purchase.Id} activated for clinic #{current.HospitalId} after verified Cashfree payment.", purchase.GatewayMode));
         await _context.SaveChangesAsync();
         await tx.CommitAsync();
         return Ok(new
         {
             message = "Verified paid upgrade activated successfully.",
+            gatewayMode = purchase.GatewayMode,
+            isSandbox = purchase.GatewayMode == "Test",
+            realPaymentConfirmed = purchase.GatewayMode == "Live",
             purchaseId = purchase.Id,
             subscriptionId = replacement.Id,
             startDate = replacement.StartDate,
@@ -1170,15 +1571,21 @@ public class SubscriptionController : ControllerBase
             .Select(x => new
             {
                 purchaseId = x.Id,
+                x.PurchaseType,
                 x.SubscriptionPlanId,
                 planName = x.SubscriptionPlan.Name,
                 planType = x.SubscriptionPlan.PlanType,
+                durationMonths = x.PurchasedDurationMonths,
                 x.Amount,
                 x.PurchasedMaxBranches,
                 x.PurchasedDailyAppointmentLimit,
                 x.PaymentMethod,
                 x.PaymentStatus,
+                status = x.ActivatedAt.HasValue ? "Activated" : x.PaymentStatus,
+                x.GatewayPaymentId,
                 x.TransactionReference,
+                x.IsGatewayPaymentVerified,
+                x.GatewayMode,
                 x.PaymentFailureReason,
                 x.PaymentAttemptCount,
                 x.LastPaymentAttemptAt,
@@ -1216,7 +1623,7 @@ public class SubscriptionController : ControllerBase
         // Without UPDLOCK, simultaneous activation requests can both read
         // ActivatedAt == null before either one commits.
         var purchase = await _context.SubscriptionPurchases
-            .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE")
+            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {purchaseId}")
             .Include(x => x.SubscriptionPlan)
             .FirstOrDefaultAsync(x => x.AdminUserId == admin.Id &&
                 x.HospitalId == admin.HospitalId && x.AdminCreationStatus == "Created" && x.PurchaseType == "Renewal");
@@ -1224,12 +1631,12 @@ public class SubscriptionController : ControllerBase
         if (purchase.PurchaseType != "Renewal")
             return Conflict(new { message = "Initial subscription purchases cannot be activated as renewals." });
         if (purchase.ActivatedAt.HasValue)
-            return Conflict(new { message = "Renewal already activated." });
+            return Ok(new { message = "Renewal already activated.", purchaseId, subscriptionActivated = true, alreadyProcessed = true });
         // PAYMENTS - RENEWAL ACTIVATION SECURITY
-        if (!HasVerifiedCmsGatewayPayment(purchase))
+        if (!await HasVerifiedCmsGatewayPaymentAsync(purchase))
             return Conflict(new
             {
-                message = "Renewal requires a verified Razorpay payment.",
+                message = "Renewal requires a verified Cashfree payment.",
                 purchaseId = purchase.Id,
                 paymentStatus = purchase.PaymentStatus,
                 isGatewayPaymentVerified = purchase.IsGatewayPaymentVerified
@@ -1238,7 +1645,7 @@ public class SubscriptionController : ControllerBase
         // Initial purchases are created before the Admin/clinic exists; renewals
         // are created after clinic assignment. ActivatedAt also guards replay.
         var hasOriginalClinicSubscription = await _context.ClinicSubscriptions
-            .AnyAsync(x => x.HospitalId == admin.HospitalId && x.CreatedByUserId == admin.Id);
+            .AnyAsync(x => x.HospitalId == admin.HospitalId);
         if (!hasOriginalClinicSubscription)
             return Conflict(new { message = "Initial clinic subscription must be activated through clinic onboarding." });
         if (purchase.SubscriptionPlan == null ||
@@ -1246,12 +1653,14 @@ public class SubscriptionController : ControllerBase
             !purchase.PurchasedIncludesCms)
             return Conflict(new { message = "Invalid purchased plan or CMS entitlement." });
 
+        if (await _context.Branches.CountAsync(x => x.HospitalId == admin.HospitalId && x.IsActive) > purchase.PurchasedMaxBranches)
+            return Conflict(new { message = "Purchased plan cannot accommodate current active branches. Payment retained for review." });
         var now = DateTime.UtcNow;
         var activeSubscriptions = await _context.ClinicSubscriptions
-            .Where(x => x.HospitalId == admin.HospitalId && x.Status == "Active")
+            .Where(x => x.HospitalId == admin.HospitalId && x.Status == "Active" && x.SupersededAt == null)
             .ToListAsync();
         var lastEnd = activeSubscriptions
-            .Where(x => x.EndDate > now)
+            .Where(x => x.EndDate > now && x.SupersededAt == null)
             .Select(x => x.EndDate)
             .DefaultIfEmpty(now)
             .Max();
@@ -1281,16 +1690,19 @@ public class SubscriptionController : ControllerBase
         _context.ClinicSubscriptions.Add(renewal);
         purchase.ActivatedAt = now;
         QueueSuperAdminSubscriptionNotification(
-            "Subscription Renewal Activated",
-            $"Subscription renewal purchase #{purchase.Id} activated for clinic #{renewal.HospitalId}. " +
+            PaymentModePolicy.GetNotificationTitle("Subscription Renewal Activated", purchase.GatewayMode),
+            PaymentModePolicy.GetNotificationMessage($"Subscription renewal purchase #{purchase.Id} activated for clinic #{renewal.HospitalId}. " +
             $"Amount: ₹{renewal.Amount:F2}; coverage: {renewal.StartDate:yyyy-MM-dd} " +
-            $"through {renewal.EndDate:yyyy-MM-dd} UTC.");
+            $"through {renewal.EndDate:yyyy-MM-dd} UTC.", purchase.GatewayMode));
         await _context.SaveChangesAsync();
         await tx.CommitAsync();
 
         return Ok(new
         {
             message = "Paid renewal activated successfully.",
+            gatewayMode = purchase.GatewayMode,
+            isSandbox = purchase.GatewayMode == "Test",
+            realPaymentConfirmed = purchase.GatewayMode == "Live",
             purchaseId = purchase.Id,
             subscriptionId = renewal.Id,
             hospitalId = renewal.HospitalId,
@@ -1328,20 +1740,3 @@ public class SubscriptionController : ControllerBase
         public string? SimulateResult { get; set; }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

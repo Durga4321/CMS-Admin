@@ -70,11 +70,11 @@ public static class ScheduleAvailabilityHelper
         // A time change replaces the normal window for that branch for this date.
         foreach (var change in overrides.Where(o => o.OverrideType == "TimeChange" && o.BranchId.HasValue))
         {
-            windows.RemoveAll(w => w.BranchId == change.BranchId.Value);
+            windows.RemoveAll(w => w.BranchId == change.BranchId!.Value);
             if (change.WorkStart.HasValue && change.WorkEnd.HasValue)
             {
                 windows.Add(new DoctorAvailabilityWindow(
-                    change.BranchId.Value,
+                    change.BranchId!.Value,
                     change.WorkStart.Value,
                     change.WorkEnd.Value,
                     change.BreakStart,
@@ -109,7 +109,7 @@ public static class ScheduleAvailabilityHelper
             }
 
             windows.Add(new DoctorAvailabilityWindow(
-                shift.BranchId.Value, start, end, shift.BreakStart, shift.BreakEnd,
+                shift.BranchId!.Value, start, end, shift.BreakStart, shift.BreakEnd,
                 "BranchShift", null, shift.Id));
         }
 

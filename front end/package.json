@@ -18,13 +18,13 @@
     "xlsx": "^0.18.5"
   },
   "scripts": {
-    "start": "node scripts/start-dev.mjs",
-    "dev": "node scripts/start-dev.mjs",
-    "start:vite": "vite --host 0.0.0.0",
+    "start": "vite --config src/setupProxy.js --host 0.0.0.0 --open",
+    "dev": "vite --config src/setupProxy.js --host 0.0.0.0 --open",
+    "start:vite": "vite --config src/setupProxy.js --host 0.0.0.0",
     "start:cra": "react-scripts start",
-    "build": "vite build",
+    "build": "vite build --config src/setupProxy.js",
     "build:cra": "react-scripts build",
-    "build:pwa": "vite build && npx workbox generateSW workbox-config.js",
+    "build:pwa": "vite build --config src/setupProxy.js && npx workbox generateSW workbox-config.js",
     "test": "react-scripts test",
     "eject": "react-scripts eject",
     "cap:copy": "npx cap copy",
@@ -58,5 +58,12 @@
     "http-proxy-middleware": "^4.0.0",
     "vite": "^8.2.2",
     "workbox-cli": "^6.5.4"
+  },
+  "jest": {
+    "moduleNameMapper": {
+      "^react-router-dom$": "<rootDir>/node_modules/react-router-dom/dist/index.js",
+      "^react-router/dom$": "<rootDir>/node_modules/react-router/dist/development/dom-export.js",
+      "^react-router$": "<rootDir>/node_modules/react-router/dist/development/index.js"
+    }
   }
 }

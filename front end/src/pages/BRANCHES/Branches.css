@@ -651,7 +651,7 @@
 
 .branches-modal {
   width: 100%;
-  max-width: 960px;
+  max-width: 720px;
   max-height: min(92vh, calc(100vh - 32px));
   margin: auto;
   display: flex;
@@ -789,19 +789,6 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   padding: 16px 22px 14px;
-}
-
-.branches-form-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  align-content: start;
-  gap: 8px 12px;
-}
-
-@media (max-width: 900px) {
-  .branches-form-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 
 .branches-form::-webkit-scrollbar {
@@ -979,10 +966,6 @@
     padding: 16px;
   }
 
-  .branches-form-grid {
-    grid-template-columns: 1fr;
-  }
-
   .branches-view-grid {
     grid-template-columns: 1fr;
     padding: 16px;
@@ -1043,69 +1026,4 @@ html body :is(.content, .dr-layout-content, .rc-content, .lab-main, .nurse-conte
 
 @media screen {
   html body .content .branches-clinic-band > b { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
-}
-
-/* Compact the Add/Edit Branch dialog so its complete form fits in one view. */
-html body .branches-modal {
-  max-height: calc(100dvh - 24px);
-}
-
-html body .branches-modal .branches-modal-header {
-  padding: 9px 18px;
-}
-
-html body .branches-modal .branches-modal-icon {
-  width: 36px;
-  height: 36px;
-}
-
-html body .branches-modal .branches-modal-close {
-  width: 32px;
-  height: 32px;
-}
-
-html body .branches-modal .branches-form {
-  gap: 7px 10px;
-  padding: 10px 18px 8px;
-}
-
-html body .branches-modal .branches-form-grid {
-  gap: 6px 10px;
-}
-
-html body .branches-modal .branches-field {
-  gap: 2px;
-}
-
-html body .branches-modal .branches-field label {
-  font-size: 0.76rem;
-  line-height: 1.15;
-}
-
-html body .branches-modal .branches-field input,
-html body .branches-modal .branches-field select {
-  height: 32px;
-  padding: 0 10px;
-  font-size: 0.82rem;
-}
-
-html body .branches-modal .branches-field textarea {
-  min-height: 42px;
-  padding: 6px 10px;
-  font-size: 0.82rem;
-}
-
-html body .branches-modal .branches-modal-actions {
-  gap: 8px;
-  margin-top: 2px;
-  padding-top: 7px;
-  padding-bottom: 2px;
-}
-
-html body .branches-modal .branches-secondary-button,
-html body .branches-modal .branches-save-button {
-  height: 34px;
-  padding-right: 16px;
-  padding-left: 16px;
-  font-size: 0.82rem;
 }

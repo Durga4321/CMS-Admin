@@ -13,9 +13,9 @@ public class CreateStaffDto
     { get; set; }
 
    
-    public string Email { get; set; }
+    public string Email { get; set; } = null!;
     
-    public string Phone { get; set; }
+    public string Phone { get; set; } = null!;
 
     // =====================================================
     // STAFF ROLE

@@ -3518,6 +3518,11 @@
   font-weight: 700;
 }
 
+.booking-required-mark {
+  color: #dc2626;
+  margin-left: 3px;
+}
+
 .booking-field-group input,
 .booking-field-group textarea {
   width: 100%;

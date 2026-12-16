@@ -1,5 +1,4 @@
-﻿
-using System;
+﻿using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -7,13 +6,14 @@ using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Services;
 
 /// <summary>
 /// Tracks and controls hospital payment recovery attempts.
-/// Does not create Razorpay payments, capture funds,
+/// Does not create Cashfree payments, capture funds,
 /// issue refunds, or allocate invoice payments.
 /// </summary>
 public sealed class HospitalPaymentRecoveryService
@@ -22,6 +22,8 @@ public sealed class HospitalPaymentRecoveryService
     private readonly HospitalPaymentRecoveryLockService _lockService;
     private readonly ILogger<HospitalPaymentRecoveryService> _logger;
 
+    private readonly IConfiguration _configuration;
+    private readonly IHostEnvironment? _environment;
     private readonly int _maxAttempts;
     private readonly int _initialRetryDelayMinutes;
 
@@ -29,11 +31,14 @@ public sealed class HospitalPaymentRecoveryService
         AppDbContext db,
         HospitalPaymentRecoveryLockService lockService,
         IConfiguration configuration,
-        ILogger<HospitalPaymentRecoveryService> logger)
+        ILogger<HospitalPaymentRecoveryService> logger,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _lockService = lockService;
         _logger = logger;
+        _configuration = configuration;
+        _environment = environment;
 
         _maxAttempts = Math.Clamp(
             configuration.GetValue<int?>(
@@ -50,7 +55,7 @@ public sealed class HospitalPaymentRecoveryService
 
     /// <summary>
     /// Starts a recovery attempt under the existing
-    /// MySQL named lock.
+    /// SQL Server application lock.
     ///
     /// Returns null when another process owns the lock.
     /// </summary>
@@ -69,8 +74,6 @@ public sealed class HospitalPaymentRecoveryService
             gatewayPaymentId,
             orderId,
             qrId);
-
-        gatewayPaymentId = gatewayPaymentId.Trim();
 
         await using var paymentLock =
             await _lockService.TryAcquireAsync(
@@ -113,7 +116,9 @@ public sealed class HospitalPaymentRecoveryService
                 nameof(hospitalId));
 
         if (string.IsNullOrWhiteSpace(gatewayPaymentId) ||
-            gatewayPaymentId.Trim().Length > 150)
+            gatewayPaymentId.Length > 150 ||
+            gatewayPaymentId != gatewayPaymentId.Trim() ||
+            gatewayPaymentId.Any(char.IsControl))
         {
             throw new ArgumentException(
                 "A valid gateway payment ID is required.",
@@ -136,14 +141,8 @@ public sealed class HospitalPaymentRecoveryService
                 "Order recovery requires exactly one valid OrderId.");
         }
 
-        if (paymentSource == "Qr" &&
-            (!qrId.HasValue ||
-             qrId.Value <= 0 ||
-             orderId.HasValue))
-        {
-            throw new ArgumentException(
-                "QR recovery requires exactly one valid QrId.");
-        }
+        if (paymentSource == "Qr")
+            throw new InvalidOperationException("Cashfree QR recovery is not enabled yet.");
     }
 
     /// <summary>
@@ -187,12 +186,36 @@ public sealed class HospitalPaymentRecoveryService
 
             if (order == null ||
                 string.IsNullOrWhiteSpace(order.GatewayOrderId) ||
-                order.Mode is not ("Test" or "Live"))
+                !PaymentModePolicy.IsValidMode(order.Mode) ||
+                !order.CashfreeCredentialId.HasValue ||
+                order.CashfreeCredentialId.Value <= 0 ||
+                order.Amount <= 0 || order.Currency != "INR" ||
+                order.Status is not ("Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed"))
             {
                 throw new InvalidOperationException(
                     "Hospital payment order is missing " +
                     "or has invalid gateway identity.");
             }
+
+            if (!IsFinancialEnvironmentAllowed(order.Mode))
+                throw new InvalidOperationException("Recovery mode does not match the configured financial database environment.");
+
+            if (decimal.Round(order.Amount, 2) != order.Amount)
+                throw new InvalidOperationException("Invalid order amount precision.");
+
+            var credential = await _db.CashfreeMerchantCredentials.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == order.CashfreeCredentialId.Value,
+                    cancellationToken);
+            if (credential == null || !credential.IsVerified ||
+                !credential.HasStoredCredentials() ||
+                !credential.MatchesHistoricalPayment(
+                    CashfreeMerchantCredential.MerchantTypeHospital, hospitalId, order.Mode))
+                throw new InvalidOperationException("Original Cashfree merchant credential is invalid.");
+
+            if (await _db.BillingPaymentTransactions.AsNoTracking().AnyAsync(x =>
+                x.PaymentMethod == "Cashfree" && x.ReferenceNumber == gatewayPaymentId,
+                cancellationToken))
+                throw new InvalidOperationException("Existing billing ledger entry requires review.");
 
             if (!string.IsNullOrWhiteSpace(order.GatewayPaymentId) &&
                 order.GatewayPaymentId != gatewayPaymentId)
@@ -200,32 +223,6 @@ public sealed class HospitalPaymentRecoveryService
                 throw new InvalidOperationException(
                     "Gateway payment ID conflicts with " +
                     "the existing order payment ID.");
-            }
-        }
-        else
-        {
-            var qr = await _db.HospitalPaymentQrs
-                .AsNoTracking()
-                .SingleOrDefaultAsync(x =>
-                    x.Id == qrId!.Value &&
-                    x.HospitalId == hospitalId,
-                    cancellationToken);
-
-            if (qr == null ||
-                string.IsNullOrWhiteSpace(qr.GatewayQrId) ||
-                qr.Mode is not ("Test" or "Live"))
-            {
-                throw new InvalidOperationException(
-                    "Hospital QR payment is missing " +
-                    "or has invalid gateway identity.");
-            }
-
-            if (!string.IsNullOrWhiteSpace(qr.GatewayPaymentId) &&
-                qr.GatewayPaymentId != gatewayPaymentId)
-            {
-                throw new InvalidOperationException(
-                    "Gateway payment ID conflicts with " +
-                    "the existing QR payment ID.");
             }
         }
 
@@ -328,6 +325,9 @@ public sealed class HospitalPaymentRecoveryService
         string? errorMessage = null,
         CancellationToken cancellationToken = default)
     {
+        if (attemptId <= 0)
+            throw new ArgumentOutOfRangeException(nameof(attemptId));
+
         if (status is not
             ("Succeeded" or "Failed" or "ManualReview"))
         {
@@ -348,11 +348,25 @@ public sealed class HospitalPaymentRecoveryService
                 "Recovery attempt not found.");
         }
 
+        // Normalize exhausted retries before checking idempotent completion.
+        if (status == "Failed" && attempt.AttemptNumber >= _maxAttempts)
+        {
+            status = "ManualReview";
+            errorMessage ??= "Maximum recovery attempts reached.";
+        }
+
+        // Repeated completion with the same outcome is harmless.
+        if (attempt.Status == status)
+            return;
+
         if (attempt.Status != "Processing")
         {
             throw new InvalidOperationException(
                 "Only processing attempts can be completed.");
         }
+
+        if (status == "Succeeded" && !await HasConfirmedAllocationAsync(attempt, cancellationToken))
+            throw new InvalidOperationException("Recovery success requires matching committed Cashfree order and billing ledger evidence.");
 
         var now = DateTime.UtcNow;
 
@@ -367,26 +381,13 @@ public sealed class HospitalPaymentRecoveryService
         if (status == "Failed" &&
             attempt.AttemptNumber < _maxAttempts)
         {
-            var multiplier = 1L << Math.Min(
-                attempt.AttemptNumber - 1,
-                20);
+            var multiplier = 1L << Math.Clamp(attempt.AttemptNumber - 1, 0, 20);
 
             var delay = Math.Min(
                 1440L,
                 _initialRetryDelayMinutes * multiplier);
 
             nextRetry = now.AddMinutes(delay);
-        }
-
-        // Exhausted retry attempts must require manual review.
-        if (status == "Failed" &&
-            attempt.AttemptNumber >= _maxAttempts)
-        {
-            status = "ManualReview";
-            nextRetry = null;
-
-            safeError ??=
-                "Maximum recovery attempts reached.";
         }
 
         var updated = await _db.HospitalPaymentRecoveryAttempts
@@ -407,6 +408,16 @@ public sealed class HospitalPaymentRecoveryService
 
         if (updated != 1)
         {
+            // A concurrent completion may already have recorded the same result.
+            var currentStatus = await _db.HospitalPaymentRecoveryAttempts
+                .AsNoTracking()
+                .Where(x => x.Id == attemptId)
+                .Select(x => x.Status)
+                .SingleOrDefaultAsync(cancellationToken);
+
+            if (currentStatus == status)
+                return;
+
             throw new InvalidOperationException(
                 "Recovery attempt was changed concurrently.");
         }
@@ -419,9 +430,49 @@ public sealed class HospitalPaymentRecoveryService
             nextRetry);
     }
 
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _db, mode, _environment);
+
+    // Read-only confirmation: the shared allocator remains the financial writer.
+    private async Task<bool> HasConfirmedAllocationAsync(
+        HospitalPaymentRecoveryAttempt attempt, CancellationToken ct)
+    {
+        if (attempt.PaymentSource != "Order" || attempt.HospitalPaymentOrderId is not > 0 ||
+            attempt.HospitalPaymentQrId.HasValue) return false;
+        var order = await _db.HospitalPaymentOrders.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.Id == attempt.HospitalPaymentOrderId && x.HospitalId == attempt.HospitalId, ct);
+        if (order == null || !IsFinancialEnvironmentAllowed(order.Mode) ||
+            order.Status != "Captured" || order.CashfreeCredentialId is not > 0 ||
+            order.GatewayPaymentId != attempt.GatewayPaymentId ||
+            string.IsNullOrWhiteSpace(order.GatewayOrderId) || order.Amount <= 0m ||
+            order.Currency != "INR") return false;
+        var credential = await _db.CashfreeMerchantCredentials.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.Id == order.CashfreeCredentialId.Value, ct);
+        if (credential == null || !credential.IsVerified || !credential.HasStoredCredentials() ||
+            !credential.MatchesHistoricalPayment(CashfreeMerchantCredential.MerchantTypeHospital,
+                attempt.HospitalId, order.Mode)) return false;
+        var captures = await _db.HospitalPaymentTransactions.AsNoTracking().Where(x =>
+            x.GatewayPaymentId == attempt.GatewayPaymentId).Take(2).ToListAsync(ct);
+        if (captures.Count != 1) return false;
+        var capture = captures[0];
+        if (capture.HospitalId != attempt.HospitalId || capture.HospitalPaymentOrderId != order.Id ||
+            capture.HospitalPaymentQrId.HasValue || capture.PaymentSource != "Order" ||
+            capture.Status != "Captured" || capture.Mode != order.Mode || capture.Amount != order.Amount ||
+            capture.BillingId != order.BillingId || capture.GatewayOrderId != order.GatewayOrderId)
+            return false;
+        var ledgers = await _db.BillingPaymentTransactions.AsNoTracking().Where(x =>
+            x.PaymentMethod == "Cashfree" && x.ReferenceNumber == attempt.GatewayPaymentId)
+            .Take(2).ToListAsync(ct);
+        if (ledgers.Count != 1) return false;
+        var ledger = ledgers[0];
+        return ledger.Id == capture.BillingPaymentTransactionId && ledger.HospitalId == attempt.HospitalId &&
+               ledger.BillingId == order.BillingId && ledger.BranchId == order.BranchId &&
+               ledger.Amount == order.Amount && ledger.Status == "Paid";
+    }
+
     /// <summary>
     /// Marks stale Processing attempts as ManualReview.
-    /// No payment allocation or Razorpay calls are performed.
+    /// No payment allocation or Cashfree calls are performed.
     /// </summary>
     public async Task<int> MarkStaleAttemptsForReviewAsync(
         int minimumAgeMinutes = 30,
@@ -449,7 +500,7 @@ public sealed class HospitalPaymentRecoveryService
                     .SetProperty(
                         x => x.ErrorMessage,
                         "Recovery attempt timed out. " +
-                        "Verify Razorpay status and invoice " +
+                        "Verify Cashfree status and invoice " +
                         "allocation before taking further action.")
                     .SetProperty(
                         x => x.CompletedAtUtc,

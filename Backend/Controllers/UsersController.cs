@@ -58,7 +58,7 @@ public class UsersController : ControllerBase
         {
             var normalized = email.Trim().ToLowerInvariant();
             var byEmail = await _context.Users.AsNoTracking()
-                .Where(x => x.Email.ToLower() == normalized && x.Role == "Admin" && x.IsActive)
+                .Where(x => x.Email != null && x.Email.ToLower() == normalized && x.Role == "Admin" && x.IsActive)
                 .Select(x => x.HospitalId)
                 .FirstOrDefaultAsync();
             if (byEmail.HasValue && byEmail.Value > 0) return byEmail.Value;
@@ -179,7 +179,7 @@ public class UsersController : ControllerBase
             return BadRequest(new { message = "Valid name (max 150) and email (max 200) are required." });
 
         var email = dto.Email.Trim().ToLowerInvariant();
-        if (await _context.Users.AnyAsync(x => x.Email.ToLower() == email))
+        if (await _context.Users.AnyAsync(x => x.Email != null && x.Email.ToLower() == email))
             return Conflict(new { message = "Email already exists" });
 
         if (dto.HospitalId.HasValue && dto.ClinicId.HasValue && dto.HospitalId != dto.ClinicId)
@@ -270,7 +270,7 @@ public class UsersController : ControllerBase
             return BadRequest(new { message = "Valid name (max 150) and email (max 200) are required." });
 
         var email = dto.Email.Trim().ToLowerInvariant();
-        if (await _context.Users.AnyAsync(x => x.Id != id && x.Email.ToLower() == email))
+        if (await _context.Users.AnyAsync(x => x.Id != id && x.Email != null && x.Email.ToLower() == email))
             return Conflict(new { message = "Email already exists" });
 
         user.Name = dto.Name.Trim();

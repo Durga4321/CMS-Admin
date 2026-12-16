@@ -37,9 +37,10 @@
   position: fixed;
   top: 88px;
   right: 28px;
-  min-width: 380px;
-  width: max-content;
+  width: min(440px, calc(100vw - 32px));
+  min-width: 0;
   max-width: 440px;
+  box-sizing: border-box;
   max-height: 480px;
   border-radius: 22px;
   background: #ffffff;
@@ -72,12 +73,16 @@
 }
 
 .notification-items {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 48fr) minmax(0, 52fr);
+  min-width: 0;
   gap: 1px;
 }
 
 .notification-list {
-  width: 48%;
+  width: auto;
+  min-width: 0;
+  box-sizing: border-box;
   max-height: 380px;
   overflow-y: auto;
   background: #f8fafc;
@@ -85,15 +90,21 @@
 
 .notification-item-button {
   width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   text-align: left;
   border: 0;
   background: transparent;
   padding: 14px 16px;
   cursor: pointer;
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 10px;
   align-items: start;
+}
+
+.notification-item-button > div {
+  min-width: 0;
 }
 
 .notification-item-button:hover,
@@ -139,7 +150,9 @@
 }
 
 .notification-detail {
-  width: 52%;
+  width: auto;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 16px;
   background: #ffffff;
   min-height: 320px;

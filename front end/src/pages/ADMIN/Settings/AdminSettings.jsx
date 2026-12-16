@@ -65,6 +65,7 @@ const parseInvoiceTemplate = (value = "") => {
     const templates = parsed.templates && typeof parsed.templates === "object" ? parsed.templates : {};
     const billingTemplate = parsed.billingTemplate || templates.billing || templates.op || templates.diagnostic || null;
     return {
+      metadata: parsed,
       selected: "billing",
       templates: {
         ...templates,
@@ -80,6 +81,7 @@ const parseInvoiceTemplate = (value = "") => {
 
 const stringifyInvoiceTemplate = (settings = {}) =>
   JSON.stringify({
+    ...(settings.invoiceTemplateMetadata || {}),
     selected: "billing",
     billingTemplate: settings.billingTemplate || settings.opTemplate || settings.diagnosticTemplate || null,
     templates: {
@@ -212,6 +214,7 @@ const normalizeApiSettings = (data = {}) => {
     "";
   return {
     id: source.id || source.Id || source.invoiceSettingsId || source.InvoiceSettingsId || "",
+    invoiceTemplateMetadata: templateSettings.metadata || {},
     template: "billing",
     billingTemplate: templateSettings.templates.billing || templateSettings.templates.op || templateSettings.templates.diagnostic || null,
     opTemplate: templateSettings.templates.billing || templateSettings.templates.op || templateSettings.templates.diagnostic || null,
@@ -252,6 +255,17 @@ const withClinicQuery = (path, clinicId = "") => {
 };
 
 const requestInvoiceSettings = async (method = "GET", body, clinicId = "") => {
+  if (body?.invoiceTemplate && method === 'PUT') {
+    const latestResponse = await fetch(withClinicQuery(INVOICE_SETTINGS_PATH, clinicId || body?.clinicId || body?.hospitalId), { headers: getAuthHeaders(), cache: 'no-store' });
+    if (!latestResponse.ok && latestResponse.status !== 404) throw new Error('Reload saved invoice settings before updating the template.');
+    if (latestResponse.ok) {
+      const latest = unwrapApiData(await parseApiPayload(latestResponse));
+      const previousTemplate = parseInvoiceTemplate(latest.invoiceTemplate || latest.InvoiceTemplate).metadata || {};
+      const nextTemplate = JSON.parse(body.invoiceTemplate);
+      for (const key of ['paymentInstructions', 'paymentInstructionsDraft']) if (Object.prototype.hasOwnProperty.call(previousTemplate, key)) nextTemplate[key] = previousTemplate[key];
+      body = { ...body, invoiceTemplate: JSON.stringify(nextTemplate) };
+    }
+  }
   const response = await fetch(withClinicQuery(INVOICE_SETTINGS_PATH, clinicId || body?.clinicId || body?.hospitalId), {
     method,
     headers: getAuthHeaders(body ? "application/json" : ""),
@@ -372,6 +386,7 @@ function AdminSettings() {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [hasRemoteSettings, setHasRemoteSettings] = useState(false);
+  const [remoteSyncCount, setRemoteSyncCount] = useState(0);
 
   const showStatus = (message, type = "success") => {
     setStatus(message);
@@ -382,6 +397,7 @@ function AdminSettings() {
     setForm((prev) => ({
       ...prev,
       settingsId: settings.id || prev.settingsId,
+      invoiceTemplateMetadata: settings.invoiceTemplateMetadata || prev.invoiceTemplateMetadata || {},
       template: "billing",
       headerTitle: settings.headerTitle || prev.headerTitle,
       headerSubtitle: settings.headerSubtitle || prev.headerSubtitle,
@@ -424,15 +440,16 @@ function AdminSettings() {
         setForm((prev) => {
           const mergedRemote = {
             ...remoteSettings,
+            settingsId: remoteSettings.id || prev.settingsId,
             logoDataUrl: remoteSettings.logoDataUrl || prev.logoDataUrl || storedBranding.logoDataUrl || "",
             billingTemplate: remoteSettings.billingTemplate || remoteSettings.opTemplate || remoteSettings.diagnosticTemplate || storedBranding.billingTemplate || storedBranding.opTemplate || storedBranding.diagnosticTemplate || prev.billingTemplate,
             opTemplate: remoteSettings.billingTemplate || remoteSettings.opTemplate || remoteSettings.diagnosticTemplate || storedBranding.billingTemplate || storedBranding.opTemplate || storedBranding.diagnosticTemplate || prev.opTemplate,
             diagnosticTemplate: remoteSettings.billingTemplate || remoteSettings.opTemplate || remoteSettings.diagnosticTemplate || storedBranding.billingTemplate || storedBranding.opTemplate || storedBranding.diagnosticTemplate || prev.diagnosticTemplate,
           };
-          syncBrandingCache({ ...prev, ...mergedRemote, settingsId: remoteSettings.id || prev.settingsId });
           return { ...prev, ...mergedRemote };
         });
         setHasRemoteSettings(true);
+        setRemoteSyncCount((count) => count + 1);
       } else {
         setHasRemoteSettings(false);
       }
@@ -448,6 +465,12 @@ function AdminSettings() {
     loadInvoiceSettings({ quiet: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!remoteSyncCount) return;
+    syncBrandingCache(form);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remoteSyncCount]);
 
   useEffect(() => {
     if (!liveBranding.logoUrl || liveBranding.logoUrl === defaultLogoUrl) return;

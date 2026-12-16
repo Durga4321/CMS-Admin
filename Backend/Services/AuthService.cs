@@ -521,8 +521,8 @@ public class AuthService
         var auditLog = new AuditLog
         {
             UserId = user.Id,
-            UserName = user.Name,
-            Role = user.Role,
+            UserName = user.Name ?? string.Empty,
+            Role = user.Role ?? string.Empty,
 
             ClinicId = user.HospitalId,
             BranchId = branch?.Id,

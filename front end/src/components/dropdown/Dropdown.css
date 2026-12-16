@@ -511,6 +511,54 @@
   color: rgba(255, 255, 255, 0.9) !important;
 }
 
+/* Keep password and logout actions in the active application theme. */
+html[data-cms-theme] .hc-dropdown-menu {
+  border: 2px solid var(--theme-primary) !important;
+  box-shadow: 0 20px 50px color-mix(in srgb, var(--theme-primary) 20%, transparent),
+    0 8px 24px color-mix(in srgb, var(--theme-primary-dark) 10%, transparent) !important;
+}
+
+html[data-cms-theme] .hc-dropdown-item--orange,
+html[data-cms-theme] .hc-dropdown-item--danger,
+html[data-cms-theme] .hc-dropdown-item--pink {
+  background: var(--theme-primary-soft) !important;
+  border-color: var(--theme-primary-glow) !important;
+  box-shadow: 0 8px 22px color-mix(in srgb, var(--theme-primary) 18%, transparent) !important;
+  color: var(--theme-primary-dark) !important;
+}
+
+html[data-cms-theme] .hc-dropdown-item--orange:hover:not(:disabled),
+html[data-cms-theme] .hc-dropdown-item--danger:hover:not(:disabled),
+html[data-cms-theme] .hc-dropdown-item--pink:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--theme-primary-soft) 72%, #ffffff) !important;
+  border-color: var(--theme-primary) !important;
+  box-shadow: 0 10px 26px color-mix(in srgb, var(--theme-primary) 24%, transparent) !important;
+}
+
+html[data-cms-theme] .hc-dropdown-item--orange .hc-dropdown-item-title,
+html[data-cms-theme] .hc-dropdown-item--danger .hc-dropdown-item-title,
+html[data-cms-theme] .hc-dropdown-item--pink .hc-dropdown-item-title,
+html[data-cms-theme] .hc-dropdown-item--orange .hc-dropdown-item-subtitle,
+html[data-cms-theme] .hc-dropdown-item--danger .hc-dropdown-item-subtitle,
+html[data-cms-theme] .hc-dropdown-item--pink .hc-dropdown-item-subtitle {
+  color: var(--theme-primary-dark) !important;
+}
+
+html[data-cms-theme] .hc-dropdown-item--orange .hc-hero-circle-badge,
+html[data-cms-theme] .hc-dropdown-item--danger .hc-hero-circle-badge,
+html[data-cms-theme] .hc-dropdown-item--pink .hc-hero-circle-badge {
+  background: var(--theme-primary) !important;
+  color: #ffffff !important;
+  border-color: color-mix(in srgb, var(--theme-primary) 72%, #ffffff) !important;
+}
+
+html[data-cms-theme] .hc-dropdown-item--orange .hc-pill-tag--white,
+html[data-cms-theme] .hc-dropdown-item--danger .hc-pill-tag--white {
+  background: #ffffff !important;
+  border-color: var(--theme-primary-glow) !important;
+  color: var(--theme-primary-dark) !important;
+}
+
 .hc-blood-droplet-badge {
   display: none !important;
 }
@@ -956,13 +1004,4 @@
     padding: 14px 14px 14px 22px;
     border-radius: 20px;
   }
-}
-
-/* Keep profile menu action text readable against its orange and red cards. */
-html[data-cms-theme] body #root .hc-dropdown-item--orange .hc-dropdown-item-title,
-html[data-cms-theme] body #root .hc-dropdown-item--danger .hc-dropdown-item-title,
-html[data-cms-theme] body #root .hc-dropdown-item--orange .hc-dropdown-item-subtitle,
-html[data-cms-theme] body #root .hc-dropdown-item--danger .hc-dropdown-item-subtitle {
-  color: #ffffff !important;
-  -webkit-text-fill-color: #ffffff !important;
 }

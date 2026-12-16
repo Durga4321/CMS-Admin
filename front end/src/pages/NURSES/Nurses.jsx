@@ -26,9 +26,7 @@ import {
 } from "../../utils/validation";
 
 const STAFF_URL = apiUrl("Staff");
-const NURSES_URL = apiUrl("Nurses");
 const STAFF_TOGGLE_STATUS = (id) => apiUrl(`Staff/${encodeURIComponent(id)}/toggle-status`);
-const NURSE_URL = apiUrl("Nurse");
 
 const readFirst = (record = {}, keys = [], fallback = "") => {
   for (const key of keys) {
@@ -92,7 +90,7 @@ const buildStaffFormData = (payload = {}, imageFile = null) => {
   body.append("Password", payload.Password || "");
   body.append("IsActive", String(payload.IsActive ?? true));
   body.append("BranchId", String(payload.BranchId || ""));
-  body.append("Image", imageFile || new Blob([]), imageFile?.name || "");
+  if (imageFile) body.append("Image", imageFile, imageFile.name);
   return body;
 };
 
@@ -333,17 +331,7 @@ function Nurses() {
       const isEditing = Boolean(editingId);
       const encodedId = encodeURIComponent(editingId);
       const result = await requestNurseSave({
-        urls: isEditing
-          ? [
-              `${NURSES_URL}/${encodedId}`,
-              `${NURSE_URL}/${encodedId}`,
-              `${STAFF_URL}/${encodedId}`,
-            ]
-          : [
-              NURSES_URL,
-              NURSE_URL,
-              STAFF_URL,
-            ],
+        urls: [isEditing ? `${STAFF_URL}/${encodedId}` : STAFF_URL],
         method: isEditing ? "PUT" : "POST",
         payload,
         imageFile,

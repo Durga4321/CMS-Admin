@@ -191,6 +191,7 @@ export const validateText = (value, label) => {
 };
 
 export const validateGmail = (value, label = "Email", { strict = true } = {}) => {
+  if (!strict) return validateEmail(value, label);
   const required = validateRequired(value, label);
   if (required) return required;
   const email = String(value).trim();

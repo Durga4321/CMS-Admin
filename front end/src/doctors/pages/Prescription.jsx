@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import DatePickerField from "../../components/DatePickerField";
 import { Check, ChevronDown, Download, Plus, Printer, Search, Syringe, Trash2 } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -16,6 +17,7 @@ import { getClinicInvoiceBranding } from "../../utils/clinicBranding";
 import { useToast } from "../../components/ToastProvider";
 import { validateDate } from "../../utils/validation";
 import { formatDateMMDDYYYY } from "../../utils/dateFormat";
+import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
 import { fetchConsultationVitals, mergeStoredAppointmentVitals } from "../../utils/appointmentVitals";
 import { canUseModulePermission, useRolePermissionsSync } from "../../utils/rolePermissions";
 
@@ -101,15 +103,31 @@ const RxCustomSelect = ({
   disabled = false,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
-  const [optionSearch, setOptionSearch] = useState("");
+  const [optionScrollTop, setOptionScrollTop] = useState(0);
   const dropdownRef = useRef(null);
-  const filteredOptions = useMemo(() => {
-    const search = optionSearch.trim().toLowerCase();
-    const matches = search
-      ? options.filter((option) => String(option).toLowerCase().includes(search))
-      : options;
-    return matches.slice(0, 100);
-  }, [optionSearch, options]);
+  const optionRowHeight = 34;
+  const virtualizeOptions = options.length > 100;
+  const firstVisibleOption = virtualizeOptions
+    ? Math.max(0, Math.floor(optionScrollTop / optionRowHeight) - 2)
+    : 0;
+  const visibleOptions = virtualizeOptions
+    ? options.slice(firstVisibleOption, firstVisibleOption + 16)
+    : options;
+
+  const renderOption = (option) => (
+    <button
+      type="button"
+      key={option}
+      className={`rx-custom-dropdown-item ${value === option ? "active" : ""}`}
+      onClick={() => {
+        onChange(option);
+        setIsOpen(false);
+      }}
+    >
+      <span>{option}</span>
+      {value === option && <Check size={14} className="rx-dropdown-check" />}
+    </button>
+  );
 
   useEffect(() => {
     if (!isOpen) return;
@@ -145,10 +163,10 @@ const RxCustomSelect = ({
       <button
         type="button"
         className={`rx-cell-input rx-custom-select-trigger ${className} ${isOpen ? "rx-select-open" : ""}`}
-        onClick={() => {
-          setOptionSearch("");
-          setIsOpen((prev) => !prev);
-        }}
+        onClick={() => setIsOpen((prev) => {
+          if (!prev) setOptionScrollTop(0);
+          return !prev;
+        })}
         aria-haspopup="listbox"
         aria-expanded={isOpen}
         aria-label={ariaLabel || placeholder}
@@ -166,19 +184,6 @@ const RxCustomSelect = ({
 
       {isOpen && (
         <div className="rx-custom-dropdown-menu" role="listbox">
-          {options.length > 12 ? (
-            <div className="rx-custom-dropdown-search">
-              <Search size={14} aria-hidden="true" />
-              <input
-                type="search"
-                value={optionSearch}
-                onChange={(event) => setOptionSearch(event.target.value)}
-                placeholder="Search"
-                aria-label="Search options"
-                autoFocus
-              />
-            </div>
-          ) : null}
           <button
             type="button"
             className={`rx-custom-dropdown-item is-placeholder ${!value ? "active" : ""}`}
@@ -190,23 +195,14 @@ const RxCustomSelect = ({
             <span>{placeholder}</span>
             {!value && <Check size={14} className="rx-dropdown-check" />}
           </button>
-          {filteredOptions.map((option) => (
-            <button
-              type="button"
-              key={option}
-              className={`rx-custom-dropdown-item ${value === option ? "active" : ""}`}
-              onClick={() => {
-                onChange(option);
-                setIsOpen(false);
-              }}
-            >
-              <span>{option}</span>
-              {value === option && <Check size={14} className="rx-dropdown-check" />}
-            </button>
-          ))}
-          {filteredOptions.length === 0 ? (
-            <div className="rx-custom-dropdown-empty">No matching options</div>
-          ) : null}
+          <div
+            className="rx-custom-dropdown-options"
+            onScroll={(event) => setOptionScrollTop(event.currentTarget.scrollTop)}
+          >
+            {virtualizeOptions && <div style={{ height: firstVisibleOption * optionRowHeight }} />}
+            {visibleOptions.map(renderOption)}
+            {virtualizeOptions && <div style={{ height: (options.length - firstVisibleOption - visibleOptions.length) * optionRowHeight }} />}
+          </div>
         </div>
       )}
     </div>
@@ -390,13 +386,10 @@ const updateAppointmentStatus = async (appointmentId, newStatus, headers = {}) =
     ...headers,
   };
 
-  const payload = JSON.stringify({ status: newStatus });
-
   try {
-    const response = await fetch(`${APPOINTMENTS_API}/${appointmentId}`, {
+    const response = await fetch(`${APPOINTMENTS_API}/${encodeURIComponent(appointmentId)}/status?status=${encodeURIComponent(newStatus)}`, {
       method: "PATCH",
       headers: finalHeaders,
-      body: payload,
     });
 
     if (response.ok) {
@@ -410,12 +403,11 @@ const updateAppointmentStatus = async (appointmentId, newStatus, headers = {}) =
     const responseText = await response.text().catch(() => "");
     const data = parseJsonText(responseText);
     const message = getResponseMessage(data, responseText, "Failed to update status");
-    console.warn(`Status update failed: ${message}`);
+    throw new Error(message);
   } catch (error) {
-    console.warn(`Status update error: ${error.message}`);
+    throw error;
   }
 
-  return { status: newStatus };
 };
 
 function Prescription() {
@@ -470,7 +462,16 @@ function Prescription() {
   const [medicineCatalogueLoading, setMedicineCatalogueLoading] = useState(true);
   const [catalogueReload, setCatalogueReload] = useState(0);
   const [isMedicineSearchFocused, setIsMedicineSearchFocused] = useState(false);
-  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+  const [isPrescriptionPreviewOpen, setIsPrescriptionPreviewOpen] = useState(false);
+
+  useEffect(() => {
+    if (!isPrescriptionPreviewOpen) return undefined;
+    const closeOnEscape = (event) => {
+      if (event.key === "Escape") setIsPrescriptionPreviewOpen(false);
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [isPrescriptionPreviewOpen]);
 
 
   useEffect(() => {
@@ -795,7 +796,7 @@ function Prescription() {
   const buildPrescriptionHtml = () => {
     const consultId =
       appointment?.appointmentId || appointment?.tokenNumber || `OP${String(Date.now()).slice(-9)}`;
-    const printedAt = formatPrintDateTime(new Date());
+    const printedAt = formatUtcDateTimeIST(new Date());
     const logoUrl = clinicBranding.logoUrl;
     const watermarkUrl = clinicBranding.watermarkUrl;
     const headerTitle = clinicBranding.headerTitle || hospitalName;
@@ -1335,67 +1336,24 @@ function Prescription() {
             ) : null}
           </div>
 
-          <div className="rx-actions">
-            <div className="rx-actions-right">
+        {isPrescriptionPreviewOpen ? createPortal(
+          <div
+            className="rx-preview-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Prescription Preview"
+            onClick={() => setIsPrescriptionPreviewOpen(false)}
+          >
+            <section className="rx-preview-dialog" onClick={(event) => event.stopPropagation()}>
               <button
-                className="rx-btn-icon rx-btn-icon--preview"
                 type="button"
-                onClick={() => setIsPreviewOpen(true)}
-                title="Prescription Preview"
+                className="rx-preview-close"
+                onClick={() => setIsPrescriptionPreviewOpen(false)}
               >
-                <span>Prescription Preview</span>
+                Close Preview
               </button>
-
-              <button
-                className="rx-btn-icon rx-btn-icon--print"
-                type="button"
-                onClick={printPrescription}
-                title="Print Slip"
-              >
-                <Printer size={16} />
-                <span>Print Slip</span>
-              </button>
-
-              <button
-                className="rx-btn-submit"
-                type="button"
-                onClick={submitPrescription}
-                disabled={submitting || !canCreatePrescription}
-                title="Submit Prescription"
-              >
-                <Check size={16} />
-                <span>{submitting ? "Submitting..." : "Submit Prescription"}</span>
-              </button>
-
-              <button
-                className="rx-btn-icon rx-btn-icon--download"
-                type="button"
-                onClick={downloadPrescription}
-                title="Download PDF"
-              >
-                <Download size={16} />
-                <span>Download PDF</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div
-          className={`rx-preview-panel${isPreviewOpen ? " is-open" : ""}`}
-          id="prescription-preview-panel"
-          role={isPreviewOpen ? "dialog" : undefined}
-          aria-modal={isPreviewOpen ? "true" : undefined}
-        >
-          <div className="rx-preview-heading-row">
-            <h4 className="rx-preview-heading">Prescription Preview</h4>
-            <button
-              type="button"
-              className="rx-preview-close"
-              onClick={() => setIsPreviewOpen(false)}
-            >
-              Close
-            </button>
-          </div>
+        <div className="rx-preview-panel">
+          <h4 className="rx-preview-heading">Prescription Preview</h4>
           <div className="rx-preview-slip">
             <div className="rx-slip-header">
               <p className="rx-slip-clinic">{hospitalName}</p>
@@ -1505,7 +1463,58 @@ function Prescription() {
             </div>
           </div>
         </div>
+            </section>
+          </div>,
+          document.body
+        ) : null}
       </div>
+
+
+          <div className="rx-actions">
+            <div className="rx-actions-right">
+              <button
+                className="rx-btn-icon rx-btn-icon--print"
+                type="button"
+                onClick={printPrescription}
+                title="Print Slip"
+              >
+                <Printer size={16} />
+                <span>Print Slip</span>
+              </button>
+
+              <button
+                className="rx-btn-icon rx-btn-icon--print"
+                type="button"
+                onClick={() => setIsPrescriptionPreviewOpen(true)}
+                title="Prescription Preview"
+              >
+                <span>Prescription Preview</span>
+              </button>
+
+              <button
+                className="rx-btn-submit"
+                type="button"
+                onClick={submitPrescription}
+                disabled={submitting || !canCreatePrescription}
+                title="Submit Prescription"
+              >
+                <Check size={16} />
+                <span>{submitting ? "Submitting..." : "Submit Prescription"}</span>
+              </button>
+
+              <button
+                className="rx-btn-icon rx-btn-icon--download"
+                type="button"
+                onClick={downloadPrescription}
+                title="Download PDF"
+              >
+                <Download size={16} />
+                <span>Download PDF</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
     </div>
   );
 }

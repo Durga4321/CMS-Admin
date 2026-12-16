@@ -2,13 +2,22 @@
 
 namespace AuthDemo.Services.Interfaces;
 
+public sealed record AppointmentBookingResult(
+    int AppointmentId,
+    int BillingId,
+    int? BranchId,
+    string TokenNumber,
+    decimal ConsultationFee,
+    string PaymentMode,
+    string PaymentStatus);
+
 public interface IAppointmentService
 {
     // =====================================================
     // CREATE APPOINTMENT
     // =====================================================
 
-    Task CreateAsync(
+    Task<AppointmentBookingResult> CreateAsync(
         BookSlotDto dto,
         int hospitalId
     );
@@ -19,7 +28,8 @@ public interface IAppointmentService
 
     Task<List<AppointmentResponseDto>>
         GetAllAsync(
-            int hospitalId
+            int hospitalId,
+            int? doctorId = null
         );
 
     // =====================================================

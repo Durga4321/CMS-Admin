@@ -630,36 +630,8 @@
   position: relative;
   flex: 1 1 auto !important;
   min-height: 0 !important;
-  overflow-x: hidden !important;
   overflow-y: auto !important;
   padding: 0 10px 0 0;
-  scrollbar-width: auto !important;
-  -ms-overflow-style: auto !important;
-  scrollbar-color: #8fcac8 #e7f3f3 !important;
-}
-
-.add-doctor-page .add-doctor-form::-webkit-scrollbar {
-  display: block !important;
-  width: 10px !important;
-  height: 10px !important;
-}
-
-.add-doctor-page .add-doctor-form::-webkit-scrollbar-track {
-  display: block !important;
-  background: #e7f3f3 !important;
-  border-radius: 999px;
-}
-
-.add-doctor-page .add-doctor-form::-webkit-scrollbar-thumb {
-  display: block !important;
-  background: #8fcac8 !important;
-  border: 2px solid #e7f3f3 !important;
-  border-radius: 999px;
-}
-
-html body .add-doctor-page .add-doctor-form::-webkit-scrollbar-thumb {
-  background: #a9d8d6 !important;
-  border-color: #e7f3f3 !important;
 }
 
 .add-doctor-page .doctor-image-upload-area {
@@ -688,7 +660,6 @@ html body .add-doctor-page .add-doctor-form::-webkit-scrollbar-thumb {
 .add-doctor-page .add-doctor-grid {
   column-gap: 24px;
   row-gap: 12px;
-  min-width: 0;
 }
 
 .add-doctor-page .add-doctor-input-group-full {
@@ -768,7 +739,6 @@ html body .add-doctor-page .add-doctor-form::-webkit-scrollbar-thumb {
   .add-doctor-page .add-doctor-grid {
     grid-template-columns: 1fr;
     row-gap: 12px;
-    min-width: 0;
   }
 
   .add-doctor-page .add-doctor-actions {

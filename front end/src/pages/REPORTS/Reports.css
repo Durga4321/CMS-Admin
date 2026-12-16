@@ -525,3 +525,26 @@ html body :is(.content, .dr-layout-content, .rc-content, .lab-main, .nurse-conte
 html body :is(.content, .dr-layout-content, .rc-content, .lab-main, .nurse-content, .pharmacy-content, .pp-content) .reports-header-wrap[data-page-header] [class*="actions"] { min-width: 0; max-width: 100%; height: auto !important; flex-wrap: wrap !important; gap: 6px !important; }
 html body :is(.content, .dr-layout-content, .rc-content, .lab-main, .nurse-content, .pharmacy-content, .pp-content) .reports-header-wrap[data-page-header] button { max-width: 100%; min-height: 34px !important; height: auto !important; padding: 7px 10px !important; font-size: 12px !important; line-height: 1.3; white-space: normal; }
 }
+
+/* Hide decorative card watermark and telemetry code from the report overview. */
+.reports-page .rep-card-cross,
+.reports-page .rep-card-code {
+  display: none !important;
+}
+
+/* Center each report category label in its card header. */
+.reports-page .report-card-top-bar {
+  justify-content: center !important;
+}
+
+/* Give the category header the full card width so its label can center reliably. */
+.reports-page .report-card .rep-card-top-bar {
+  display: flex !important;
+  width: 100% !important;
+  align-self: stretch !important;
+  justify-content: center !important;
+}
+
+.reports-page .report-card .rep-card-pill {
+  margin-inline: auto !important;
+}

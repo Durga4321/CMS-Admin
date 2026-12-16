@@ -6,6 +6,7 @@ import React, {
   useState,
 } from "react";
 import DatePickerField from "../../components/DatePickerField";
+import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
 
 import "./ReportsTheme.css";
 import "./DoctorWiseReport.css";
@@ -327,14 +328,7 @@ function DoctorWiseReport() {
   // ================= EXPORT PDF =================
 
   const exportPDF = () => {
-    const generatedAt = new Date().toLocaleString("en-IN", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-    });
+    const generatedAt = formatUtcDateTimeIST(new Date());
     const clinicName = getClinicDisplayName(
       {
         hospitalName: localStorage.getItem("hospitalName") || localStorage.getItem("clinicName"),

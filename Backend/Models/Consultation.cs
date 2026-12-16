@@ -12,7 +12,7 @@ public class Consultation
     { get; set; }
 
     public Appointment Appointment
-    { get; set; }
+    { get; set; } = null!;
 
     // =====================================================
     // PATIENT
@@ -22,17 +22,17 @@ public class Consultation
     { get; set; }
 
     public Patient Patient
-    { get; set; }
+    { get; set; } = null!;
 
     // =====================================================
     // DOCTOR NOTES
     // =====================================================
 
     public string Diagnosis
-    { get; set; }
+    { get; set; } = null!;
 
     public string ClinicalNotes
-    { get; set; }
+    { get; set; } = null!;
 
     // =====================================================
     // MULTI HOSPITAL SUPPORT
@@ -42,7 +42,7 @@ public class Consultation
     { get; set; }
 
     public Hospital Hospital
-    { get; set; }
+    { get; set; } = null!;
 
     // =====================================================
     // CREATED DATE

@@ -1,4 +1,4 @@
-import { apiUrl } from "../config/api";
+import { apiUrl, getApiSessionToken } from "../config/api";
 
 export const BRANCH_API_URL = apiUrl("Branch");
 const BRANCH_CACHE_TTL_MS = 2 * 60 * 1000;
@@ -18,11 +18,7 @@ export const clearBranchCache = (hospitalId) => {
   });
 };
 
-export const getAuthToken = () =>
-  localStorage.getItem("adminToken") ||
-  localStorage.getItem("token") ||
-  localStorage.getItem("superAdminToken") ||
-  "";
+export const getAuthToken = () => getApiSessionToken();
 
 const decodeJwtPayload = (token) => {
   try {
@@ -281,44 +277,7 @@ export const fetchBranchesForHospital = async (hospitalId = getStoredHospitalId(
   const request = (async () => {
   const headers = getApiHeaders();
 
-  if (targetHospitalId) {
-    const encodedId = encodeURIComponent(targetHospitalId);
-    const scopedUrls = [
-      apiUrl(`Branch/hospital/${encodedId}`),
-      apiUrl(`Branches/hospital/${encodedId}`),
-      apiUrl(`Branch/clinic/${encodedId}`),
-      apiUrl(`Branches/clinic/${encodedId}`),
-      apiUrl(`Branch?hospitalId=${encodedId}`),
-      apiUrl(`Branches?hospitalId=${encodedId}`),
-      apiUrl(`Branch?clinicId=${encodedId}`),
-      apiUrl(`Branches?clinicId=${encodedId}`),
-    ];
-
-    for (const url of scopedUrls) {
-      try {
-        const response = await fetchWithTimeout(url, { headers });
-
-        if (response.ok) {
-          const data = parseApiList(await response.json().catch(() => []));
-          const scopedData = data.filter((branch) =>
-            branchBelongsToHospital(branch, targetHospitalId, targetClinicName)
-          );
-          const hasScopeMetadata = data.some(
-            (branch) => getBranchHospitalId(branch) || readBranchClinicName(branch)
-          );
-          if (scopedData.length || (data.length && !hasScopeMetadata)) {
-            const scopedResult = scopedData.length ? scopedData : data;
-            branchCache.set(cacheKey, { data: scopedResult, at: Date.now() });
-            return scopedResult;
-          }
-        }
-      } catch {
-        // Try the next endpoint shape.
-      }
-    }
-  }
-
-  const allBranchUrls = [BRANCH_API_URL, apiUrl("Branches")];
+  const allBranchUrls = [BRANCH_API_URL];
   let branches = [];
   let lastError = null;
 

@@ -7,5 +7,5 @@
     public int StateId { get; set; }
 
     // Navigation Property
-    public State State { get; set; }
+    public State State { get; set; } = null!;
 }

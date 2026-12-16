@@ -8,7 +8,10 @@ jest.mock('../pages/SUPERADMIN/superAdminApi', () => ({
 describe('logoutAndClearSessions', () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
     jest.clearAllMocks();
+    global.fetch = jest.fn().mockResolvedValue({ ok: true });
+    recordAuditLog.mockResolvedValue({});
   });
 
   it('records a logout and clears auth storage', async () => {
@@ -33,27 +36,43 @@ describe('logoutAndClearSessions', () => {
     expect(localStorage.getItem('adminName')).toBeNull();
   });
 
-  it('fetches and persists a public IP when loginIpAddress is missing', async () => {
+  it('records the audit before clearing credentials and calls the logout API', async () => {
     // simulate no loginIpAddress in storage
     localStorage.setItem('adminEmail', 'admin2@example.com');
     localStorage.setItem('adminName', 'Admin Two');
     localStorage.setItem('adminRole', 'Admin');
     localStorage.setItem('adminToken', 'token');
 
-    // Mock fetch to return a public IP
-    global.fetch = jest.fn().mockResolvedValueOnce({ ok: true, json: async () => ({ ip: '203.0.113.5' }) });
+    recordAuditLog.mockImplementation(async () => {
+      expect(localStorage.getItem('adminToken')).toBe('token');
+    });
 
     await logoutAndClearSessions('admin');
 
     expect(recordAuditLog).toHaveBeenCalledWith(expect.objectContaining({
       userName: 'Admin Two',
-      ipAddress: '203.0.113.5',
+      ipAddress: '',
     }));
 
-    // ensure persisted
-    expect(localStorage.getItem('loginIpAddress')).toBe('203.0.113.5');
+    expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/Auth/logout'), { method: 'POST' });
+    expect(localStorage.getItem('adminToken')).toBeNull();
 
     // cleanup
+    global.fetch.mockRestore?.();
+  });
+
+  it('skips client AuditLogs POST for non-Admin staff roles while calling Auth/logout', async () => {
+    localStorage.setItem('receptionistEmail', 'reception@example.com');
+    localStorage.setItem('receptionistName', 'Reception User');
+    localStorage.setItem('receptionistRole', 'Receptionist');
+    localStorage.setItem('receptionistToken', 'reception-token');
+
+    await logoutAndClearSessions('receptionist');
+
+    expect(recordAuditLog).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/Auth/logout'), { method: 'POST' });
+    expect(localStorage.getItem('receptionistToken')).toBeNull();
+
     global.fetch.mockRestore?.();
   });
 });

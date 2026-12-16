@@ -552,7 +552,7 @@ import {
   CalendarOff,
 } from "lucide-react";
 import { apiUrl } from "../../config/api";
-import { cacheScheduleSettings } from "../../utils/scheduleSettings";
+import { cacheScheduleSettings, toTimeInputValue } from "../../utils/scheduleSettings";
 import { useToast } from "../../components/ToastProvider";
 import { getRoleProfile } from "../../profile/sessionProfile";
 import {
@@ -653,12 +653,12 @@ function ScheduleSettingsPage() {
       );
 
       setClinicOpen(
-        data.clinicOpen?.slice(0, 5) ||
+        toTimeInputValue(data.clinicOpen ?? data.ClinicOpen) ||
         "09:00"
       );
 
       setClinicClose(
-        data.clinicClose?.slice(0, 5) ||
+        toTimeInputValue(data.clinicClose ?? data.ClinicClose) ||
         "18:00"
       );
 

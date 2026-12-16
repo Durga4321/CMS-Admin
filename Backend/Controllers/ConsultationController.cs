@@ -100,6 +100,17 @@ public class ConsultationController : ControllerBase
             });
         }
 
+        if (string.IsNullOrWhiteSpace(dto.Diagnosis))
+        {
+            return BadRequest(new
+            {
+                message = "Diagnosis is required."
+            });
+        }
+
+        var cleanDiagnosis = dto.Diagnosis.Trim();
+        var cleanClinicalNotes = dto.ClinicalNotes?.Trim() ?? string.Empty;
+
         // =================================================
         // CHECK APPOINTMENT
         // =================================================
@@ -187,18 +198,18 @@ public class ConsultationController : ControllerBase
         // =================================================
         // SAVE CLINICAL NOTE TEMPLATE
         // =================================================
-        if (!string.IsNullOrWhiteSpace(dto.ClinicalNotes))
+        if (!string.IsNullOrWhiteSpace(cleanClinicalNotes))
         {
             var exists = await _context.ClinicalNoteTemplates
-                .AnyAsync(x => x.Notes == dto.ClinicalNotes);
+                .AnyAsync(x => x.Notes == cleanClinicalNotes);
 
             if (!exists)
             {
                 _context.ClinicalNoteTemplates.Add(
                     new ClinicalNoteTemplate
                     {
-                        Name = dto.Diagnosis ?? "General",
-                        Notes = dto.ClinicalNotes
+                        Name = cleanDiagnosis,
+                        Notes = cleanClinicalNotes
                     });
             }
         }
@@ -206,24 +217,21 @@ public class ConsultationController : ControllerBase
         // =================================================
         // SAVE DIAGNOSIS DROPDOWN DATA
         // =================================================
-        if (!string.IsNullOrWhiteSpace(dto.Diagnosis))
-        {
-            var diagnosisExists = await _context.DoctorDiagnoses
-                .AnyAsync(x =>
-                    x.Name == dto.Diagnosis &&
-                    x.DoctorId == doctorId &&
-                    x.HospitalId == hospitalId);
+        var diagnosisExists = await _context.DoctorDiagnoses
+            .AnyAsync(x =>
+                x.Name == cleanDiagnosis &&
+                x.DoctorId == doctorId &&
+                x.HospitalId == hospitalId);
 
-            if (!diagnosisExists)
-            {
-                _context.DoctorDiagnoses.Add(
-                    new DoctorDiagnosis
-                    {
-                        Name = dto.Diagnosis,
-                        DoctorId = doctorId,
-                        HospitalId = hospitalId
-                    });
-            }
+        if (!diagnosisExists)
+        {
+            _context.DoctorDiagnoses.Add(
+                new DoctorDiagnosis
+                {
+                    Name = cleanDiagnosis,
+                    DoctorId = doctorId,
+                    HospitalId = hospitalId
+                });
         }
 
         // =================================================
@@ -239,8 +247,8 @@ public class ConsultationController : ControllerBase
         // =================================================
         if (consultation != null)
         {
-            consultation.Diagnosis = dto.Diagnosis;
-            consultation.ClinicalNotes = dto.ClinicalNotes;
+            consultation.Diagnosis = cleanDiagnosis;
+            consultation.ClinicalNotes = cleanClinicalNotes;
         }
         // =================================================
         // CREATE CONSULTATION
@@ -251,8 +259,8 @@ public class ConsultationController : ControllerBase
             {
                 AppointmentId = dto.AppointmentId,
                 PatientId = dto.PatientId,
-                Diagnosis = dto.Diagnosis,
-                ClinicalNotes = dto.ClinicalNotes,
+                Diagnosis = cleanDiagnosis,
+                ClinicalNotes = cleanClinicalNotes,
                 HospitalId = hospitalId,
                 CreatedAt = DateTime.UtcNow
             };
@@ -287,11 +295,14 @@ public class ConsultationController : ControllerBase
                     DoctorId = appointment.DoctorId,
                     HospitalId = hospitalId,
                     BranchId = appointment.BranchId,
+                    LabTestMasterId = master.Id,
                     TestCode = master.TestCode,
                     TestName = master.TestName,
                     Category = master.Category,
                     SampleType = master.SampleType,
                     Price = master.Price,
+                    Instructions = master.Instructions,
+                    ReferenceRange = master.ReferenceRange,
                     Priority = "Routine",
                     Status = "Ordered",
                     OrderedAt = DateTime.UtcNow
@@ -350,6 +361,7 @@ public class ConsultationController : ControllerBase
         };
 
         var diagnosisData = await _context.DoctorDiagnoses
+            .AsNoTracking()
             .Where(x =>
                 x.DoctorId == doctorId &&
                 x.HospitalId == hospitalId)
@@ -480,6 +492,7 @@ public class ConsultationController : ControllerBase
         var doctorId = GetDoctorId();
 
         var query = _context.Consultations
+            .AsNoTracking()
             .Where(x => x.HospitalId == hospitalId);
 
         // =================================================
@@ -491,8 +504,7 @@ public class ConsultationController : ControllerBase
                 x.Appointment.DoctorId == doctorId);
         }
 
-        var consultations = await query
-            .OrderByDescending(x => x.CreatedAt)
+        var consultations = (await query
             .Select(x => new
             {
                 x.Id,
@@ -504,7 +516,9 @@ public class ConsultationController : ControllerBase
                 appointmentStatus = x.Appointment.Status,
                 createdAt = x.CreatedAt
             })
-            .ToListAsync();
+            .ToListAsync())
+            .OrderByDescending(x => x.createdAt)
+            .ToList();
 
         return Ok(consultations);
     }

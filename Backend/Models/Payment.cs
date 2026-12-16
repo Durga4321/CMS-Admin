@@ -11,11 +11,11 @@ public class Payment
     public Appointment? Appointment { get; set; }
     public int DoctorId { get; set; }
 
-    public Doctor Doctor { get; set; }
+    public Doctor Doctor { get; set; } = null!;
 
     public int BranchId { get; set; }
 
-    public Branch Branch { get; set; }
+    public Branch Branch { get; set; } = null!;
 
     public DateTime AppointmentDate { get; set; }
 
@@ -28,7 +28,7 @@ public class Payment
 
     public int PatientId { get; set; }
 
-    public Patient Patient { get; set; }
+    public Patient Patient { get; set; } = null!;
 
 
 
@@ -39,7 +39,7 @@ public class Payment
 
     // UPI / Card / Cash / Online
 
-    public string PaymentMode { get; set; }
+    public string PaymentMode { get; set; } = null!;
 
 
 

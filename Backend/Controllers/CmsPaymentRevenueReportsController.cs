@@ -3,7 +3,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Claims;
-using System.Text.Json;
+using System.Data;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Configuration;
 
 using AuthDemo.Data;
 using AuthDemo.Models;
@@ -13,6 +16,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 
 namespace AuthDemo.Controllers;
 
@@ -22,14 +26,20 @@ namespace AuthDemo.Controllers;
 public sealed class CmsPaymentRevenueReportsController : ControllerBase
 {
     private readonly AppDbContext _db;
-    private readonly CmsSubscriptionRazorpayService _gateway;
+    private readonly ICashfreeSettlementSummaryProvider _gateway;
+    private readonly IConfiguration _configuration;
+    private readonly IHostEnvironment? _environment;
 
     public CmsPaymentRevenueReportsController(
         AppDbContext db,
-        CmsSubscriptionRazorpayService gateway)
+        ICashfreeSettlementSummaryProvider gateway,
+        IConfiguration configuration,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
+        _configuration = configuration;
+        _environment = environment;
     }
 
     // CMS settlement request DTOs
@@ -83,18 +93,22 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
     public async Task<IActionResult> SubscriptionRevenue(
         [FromQuery] DateTime? from,
         [FromQuery] DateTime? to,
-        [FromQuery] string mode = "Live")
+        [FromQuery] string? mode = null)
     {
+        Response.Headers["Cache-Control"] = "no-store";
+        mode ??= await GetCmsMerchantModeAsync(HttpContext.RequestAborted);
         if (mode is not ("Test" or "Live" or "All"))
         {
             return BadRequest(new
             {
-                message = "Mode must be Test, Live or All."
+                message = "Specify Test, Live or All when no CMS Cashfree merchant mode is configured."
             });
         }
 
         var start = (from ?? DateTime.UtcNow.Date.AddDays(-30)).Date;
-        var end = (to ?? DateTime.UtcNow.Date.AddDays(1)).Date.AddDays(1);
+        var lastDate = (to ?? DateTime.UtcNow.Date).Date;
+        if (lastDate == DateTime.MaxValue.Date) return BadRequest(new { message = "Invalid end date." });
+        var end = lastDate.AddDays(1);
 
         if (end <= start || (end - start).TotalDays > 366)
         {
@@ -104,14 +118,40 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
             });
         }
 
+        // All is a comparison, never a combined financial total.
+        // Keep the single-mode response contract intact for existing clients.
+        if (mode == "All")
+        {
+            return Ok(new
+            {
+                paymentDomain = "CMS_SUBSCRIPTIONS",
+                mode,
+                from = start,
+                to = end.AddDays(-1),
+                includesMixedGatewayModes = false,
+                combinedFinancialTotalsAvailable = false,
+                byMode = new[]
+                {
+                    await BuildSubscriptionRevenueAsync(start, end, "Test"),
+                    await BuildSubscriptionRevenueAsync(start, end, "Live")
+                }
+            });
+        }
+        return Ok(await BuildSubscriptionRevenueAsync(start, end, mode));
+    }
+
+    private async Task<object> BuildSubscriptionRevenueAsync(DateTime start, DateTime end, string mode)
+    {
         var query = _db.SubscriptionPurchases
             .AsNoTracking()
             .Where(x =>
                 x.IsGatewayPaymentVerified
                 && x.PaymentStatus == "Paid"
+                && x.Amount > 0m
+                && x.GatewayPaymentId != null && x.GatewayPaymentId != ""
                 && x.PaidAt >= start
                 && x.PaidAt < end
-                && (mode == "All" || x.GatewayMode == mode));
+                && x.GatewayMode == mode);
 
         var gross = await query.SumAsync(x => (decimal?)x.Amount) ?? 0m;
         var count = await query.CountAsync();
@@ -131,7 +171,12 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
             .Where(x =>
                 x.CompletedAt >= start
                 && x.CompletedAt < end
-                && x.Status == "processed");
+                && x.Status == "processed"
+                && x.Amount > 0m
+                && _db.SubscriptionPurchases.Any(p => p.Id == x.SubscriptionPurchaseId &&
+                    p.GatewayMode == x.Mode && p.GatewayPaymentId == x.GatewayPaymentId &&
+                    p.GatewayPaymentId != null && p.GatewayPaymentId != "" &&
+                    p.IsGatewayPaymentVerified && p.PaymentStatus == "Paid" && p.Amount >= x.Amount));
 
         if (mode != "All")
             refundQuery = refundQuery.Where(x => x.Mode == mode);
@@ -141,7 +186,10 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
 
         var settlementQuery = _db.CmsSubscriptionSettlementRecords
             .AsNoTracking()
-            .Where(x => x.SettledAt >= start && x.SettledAt < end);
+            .Where(x => x.SettledAt >= start && x.SettledAt < end &&
+                _db.SubscriptionPurchases.Any(p => p.Id == x.SubscriptionPurchaseId &&
+                    p.GatewayMode == x.Mode && p.GatewayPaymentId == x.GatewayPaymentId &&
+                    p.IsGatewayPaymentVerified && p.PaymentStatus == "Paid"));
 
         if (mode != "All")
             settlementQuery = settlementQuery.Where(x => x.Mode == mode);
@@ -163,7 +211,7 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
             .Where(x =>
                 x.CreatedAt >= start
                 && x.CreatedAt < end
-                && (x.Status == "requested" || x.Status == "pending"));
+                && (x.Status == "requested" || x.Status == "pending" || x.Status == "processing" || x.Status == "ReviewRequired"));
 
         if (mode != "All")
             pendingRefundQuery = pendingRefundQuery.Where(x => x.Mode == mode);
@@ -188,7 +236,7 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
                 x.Status == "Lost"
                 && x.ClosedAt >= start
                 && x.ClosedAt < end
-                && (mode == "All" || x.Mode == mode));
+                && x.Mode == mode);
 
         var lostDisputeAmount =
             await lostDisputeQuery.SumAsync(x => (decimal?)x.Amount) ?? 0m;
@@ -212,15 +260,24 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
         var providerSettlementTax =
             await payoutQuery.SumAsync(x => (decimal?)x.TaxAmount) ?? 0m;
 
-        return Ok(new
+        return new
         {
             paymentDomain = "CMS_SUBSCRIPTIONS",
             mode,
+            isSandbox = mode == "Test",
+            includesMixedGatewayModes = false,
+            realMoneyReport = mode == "Live",
             from = start,
             to = end.AddDays(-1),
             verifiedGrossCollections = gross,
             refunds,
             netCollections = gross - refunds - lostDisputeAmount,
+            collectionsBeforeDisputeEstimate = gross - refunds,
+            netCollectionsIsEstimate = true,
+            lostDisputeAmountIndependentlyVerified = false,
+            chargebackFinancialTotalsAvailable = false,
+            financialPostingEnabled = false,
+            hospitalChargebacksIncluded = false,
             settledGrossAmount = settlementGross,
             providerFees = settlementFees,
             providerFeeTax = settlementTax,
@@ -234,196 +291,299 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
             pendingRefunds,
             openDisputes,
             lostDisputeAmount,
-            note = "Hospital patient collections are intentionally excluded."
-        });
+            note = (mode == "Test" ? "Sandbox data only; no real money transferred. " : "Live-mode records only; bank credit is not independently verified. ") +
+                "Hospital patient collections are excluded. Historical providers are included. Net collections and unsettled amounts are period estimates, not verified profit or bank balances. Refund and dispute overlap requires review."
+        };
     }
 
-    [HttpPost("settlements/reconcile")]
-    public async Task<IActionResult> ReconcileCmsSettlements(
-        [FromBody] CmsSettlementImportDto dto)
+    // Separate SuperAdmin oversight report. Never mix hospital adjustments
+    // with CMS subscription collections or treat candidate amounts as losses.
+    [HttpGet("hospital-chargebacks")]
+    public async Task<IActionResult> HospitalChargebackOverview(
+        [FromQuery] int hospitalId,
+        [FromQuery] string? mode = null,
+        [FromQuery] DateTime? from = null,
+        [FromQuery] DateTime? to = null,
+        CancellationToken ct = default)
     {
-        if (dto.Rows == null || dto.Rows.Count == 0 || dto.Rows.Count > 1000)
-        {
-            return BadRequest(new
-            {
-                message = "Provide between 1 and 1000 settlement rows."
-            });
-        }
+        Response.Headers["Cache-Control"] = "no-store";
+        if (hospitalId > 0 && mode == null)
+            mode = await _db.HospitalMerchantSettings.AsNoTracking()
+                .Where(x => x.HospitalId == hospitalId && x.Provider == "Cashfree")
+                .Select(x => x.Mode).SingleOrDefaultAsync(ct);
+        if (hospitalId <= 0 || mode is not ("Test" or "Live"))
+            return BadRequest(new { message = "Valid hospital ID and Test or Live mode required." });
+        var start = (from ?? DateTime.UtcNow.Date.AddDays(-30)).Date;
+        var lastDate = (to ?? DateTime.UtcNow.Date).Date;
+        if (lastDate == DateTime.MaxValue.Date)
+            return BadRequest(new { message = "Invalid end date." });
+        var end = lastDate.AddDays(1);
+        if (end <= start || (end - start).TotalDays > 366)
+            return BadRequest(new { message = "Invalid date range; maximum is 366 days." });
+        if (!await _db.Hospitals.AsNoTracking().AnyAsync(x => x.Id == hospitalId, ct))
+            return NotFound(new { message = "Hospital not found." });
 
-        var matched = 0;
-        var exceptions = new List<object>();
-
-        foreach (var row in dto.Rows)
-        {
-            var purchase = await _db.SubscriptionPurchases.FirstOrDefaultAsync(
-                x => x.Id == row.PurchaseId
-                    && x.GatewayPaymentId == row.GatewayPaymentId
-                    && x.GatewayMode == row.Mode
-                    && x.IsGatewayPaymentVerified);
-
-            if (purchase == null)
-            {
-                exceptions.Add(new
-                {
-                    row.PurchaseId,
-                    reason = "Verified CMS subscription payment not found."
-                });
-
-                continue;
-            }
-
-            if (string.IsNullOrWhiteSpace(row.SettlementId)
-                || row.SettledAt == default
-                || row.GrossAmount != purchase.Amount
-                || row.FeeAmount < 0
-                || row.TaxAmount < 0
-                || row.FeeAmount + row.TaxAmount > row.GrossAmount)
-            {
-                exceptions.Add(new
-                {
-                    row.PurchaseId,
-                    reason = "Settlement ID/date or gross/fee/tax amounts are invalid."
-                });
-
-                continue;
-            }
-
-            var duplicate = await _db.CmsSubscriptionSettlementRecords.AnyAsync(
-                x => x.SubscriptionPurchaseId == purchase.Id
-                    && x.SettlementId == row.SettlementId
-                    && x.GatewayPaymentId == row.GatewayPaymentId);
-
-            if (!duplicate)
-            {
-                _db.CmsSubscriptionSettlementRecords.Add(
-                    new CmsSubscriptionSettlementRecord
-                    {
-                        SubscriptionPurchaseId = purchase.Id,
-                        GatewayPaymentId = row.GatewayPaymentId,
-                        SettlementId = row.SettlementId,
-                        Mode = row.Mode,
-                        GrossAmount = row.GrossAmount,
-                        FeeAmount = row.FeeAmount,
-                        TaxAmount = row.TaxAmount,
-                        NetAmount = row.GrossAmount
-                            - row.FeeAmount
-                            - row.TaxAmount,
-                        SettledAt = row.SettledAt
-                    });
-            }
-
-            matched++;
-        }
-
-        await _db.SaveChangesAsync();
+        // This is an evidence-import cohort, not a settlement or accounting period.
+        var rows = await _db.HospitalChargebackAdjustments.AsNoTracking()
+            .Where(x => x.HospitalId == hospitalId && x.Provider == "Cashfree" &&
+                x.Mode == mode && x.EvidenceFetchedAtUtc >= start && x.EvidenceFetchedAtUtc < end)
+            .GroupBy(x => new { x.BranchId, x.Status })
+            .Select(g => new {
+                branchId = g.Key.BranchId,
+                status = g.Key.Status,
+                count = g.Count(),
+                manualReviewCount = g.Count(x => x.RequiresManualReview)
+            })
+            .ToListAsync(ct);
 
         return Ok(new
         {
-            matched,
-            exceptionCount = exceptions.Count,
-            exceptions
+            paymentDomain = "HOSPITAL_CHARGEBACKS",
+            hospitalId,
+            mode,
+            from = start,
+            to = lastDate,
+            dateBasis = "EvidenceFetchedAtUtc",
+            adjustmentCount = rows.Sum(x => x.count),
+            candidateCount = rows.Where(x => x.status == "Candidate").Sum(x => x.count),
+            manualReviewCount = rows.Sum(x => x.manualReviewCount),
+            storedPostedStatusCount = rows.Where(x => x.status == "Posted").Sum(x => x.count),
+            byBranch = rows.OrderBy(x => x.branchId).ThenBy(x => x.status).ToList(),
+            financialPostingEnabled = false,
+            financialTotalsAvailable = false,
+            note = "Counts reflect stored evidence states only. Null branch means unattributed evidence. No debit, reversal, profit or loss is independently verified by this report. Hospital amounts are excluded from CMS subscription revenue."
+        });
+    }
+
+    // CMS owner settlement metadata only. No hospital collections or bank secrets.
+    [HttpGet("settlements")]
+    public async Task<IActionResult> GetCmsSettlements(
+        [FromQuery] string? mode = null, [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 50, CancellationToken ct = default)
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        mode ??= await GetCmsMerchantModeAsync(ct);
+        if (mode is not ("Test" or "Live") || page is < 1 or > 100000 ||
+            pageSize is < 1 or > 100)
+            return BadRequest(new { message = "Invalid mode or pagination." });
+
+        var query = _db.CmsGatewaySettlements.AsNoTracking()
+            .Where(x => x.Provider == "Cashfree" && x.Mode == mode);
+        var total = await query.CountAsync(ct);
+        var settlements = await query.OrderByDescending(x => x.SettledAt)
+            .ThenByDescending(x => x.Id).Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new
+            {
+                x.Id,
+                x.SettlementId,
+                x.Mode,
+                x.Currency,
+                x.Status,
+                reportedPayout = x.Amount,
+                x.FeeAmount,
+                x.TaxAmount,
+                x.SettledAt,
+                x.SyncedAt,
+                x.ReconciliationStatus,
+                x.RequiresManualReview,
+                x.RetryDisabled,
+                storedGatewayVerified = x.GatewayVerified,
+                storedTransactionMatchingVerified = x.TransactionMatchingVerified,
+                storedBankCreditVerified = x.BankCreditVerified
+            }).ToListAsync(ct);
+        return Ok(new
+        {
+            paymentDomain = "CMS_SUBSCRIPTIONS",
+            mode,
+            page,
+            pageSize,
+            total,
+            settlements,
+            financialPostingEnabled = false,
+            verificationPerformedByReport = false
+        });
+    }
+
+    // Preview independently retrieved evidence; never accept client amounts.
+    [HttpPost("settlements/{settlementRecordId:long}/reconcile")]
+    public async Task<IActionResult> PreviewCmsSettlement(
+        [FromRoute] long settlementRecordId,
+        [FromServices] CmsSettlementReconciliationService service,
+        CancellationToken ct)
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (settlementRecordId <= 0)
+            return BadRequest(new { message = "Valid settlement record ID required." });
+        var result = await service.ReconcileAsync(settlementRecordId, ct);
+        return result.Status switch
+        {
+            "InvalidRequest" => BadRequest(result),
+            "NotFound" => NotFound(result),
+            "IntegrationPending" => StatusCode(503, result),
+            "GatewayUnavailable" => StatusCode(502, result),
+            // A completed preview still requires review; it is not a posting.
+            "ReviewRequired" when result.Data != null => Ok(result),
+            _ => Conflict(result)
+        };
+    }
+
+    [HttpPost("settlements/reconcile")]
+    public IActionResult ReconcileCmsSettlements(
+        [FromBody] CmsSettlementImportDto dto)
+    {
+        // Client-provided amounts are not independent gateway evidence.
+        return StatusCode(503, new
+        {
+            status = "IntegrationPending",
+            message = "CMS transaction-level Cashfree reconciliation is not enabled. No settlement rows were written."
         });
     }
 
     [HttpPost("settlements/sync")]
     public async Task<IActionResult> SyncCmsSettlements(
-        [FromQuery] string mode = "Test",
+        [FromQuery] string? mode = null,
         [FromQuery] DateTime from = default,
-        [FromQuery] DateTime to = default)
+        [FromQuery] DateTime to = default,
+        CancellationToken ct = default)
     {
-        if (mode is not ("Test" or "Live"))
-        {
-            return BadRequest(new
-            {
-                message = "Mode must be Test or Live."
-            });
-        }
-
-        if (from == default
-            || to == default
-            || to <= from
-            || (to - from).TotalDays > 93)
-        {
-            return BadRequest(new
-            {
-                message = "Provide a valid UTC date range of no more than 93 days."
-            });
-        }
-
-        var cmsMerchant = await _db.CmsOwnerMerchantSettings
-            .AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == 1);
-
-        if (cmsMerchant == null
-            || cmsMerchant.KycStatus != "Approved"
-            || string.IsNullOrWhiteSpace(cmsMerchant.ProviderMerchantAccountId))
-        {
-            return Conflict(new
-            {
-                message = "CMS Owner merchant onboarding is not approved."
-            });
-        }
-
+        Response.Headers["Cache-Control"] = "no-store";
+        mode ??= await GetCmsMerchantModeAsync(ct);
+        if (!PaymentModePolicy.IsValidMode(mode)) return BadRequest(new { message = "Specify Test or Live mode." });
+        if (mode != "Live" || !IsLiveSettlementEnvironment()) return Conflict(new { message = "Settlement import requires Live mode and a non-Sandbox deployment." });
+        if (!SyncEnabled()) return StatusCode(503, new { status = "IntegrationPending", message = "Cashfree settlement import is disabled." });
+        if (from == default || to == default || to <= from || (to - from).TotalDays > 93)
+            return BadRequest(new { message = "Provide a UTC date range of at most 93 days." });
+        if (from.Kind == DateTimeKind.Local || to.Kind == DateTimeKind.Local)
+            return BadRequest(new { message = "Use UTC timestamps." });
+        from = DateTime.SpecifyKind(from, DateTimeKind.Utc);
+        to = DateTime.SpecifyKind(to, DateTimeKind.Utc);
+        if (to > DateTime.UtcNow) return BadRequest(new { message = "End date cannot be in the future." });
         try
         {
-            var settlements = await _gateway.FetchSettlementsAsync(
-                mode,
-                from,
-                to);
-
-            var inserted = 0;
-            var updated = 0;
-
-            foreach (var item in settlements)
+            var merchant = await _db.CmsOwnerMerchantSettings.AsNoTracking().SingleOrDefaultAsync(x => x.Id == 1, ct);
+            if (merchant == null || merchant.Provider != "Cashfree" || merchant.Mode != mode ||
+                !merchant.IsEnabled || !merchant.IsCredentialVerified || merchant.KycStatus != "Approved" ||
+                string.IsNullOrWhiteSpace(merchant.ProviderMerchantAccountId))
+                return Conflict(new { message = "An approved verified CMS Cashfree merchant is required." });
+            var account = merchant.ProviderMerchantAccountId;
+            var credentials = await _db.CashfreeMerchantCredentials.AsNoTracking().Where(x =>
+                x.MerchantType == "CMS" && x.HospitalId == null && x.Mode == mode).Take(2).ToListAsync(ct);
+            if (credentials.Count != 1 || !credentials[0].CanUseForNewPayments("CMS", null, mode))
+                return Conflict(new { message = "CMS merchant credential history requires review." });
+            var credential = credentials[0];
+            if (await _db.HospitalMerchantSettings.AnyAsync(x => x.Provider == "Cashfree" &&
+                x.Mode == mode && x.ProviderMerchantAccountId == account, ct))
+                return Conflict(new { message = "CMS merchant overlaps a hospital merchant." });
+            if (!SyncEnabled()) return StatusCode(503, new { message = "Settlement import disabled before gateway fetch." });
+            var summaries = await _gateway.FetchAsync("CMS", null, mode, credential.Id, from, to, ct);
+            if (summaries == null || summaries.Count > 10000)
+                return StatusCode(502, new { message = "Invalid settlement batch." });
+            var unique = new Dictionary<string, CashfreeSettlementSummary>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in summaries)
             {
-                var row = await _db.CmsGatewaySettlements.FirstOrDefaultAsync(
-                    x => x.Mode == mode && x.SettlementId == item.Id);
-
-                if (row == null)
-                {
-                    row = new CmsGatewaySettlement
-                    {
-                        Mode = mode,
-                        SettlementId = item.Id
-                    };
-
-                    _db.CmsGatewaySettlements.Add(row);
-                    inserted++;
-                }
-                else
-                {
-                    updated++;
-                }
-
-                row.Status = item.Status;
-                row.Amount = item.Amount;
-                row.FeeAmount = item.Fees;
-                row.TaxAmount = item.Tax;
-                row.Utr = item.Utr;
-                row.SettledAt = item.CreatedAt;
-                row.SyncedAt = DateTime.UtcNow;
+                if (item == null || !ValidId(item.Id) || !ValidId(item.Utr) || item.Status != "processed" ||
+                    item.CreatedAt.Kind != DateTimeKind.Utc || item.CreatedAt < from || item.CreatedAt > to ||
+                    item.Amount <= 0m || item.Fees < 0m || item.Tax < 0m ||
+                    new[] { item.Amount, item.Fees, item.Tax }.Any(x => decimal.Round(x, 2) != x))
+                    return StatusCode(502, new { message = "Invalid settlement evidence; no rows imported." });
+                if (unique.TryGetValue(item.Id, out var previous) && previous != item)
+                    return Conflict(new { message = "Conflicting settlement IDs." });
+                unique[item.Id] = item;
             }
-
-            await _db.SaveChangesAsync();
-
+            await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+            if (!await _db.CmsOwnerMerchantSettings.AsNoTracking().AnyAsync(x => x.Id == 1 &&
+                    x.Provider == "Cashfree" && x.Mode == mode && x.IsEnabled && x.IsCredentialVerified &&
+                    x.KycStatus == "Approved" && x.ProviderMerchantAccountId == account, ct) ||
+                !await _db.CashfreeMerchantCredentials.AsNoTracking().AnyAsync(x => x.Id == credential.Id &&
+                    x.MerchantType == "CMS" && x.HospitalId == null && x.Mode == mode && x.IsActive &&
+                    x.IsVerified && x.RetiredAt == null && x.EncryptedAppId == credential.EncryptedAppId &&
+                    x.EncryptedSecretKey == credential.EncryptedSecretKey, ct) ||
+                await _db.CashfreeMerchantCredentials.CountAsync(x => x.MerchantType == "CMS" &&
+                    x.HospitalId == null && x.Mode == mode, ct) != 1 ||
+                await _db.HospitalMerchantSettings.AnyAsync(x => x.Provider == "Cashfree" && x.Mode == mode &&
+                    x.ProviderMerchantAccountId == account, ct))
+                return Conflict(new { message = "Merchant mapping changed during import." });
+            int inserted = 0, existing = 0, conflicts = 0;
+            var now = DateTime.UtcNow;
+            foreach (var item in unique.Values)
+            {
+                var row = await _db.CmsGatewaySettlements.SingleOrDefaultAsync(x => x.Mode == mode && x.SettlementId == item.Id, ct);
+                if (row != null)
+                {
+                    if (row.Provider != "Cashfree" || row.CashfreeCredentialId != credential.Id ||
+                        row.ProviderMerchantAccountId != account || row.CfSettlementId != item.Id || row.Currency != "INR" ||
+                        row.Status != item.Status || row.Amount != item.Amount || row.FeeAmount != item.Fees ||
+                        row.TaxAmount != item.Tax || row.Utr != item.Utr || row.SettledAt != item.CreatedAt) conflicts++;
+                    else existing++;
+                    continue;
+                }
+                _db.CmsGatewaySettlements.Add(new CmsGatewaySettlement
+                {
+                    Mode = mode,
+                    SettlementId = item.Id,
+                    Provider = "Cashfree",
+                    CashfreeCredentialId = credential.Id,
+                    CfSettlementId = item.Id,
+                    ProviderMerchantAccountId = account,
+                    Currency = "INR",
+                    Status = item.Status,
+                    Amount = item.Amount,
+                    NetAmount = item.Amount,
+                    FeeAmount = item.Fees,
+                    TaxAmount = item.Tax,
+                    Utr = item.Utr,
+                    SettledAt = item.CreatedAt,
+                    SyncedAt = now,
+                    GatewayProcessedAtUtc = item.CreatedAt,
+                    LastGatewayCheckAtUtc = now,
+                    LastSuccessfulSyncAtUtc = now,
+                    LastSyncAttemptAtUtc = now,
+                    SyncAttemptCount = 1,
+                    UpdatedAtUtc = now,
+                    ReconciliationStatus = "Pending"
+                });
+                inserted++;
+            }
+            if (!SyncEnabled()) return StatusCode(503, new { message = "Settlement import disabled during execution." });
+            await _db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
             return Ok(new
             {
                 paymentDomain = "CMS_SUBSCRIPTIONS",
                 mode,
-                fetched = settlements.Count,
+                fetched = summaries.Count,
                 inserted,
-                updated,
-                message = "CMS Owner settlement payout records synced."
+                updated = 0,
+                existing,
+                conflicts,
+                status = conflicts == 0 ? "Imported" : "ReviewRequired",
+                transactionReconciliationCompleted = false,
+                bankPayoutIndependentlyVerified = false
             });
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception)
         {
-            return StatusCode(502, new
-            {
-                message = "Unable to sync CMS Owner settlements. Check CMS merchant credentials and API access."
-            });
+            _db.ChangeTracker.Clear();
+            return StatusCode(502, new { status = "ReviewRequired", message = "Settlement import could not be confirmed. Check existing records before retrying." });
         }
     }
+
+    private Task<string?> GetCmsMerchantModeAsync(CancellationToken ct) =>
+        _db.CmsOwnerMerchantSettings.AsNoTracking()
+            .Where(x => x.Id == 1 && x.Provider == "Cashfree")
+            .Select(x => (string?)x.Mode).SingleOrDefaultAsync(ct);
+
+    // Live settlement sync requires non-sandbox Production OR explicit opt-in
+    // Payments:AllowLiveInDevelopment with matching isolation target.
+    private bool IsLiveSettlementEnvironment() =>
+        PaymentModePolicy.IsLiveSettlementEnvironmentAllowed(_configuration, _db, _environment);
+
+    private bool SyncEnabled() => IsLiveSettlementEnvironment() && _configuration.GetValue<bool>("Payments:SettlementSync:Enabled") &&
+        _configuration.GetValue<bool>("Payments:SettlementSync:CashfreeSummaryVerified");
+
+    private static bool ValidId(string? value) => !string.IsNullOrWhiteSpace(value) &&
+        value.Length <= 150 && value == value.Trim();
 
     // Swagger multipart/form-data upload configuration
     [HttpPost("disputes/{disputeId:long}/documents")]
@@ -433,88 +593,15 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
         [FromRoute] long disputeId,
         IFormFile file)
     {
-        if (file == null || file.Length <= 0 || file.Length > 10 * 1024 * 1024)
+        Response.Headers["Cache-Control"] = "no-store";
+        if (disputeId <= 0) return BadRequest(new { message = "Invalid dispute ID." });
+        if (!await _db.CmsSubscriptionDisputes.AsNoTracking().AnyAsync(x => x.Id == disputeId))
+            return NotFound(new { message = "CMS subscription dispute not found." });
+        return StatusCode(503, new
         {
-            return BadRequest(new
-            {
-                message = "Upload a file up to 10 MB."
-            });
-        }
-
-        var allowed = new[]
-        {
-            "application/pdf",
-            "image/jpg",
-            "image/jpeg",
-            "image/png"
-        };
-
-        if (!allowed.Contains(file.ContentType, StringComparer.OrdinalIgnoreCase))
-        {
-            return BadRequest(new
-            {
-                message = "Only PDF, JPG/JPEG and PNG evidence files are supported."
-            });
-        }
-
-        var dispute = await _db.CmsSubscriptionDisputes
-            .FirstOrDefaultAsync(x => x.Id == disputeId);
-
-        if (dispute == null)
-        {
-            return NotFound(new
-            {
-                message = "CMS subscription dispute not found."
-            });
-        }
-
-        if (dispute.Status is not ("Created" or "ActionRequired"))
-        {
-            return Conflict(new
-            {
-                message = "Evidence can only be uploaded while the dispute is open or action is required."
-            });
-        }
-
-        try
-        {
-            using var stream = file.OpenReadStream();
-
-            var documentId = await _gateway.UploadDisputeDocumentAsync(
-                dispute.Mode,
-                stream,
-                file.FileName,
-                file.ContentType);
-
-            var ids = JsonSerializer.Deserialize<List<string>>(
-                dispute.EvidenceDocumentIdsJson) ?? new List<string>();
-
-            if (!ids.Contains(documentId, StringComparer.Ordinal))
-                ids.Add(documentId);
-
-            dispute.EvidenceDocumentIdsJson = JsonSerializer.Serialize(ids);
-            dispute.UpdatedAt = DateTime.UtcNow;
-
-            AddCmsPaymentAudit(
-                "CMS Subscription Dispute Evidence Uploaded",
-                $"Evidence document {documentId} uploaded for dispute {dispute.GatewayDisputeId}.");
-
-            await _db.SaveChangesAsync();
-
-            return Ok(new
-            {
-                dispute.Id,
-                documentId,
-                uploadedDocumentCount = ids.Count
-            });
-        }
-        catch
-        {
-            return StatusCode(502, new
-            {
-                message = "Unable to upload CMS dispute evidence to Razorpay."
-            });
-        }
+            status = "IntegrationPending",
+            message = "CMS Cashfree dispute actions are not enabled. No evidence was transmitted or financial state changed."
+        });
     }
 
     [HttpPost("disputes/{disputeId:long}/contest")]
@@ -522,181 +609,118 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
         [FromRoute] long disputeId,
         [FromBody] ContestPaymentDisputeDto dto)
     {
-        var dispute = await _db.CmsSubscriptionDisputes
-            .FirstOrDefaultAsync(x => x.Id == disputeId);
-
-        if (dispute == null)
+        Response.Headers["Cache-Control"] = "no-store";
+        if (disputeId <= 0) return BadRequest(new { message = "Invalid dispute ID." });
+        if (!await _db.CmsSubscriptionDisputes.AsNoTracking().AnyAsync(x => x.Id == disputeId))
+            return NotFound(new { message = "CMS subscription dispute not found." });
+        return StatusCode(503, new
         {
-            return NotFound(new
-            {
-                message = "CMS subscription dispute not found."
-            });
-        }
-
-        if (dispute.Status is not ("Created" or "ActionRequired"))
-        {
-            return Conflict(new
-            {
-                message = "Only open disputes or disputes requiring action can be contested."
-            });
-        }
-
-        var evidenceType = dto.EvidenceType?.Trim().ToLowerInvariant() ?? "";
-
-        var evidenceTypes = new[]
-        {
-            "shipping_proof",
-            "billing_proof",
-            "cancellation_proof",
-            "customer_communication",
-            "proof_of_service",
-            "explanation_letter",
-            "refund_confirmation",
-            "access_activity_log",
-            "refund_cancellation_policy",
-            "term_and_conditions"
-        };
-
-        if (!evidenceTypes.Contains(evidenceType, StringComparer.Ordinal))
-        {
-            return BadRequest(new
-            {
-                message = "Unsupported evidence type."
-            });
-        }
-
-        if (string.IsNullOrWhiteSpace(dto.Summary) || dto.Summary.Length > 1000)
-        {
-            return BadRequest(new
-            {
-                message = "Summary is required and cannot exceed 1000 characters."
-            });
-        }
-
-        var uploaded = JsonSerializer.Deserialize<List<string>>(
-            dispute.EvidenceDocumentIdsJson) ?? new List<string>();
-
-        var ids = dto.DocumentIds?.Distinct(StringComparer.Ordinal).ToList()
-            ?? new List<string>();
-
-        if (ids.Count == 0
-            || ids.Any(x => !uploaded.Contains(x, StringComparer.Ordinal)))
-        {
-            return BadRequest(new
-            {
-                message = "Provide at least one document ID previously uploaded for this dispute."
-            });
-        }
-
-        var amount = dto.Amount ?? dispute.Amount;
-
-        if (amount <= 0
-            || amount > dispute.Amount
-            || decimal.Round(amount, 2) != amount)
-        {
-            return BadRequest(new
-            {
-                message = "Contested amount must be positive and cannot exceed the dispute amount."
-            });
-        }
-
-        try
-        {
-            var result = await _gateway.ContestDisputeAsync(
-                dispute.Mode,
-                dispute.GatewayDisputeId,
-                amount,
-                dto.Summary.Trim(),
-                evidenceType,
-                ids);
-
-            dispute.Status = result.Status.Equals(
-                "under_review",
-                StringComparison.OrdinalIgnoreCase)
-                    ? "UnderReview"
-                    : result.Status;
-
-            dispute.PayloadJson = result.PayloadJson;
-            dispute.UpdatedAt = DateTime.UtcNow;
-
-            AddCmsPaymentAudit(
-                "CMS Subscription Dispute Contested",
-                $"Dispute {dispute.GatewayDisputeId} submitted for {amount:0.00} with {ids.Count} evidence document(s).");
-
-            await _db.SaveChangesAsync();
-
-            return Ok(new
-            {
-                dispute.Id,
-                dispute.GatewayDisputeId,
-                dispute.Status,
-                submittedAmount = amount,
-                documentIds = ids
-            });
-        }
-        catch
-        {
-            return StatusCode(502, new
-            {
-                message = "Unable to submit CMS dispute evidence to Razorpay."
-            });
-        }
+            status = "IntegrationPending",
+            message = "CMS Cashfree dispute actions are not enabled. No evidence was transmitted or financial state changed."
+        });
     }
 
     [HttpPost("disputes/{disputeId:long}/accept")]
     public async Task<IActionResult> AcceptCmsDispute(
         [FromRoute] long disputeId)
     {
-        var dispute = await _db.CmsSubscriptionDisputes
-            .FirstOrDefaultAsync(x => x.Id == disputeId);
-
-        if (dispute == null)
+        Response.Headers["Cache-Control"] = "no-store";
+        if (disputeId <= 0) return BadRequest(new { message = "Invalid dispute ID." });
+        if (!await _db.CmsSubscriptionDisputes.AsNoTracking().AnyAsync(x => x.Id == disputeId))
+            return NotFound(new { message = "CMS subscription dispute not found." });
+        return StatusCode(503, new
         {
-            return NotFound(new
-            {
-                message = "CMS subscription dispute not found."
-            });
-        }
+            status = "IntegrationPending",
+            message = "CMS Cashfree dispute actions are not enabled. No evidence was transmitted or financial state changed."
+        });
+    }
 
-        if (dispute.Status is not ("Created" or "ActionRequired"))
+    // New paged route leaves the legacy dispute list response unchanged.
+    [HttpGet("disputes/paged")]
+    public async Task<IActionResult> GetPagedCmsDisputes(
+        [FromServices] CmsSubscriptionDisputeService service,
+        [FromQuery] string mode = "All", [FromQuery] string? status = null,
+        [FromQuery] int page = 1, [FromQuery] int pageSize = 50,
+        CancellationToken ct = default)
+    {
+        return CmsDisputeResponse(await service.GetDisputesAsync(mode, status, page, pageSize, ct));
+    }
+
+    [HttpPost("disputes/{disputeId:long}/verify-payment")]
+    public async Task<IActionResult> VerifyCmsDisputePayment(
+        [FromRoute] long disputeId,
+        [FromServices] CmsSubscriptionDisputeService service, CancellationToken ct)
+    {
+        return CmsDisputeResponse(await service.VerifyOriginalPaymentAsync(disputeId, ct));
+    }
+
+    [HttpPost("disputes/{disputeId:long}/reconcile")]
+    public async Task<IActionResult> ReconcileCmsDispute(
+        [FromRoute] long disputeId,
+        [FromServices] CmsSubscriptionDisputeService service, CancellationToken ct)
+    {
+        return CmsDisputeResponse(await service.ReconcileAsync(disputeId, ct));
+    }
+
+    [HttpPost("disputes/{disputeId:long}/validate-action")]
+    public async Task<IActionResult> ValidateCmsDisputeAction(
+        [FromRoute] long disputeId, [FromQuery] string action,
+        [FromServices] CmsSubscriptionDisputeService service, CancellationToken ct)
+    {
+        return CmsDisputeResponse(await service.ValidateActionAsync(disputeId, action, ct));
+    }
+
+    private IActionResult CmsDisputeResponse(CmsSubscriptionDisputeService.Result result)
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        return result.Status switch
         {
-            return Conflict(new
-            {
-                message = "Only open disputes can be accepted."
-            });
-        }
+            "Success" or "PaymentVerified" => Ok(result),
+            "Invalid" => BadRequest(result),
+            "NotFound" => NotFound(result),
+            "GatewayUnavailable" => StatusCode(502, result),
+            "IntegrationPending" => StatusCode(503, result),
+            _ => Conflict(result)
+        };
+    }
 
-        try
+    // Inbox metadata only. Receipt does not prove dispute attribution or financial impact.
+    [HttpGet("disputes/inbox")]
+    public async Task<IActionResult> GetCmsDisputeInbox(
+        [FromQuery] string mode = "All", [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 50, CancellationToken ct = default)
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (mode is not ("All" or "Test" or "Live") ||
+            page is < 1 or > 100000 || pageSize is < 1 or > 100)
+            return BadRequest(new { message = "Invalid mode or pagination." });
+        var query = _db.CmsPaymentWebhookEvents.AsNoTracking().Where(x =>
+            x.EventId.StartsWith("cashfree:") &&
+            (x.EventType.Contains("DISPUTE") || x.EventType.Contains("CHARGEBACK")));
+        if (mode != "All") query = query.Where(x => x.Mode == mode);
+        var total = await query.CountAsync(ct);
+        var events = await query.OrderByDescending(x => x.ReceivedAt).ThenByDescending(x => x.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new {
+                x.Id,
+                x.EventId,
+                x.EventType,
+                x.Mode,
+                x.ProcessingStatus,
+                x.ReceivedAt,
+                x.AttemptCount,
+                x.SubscriptionPurchaseId
+            }).ToListAsync(ct);
+        return Ok(new
         {
-            var result = await _gateway.AcceptDisputeAsync(
-                dispute.Mode,
-                dispute.GatewayDisputeId);
-
-            dispute.Status = "Lost";
-            dispute.ClosedAt = DateTime.UtcNow;
-            dispute.UpdatedAt = DateTime.UtcNow;
-            dispute.PayloadJson = result.PayloadJson;
-
-            AddCmsPaymentAudit(
-                "CMS Subscription Dispute Accepted",
-                $"Dispute {dispute.GatewayDisputeId} accepted; provider status {result.Status}.");
-
-            await _db.SaveChangesAsync();
-
-            return Ok(new
-            {
-                dispute.Id,
-                dispute.GatewayDisputeId,
-                dispute.Status
-            });
-        }
-        catch
-        {
-            return StatusCode(502, new
-            {
-                message = "Unable to accept CMS dispute at Razorpay."
-            });
-        }
+            paymentDomain = "CMS_SUBSCRIPTIONS",
+            page,
+            pageSize,
+            total,
+            events,
+            financialPostingEnabled = false,
+            disputeAttributionVerifiedByReport = false
+        });
     }
 
     [HttpGet("disputes")]
@@ -704,6 +728,7 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
         [FromQuery] string mode = "All",
         [FromQuery] string? status = null)
     {
+        Response.Headers["Cache-Control"] = "no-store";
         if (mode is not ("Test" or "Live" or "All"))
         {
             return BadRequest(new
@@ -735,6 +760,11 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
                 x.Status,
                 x.EvidenceDueBy,
                 x.EvidenceDocumentIdsJson,
+                x.Provider,
+                x.OriginalPaymentVerified,
+                x.GatewayDisputeVerified,
+                x.RequiresManualReview,
+                x.FinancialImpactApplied,
                 x.Mode,
                 x.CreatedAt,
                 x.UpdatedAt,
@@ -745,7 +775,9 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
         return Ok(new
         {
             paymentDomain = "CMS_SUBSCRIPTIONS",
-            disputes = rows
+            disputes = rows,
+            gatewayActionsEnabled = false,
+            financialPostingEnabled = false
         });
     }
 }

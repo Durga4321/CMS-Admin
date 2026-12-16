@@ -11,5 +11,5 @@ public class City
     public string PostalCode { get; set; } = string.Empty;
 
     // Navigation Property
-    public District District { get; set; }
+    public District District { get; set; } = null!;
 }

@@ -1,3 +1,5 @@
+import { formatUtcDateTimeIST } from "../utils/dateTimeFormat";
+
 export const readReportField = (record = {}, keys = [], fallback = "") => {
   for (const key of keys) {
     const value = String(key).split(".").reduce((current, part) => (current && typeof current === "object" ? current[part] : undefined), record);
@@ -15,16 +17,7 @@ const escapeHtml = (value) =>
     .replace(/'/g, "&#039;");
 
 const formatDateTime = (value = new Date()) => {
-  const date = new Date(value || Date.now());
-  if (Number.isNaN(date.getTime())) return String(value || "");
-  return date.toLocaleString("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true,
-  });
+  return formatUtcDateTimeIST(value, String(value || ""));
 };
 
 const getReportRows = (record = {}) => {

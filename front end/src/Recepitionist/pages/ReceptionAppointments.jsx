@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DatePickerField from "../../components/DatePickerField";
+import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
 import {
   Activity,
   ArrowLeft,
@@ -41,25 +42,36 @@ import { getSpecializationDisplayName } from "../../pages/DOCTORS/doctorExpertis
 import { canUseModulePermission, useRolePermissionsSync } from "../../utils/rolePermissions";
 import { getNurseProfile } from "../../Nurse/nurseSession";
 import { fetchScheduleSettings, getCachedScheduleSlotDuration } from "../../utils/scheduleSettings";
+import {
+  createHospitalPaymentOrder,
+  fetchAppointmentPaymentContext,
+  readCheckoutOrder,
+  runVerifiedCheckout,
+  unwrapPaymentData,
+  verifyHospitalPayment,
+} from "../../utils/paymentApi";
+
+const trimTimePart = (part) =>
+  String(part ?? "").trim().replace(/^(\d{1,2}:\d{2}):\d{2}$/, "$1");
 
 const parseSlotLabel = (slot) => {
   if (!slot) return "";
-  if (typeof slot === "string") return slot;
+  if (typeof slot === "string") return slot.trim();
   if (typeof slot === "object") {
-    if (slot.slotLabel) return String(slot.slotLabel);
-    if (slot.timeSlot) return String(slot.timeSlot);
-    if (slot.slotTime) return String(slot.slotTime);
-    if (slot.time && typeof slot.time === "string") return String(slot.time);
+    if (slot.slotLabel) return String(slot.slotLabel).trim();
+    if (slot.timeSlot) return String(slot.timeSlot).trim();
+    if (slot.slotTime) return String(slot.slotTime).trim();
+    if (slot.label) return String(slot.label).trim();
+    if (slot.time && typeof slot.time === "string") return String(slot.time).trim();
     if (slot.start && slot.end)
-      return `${String(slot.start).slice(0, 5)} - ${String(slot.end).slice(0, 5)}`;
+      return `${trimTimePart(slot.start)} - ${trimTimePart(slot.end)}`;
     if (slot.startTime && slot.endTime)
-      return `${String(slot.startTime).slice(0, 5)} - ${String(slot.endTime).slice(0, 5)}`;
+      return `${trimTimePart(slot.startTime)} - ${trimTimePart(slot.endTime)}`;
     if (slot.start_time && slot.end_time)
-      return `${String(slot.start_time).slice(0, 5)} - ${String(slot.end_time).slice(0, 5)}`;
-    if (slot.slot) return String(slot.slot);
-    if (slot.label) return String(slot.label);
+      return `${trimTimePart(slot.start_time)} - ${trimTimePart(slot.end_time)}`;
+    if (slot.slot) return String(slot.slot).trim();
   }
-  return String(slot);
+  return String(slot).trim();
 };
 
 const getSlotStart = (slot) => String(parseSlotLabel(slot) || "").split(" - ")[0].trim();
@@ -121,7 +133,16 @@ const normalizeSlotStart = (value) => {
 
 const getSlotStatus = (slot) => String(slot?.status || "").trim().toLowerCase();
 
-const isTimeOutSlot = () => false;
+const isTimeOutSlot = (slot, dateStr) => {
+  if (!dateStr || dateStr !== formatToday()) return false;
+  const start = normalizeSlotStart(parseSlotLabel(slot));
+  const match = start.match(/^(\d{2}):(\d{2})$/);
+  if (!match) return false;
+  const now = new Date();
+  const slotMinutes = Number(match[1]) * 60 + Number(match[2]);
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  return slotMinutes <= nowMinutes;
+};
 const generateDoctorDailySlots = (fetchedSlots = [], doctor = {}, dateStr = "") => {
   const startStr = doctor?.workStart || doctor?.startTime || doctor?.work_start || "09:00 AM";
   const endStr = doctor?.workEnd || doctor?.endTime || doctor?.work_end || "06:00 PM";
@@ -440,16 +461,7 @@ const readFirst = (source = {}, keys = [], fallback = "") => {
 };
 
 const formatReceiptDateTime = (value = new Date()) => {
-  const date = new Date(value || Date.now());
-  if (Number.isNaN(date.getTime())) return String(value || "");
-  return date.toLocaleString("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true,
-  });
+  return formatUtcDateTimeIST(value, String(value || ""));
 };
 
 const formatReceiptDate = (value = new Date()) => {
@@ -539,7 +551,10 @@ const printConsultationReceipt = ({
   const address = readFirst(patient, ["address", "Address", "location", "Location"], "-");
   const doctorName = readFirst(appointment, ["doctorName", "DoctorName"], "") || getDoctorName(doctor) || "Doctor";
   const specialization = getSpecializationDisplayName(readFirst(doctor, ["specialization", "Specialization"], "")) || "-";
-  const receiptNo = readFirst(appointment, ["receiptNo", "ReceiptNo", "transactionId", "TransactionId"], "") || buildReceiptReference("OP");
+  const bookedAppointmentId = readFirst(appointment, ["appointmentId", "AppointmentId", "id", "Id"], "");
+  const receiptNo =
+    readFirst(appointment, ["receiptNo", "ReceiptNo", "transactionId", "TransactionId"], "") ||
+    (bookedAppointmentId ? `OP-${bookedAppointmentId}` : buildReceiptReference("OP"));
   const umrNo = `UMR${String(patientId || Date.now()).replace(/\D/g, "").padStart(7, "0").slice(-7)}`;
   const amount = Number(fee) || 0;
   const now = new Date();
@@ -681,6 +696,7 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
   const [isPatientMenuOpen, setIsPatientMenuOpen] = useState(false);
   const [isDoctorMenuOpen, setIsDoctorMenuOpen] = useState(false);
   const doctorDropdownRef = useRef(null);
+  const bookingInFlightRef = useRef(false);
   const [doctors, setDoctors] = useState([]);
   const [doctorLoadMessage, setDoctorLoadMessage] = useState("");
   const [appointments, setAppointments] = useState([]);
@@ -691,7 +707,8 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
   const [message, setMessage] = useState("");
   const [fieldErrors, setFieldErrors] = useState({});
   const [paymentStep, setPaymentStep] = useState(false);
-  const [paymentMode, setPaymentMode] = useState("UPI");
+  const [paymentMode, setPaymentMode] = useState("Cashfree");
+  const [pendingPayment, setPendingPayment] = useState(null);
   const [bookingLoading, setBookingLoading] = useState(false);
   const [lastReceipt, setLastReceipt] = useState(null);
   const [showReceiptPreview, setShowReceiptPreview] = useState(false);
@@ -703,7 +720,7 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
   });
 
   useEffect(() => {
-    if (message !== "Payment received. Appointment booked successfully.") return undefined;
+    if (message !== "Payment confirmed. Appointment booked successfully.") return undefined;
 
     const timeoutId = window.setTimeout(() => setMessage(""), 4000);
     return () => window.clearTimeout(timeoutId);
@@ -921,26 +938,6 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
     return [];
   };
 
-  const parseSlotLabel = (slot) => {
-    if (!slot) return "";
-    if (typeof slot === "string") return slot;
-    if (typeof slot === "object") {
-      if (slot.slotLabel) return String(slot.slotLabel).trim();
-      if (slot.timeSlot) return String(slot.timeSlot).trim();
-      if (slot.slotTime) return String(slot.slotTime).trim();
-      if (slot.label) return String(slot.label).trim();
-      if (slot.time && typeof slot.time === "string") return String(slot.time).trim();
-      if (slot.start && slot.end)
-        return `${String(slot.start).trim()} - ${String(slot.end).trim()}`;
-      if (slot.startTime && slot.endTime)
-        return `${String(slot.startTime).trim()} - ${String(slot.endTime).trim()}`;
-      if (slot.start_time && slot.end_time)
-        return `${String(slot.start_time).trim()} - ${String(slot.end_time).trim()}`;
-      if (slot.slot) return String(slot.slot).trim();
-    }
-    return String(slot).trim();
-  };
-
   const getSlotScopeIds = (slot) =>
     [
       slot?.branchId,
@@ -1060,7 +1057,7 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
       .finally(() => setSlotLoading(false));
   }, [form.doctorId, form.date, receptionistBranchId, selectedDoctor, scheduleSettingsVersion, apiRequest]);
 
-  const validateBookingForm = () => {
+  const validateBookingForm = ({ ignoreDuplicate = false } = {}) => {
     if (!form.patientId || !form.doctorId || !selectedSlot) {
       setMessage("Please select patient, doctor, date, and time slot.");
       toast.error("Please select patient, doctor, date, and time slot.");
@@ -1068,6 +1065,7 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
     }
 
     if (
+      !ignoreDuplicate &&
       hasDuplicateAppointmentForPatientDoctorDate(appointments, {
         patientId: form.patientId,
         patientName: getPatientName(selectedPatient),
@@ -1116,14 +1114,7 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
     setMessage("");
   };
 
-  const submit = async () => {
-    if (!canCreateBooking) {
-      setMessage("You do not have permission to create appointments.");
-      toast.error("You do not have permission to create appointments.");
-      return;
-    }
-    if (!validateBookingForm()) return;
-
+  const getBookingBranchContext = () => {
     const selectedSlotObject = availableSlots.find(
       (slot) => parseSlotLabel(slot) === selectedSlot
     );
@@ -1138,9 +1129,141 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
       getRecordBranchName(selectedDoctor) ||
       receptionistBranchName ||
       "";
-    const transactionId = `CONS-${Date.now()}`;
+    const bookingKey = `${form.patientId}:${form.doctorId}:${form.date}:${selectedSlotStart}`;
+    return {
+      selectedSlotStart,
+      branchIdForAppointment,
+      branchNameForAppointment,
+      bookingKey,
+    };
+  };
+
+  const finalizeConfirmedBooking = ({
+    appointmentRecord,
+    confirmedMode,
+    transactionId = null,
+    paidAmount = consultationFee,
+    branchNameForAppointment = "",
+    vitals = {},
+  }) => {
+    const receiptData = {
+      appointment: {
+        ...appointmentRecord,
+        paymentMode: confirmedMode,
+        paymentStatus: "Paid",
+        paidAmount,
+        ...(transactionId ? { transactionId } : {}),
+      },
+      patient: selectedPatient,
+      doctor: selectedDoctor,
+      receptionist: receptionistProfile,
+      branchName: branchNameForAppointment,
+      fee: paidAmount,
+      paymentMode: confirmedMode,
+      slot: selectedSlot,
+      vitals,
+      chiefComplaints: form.chiefComplaints.trim(),
+    };
+    setPendingPayment(null);
+    setLastReceipt(receiptData);
+    setShowReceiptPreview(false);
+    setMessage("Payment confirmed. Appointment booked successfully.");
+    toast.success("Payment confirmed. Appointment booked successfully");
+    setSelectedSlot("");
+    setPaymentStep(false);
+    try {
+      localStorage.setItem("appointments:updatedAt", String(Date.now()));
+    } catch (e) {
+      // ignore storage errors
+    }
+    refresh();
+  };
+
+  const verifyOrFinalizeCashfreeAttempt = async (attempt, branchNameForAppointment, vitals) => {
+    const verified = unwrapPaymentData(
+      await verifyHospitalPayment({ localOrderId: attempt.localOrderId })
+    );
+    const gatewayPaymentId = verified?.gatewayPaymentId ?? verified?.GatewayPaymentId ?? "";
+    if (verified?.paymentConfirmed === true && gatewayPaymentId) {
+      finalizeConfirmedBooking({
+        appointmentRecord: attempt.reservationRecord,
+        confirmedMode: verified?.mode ? `Cashfree (${verified.mode})` : "Cashfree",
+        transactionId: gatewayPaymentId,
+        paidAmount: attempt.amount,
+        branchNameForAppointment,
+        vitals,
+      });
+      return true;
+    }
+
+    const context = unwrapPaymentData(await fetchAppointmentPaymentContext(attempt.appointmentId));
+    if (
+      String(context?.appointmentPaymentStatus || "").toLowerCase() === "paid" &&
+      context?.transactionId
+    ) {
+      finalizeConfirmedBooking({
+        appointmentRecord: {
+          ...attempt.reservationRecord,
+          tokenNumber: context?.tokenNumber || attempt.tokenNumber,
+        },
+        confirmedMode: context?.paymentMode || "Cashfree",
+        transactionId: context.transactionId,
+        paidAmount: Number(context?.totalAmount) || attempt.amount,
+        branchNameForAppointment,
+        vitals,
+      });
+      return true;
+    }
+    return false;
+  };
+
+  const refreshCashfreePaymentStatus = async () => {
+    if (!pendingPayment?.appointmentId || bookingInFlightRef.current) return;
+    bookingInFlightRef.current = true;
+    setBookingLoading(true);
+    try {
+      const { branchNameForAppointment } = getBookingBranchContext();
+      const confirmed = await verifyOrFinalizeCashfreeAttempt(
+        pendingPayment,
+        branchNameForAppointment,
+        {}
+      );
+      if (!confirmed) {
+        const text = "Cashfree payment has not been confirmed yet. Complete checkout or try again.";
+        setMessage(text);
+        toast.error(text);
+      }
+    } catch (error) {
+      const text = error.message || "Unable to verify Cashfree payment status.";
+      setMessage(text);
+      toast.error(text);
+    } finally {
+      bookingInFlightRef.current = false;
+      setBookingLoading(false);
+    }
+  };
+
+  const submit = async () => {
+    if (bookingInFlightRef.current) return;
+    if (!canCreateBooking) {
+      setMessage("You do not have permission to create appointments.");
+      toast.error("You do not have permission to create appointments.");
+      return;
+    }
+
+    const {
+      selectedSlotStart,
+      branchIdForAppointment,
+      branchNameForAppointment,
+      bookingKey,
+    } = getBookingBranchContext();
+    const hasPendingReservation = Boolean(
+      pendingPayment?.appointmentId && pendingPayment.bookingKey === bookingKey
+    );
+    if (!validateBookingForm({ ignoreDuplicate: hasPendingReservation })) return;
+
     const vitals = {};
-    const body = {
+    const baseBody = {
       hospitalId: Number(receptionistHospitalId) || 0,
       clinicId: Number(receptionistHospitalId) || 0,
       branchId: branchIdForAppointment,
@@ -1157,49 +1280,128 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
       appointmentDate: form.date,
       slotDate: form.date,
       startTime: selectedSlotStart ? formatTo12Hour(selectedSlotStart) : "",
-      paymentMode,
-      transactionId,
       paidAmount: consultationFee,
-      paymentStatus: "Paid",
-      status: "Scheduled",
       chiefComplaints: form.chiefComplaints.trim(),
       vitals,
     };
 
+    const isCashPayment = String(paymentMode || "").trim().toLowerCase() === "cash";
+
+    bookingInFlightRef.current = true;
     try {
       setBookingLoading(true);
-      console.debug("Booking payload", { selectedDoctor, branchIdForAppointment, body });
-      const savedAppointment = await apiRequest("Appointment", { method: "POST", body: JSON.stringify(body) });
-      const receiptData = {
-        appointment: { ...body, ...(savedAppointment || {}) },
-        patient: selectedPatient,
-        doctor: selectedDoctor,
-        receptionist: receptionistProfile,
-        branchName: branchNameForAppointment,
-        fee: consultationFee,
-        paymentMode,
-        slot: selectedSlot,
-        vitals,
-        chiefComplaints: form.chiefComplaints.trim(),
-      };
-      setLastReceipt(receiptData);
-      setShowReceiptPreview(false);
-      setMessage("Payment received. Appointment booked successfully.");
-      toast.success("Payment received. Appointment booked successfully");
-      setSelectedSlot("");
-      setPaymentStep(false);
-      try {
-        localStorage.setItem("appointments:updatedAt", String(Date.now()));
-      } catch (e) {
-        // ignore storage errors
+      if (isCashPayment && !hasPendingReservation) {
+        const cashBody = {
+          ...baseBody,
+          paymentMode: "Cash",
+          transactionId: null,
+          paymentStatus: "Paid",
+          status: "Scheduled",
+        };
+        const savedAppointment = await apiRequest("Appointment", {
+          method: "POST",
+          body: JSON.stringify(cashBody),
+        });
+        finalizeConfirmedBooking({
+          appointmentRecord: { ...cashBody, ...(savedAppointment || {}) },
+          confirmedMode: "Cash",
+          transactionId: null,
+          paidAmount: consultationFee,
+          branchNameForAppointment,
+          vitals,
+        });
+        return;
       }
-      refresh();
+
+      let attempt = hasPendingReservation ? pendingPayment : null;
+      if (!attempt) {
+        const reservationBody = {
+          ...baseBody,
+          paymentMode: "Cashfree",
+          transactionId: null,
+          paymentStatus: "Pending",
+          status: "Pending",
+        };
+        const created = unwrapPaymentData(
+          await apiRequest("Appointment", {
+            method: "POST",
+            body: JSON.stringify(reservationBody),
+          })
+        );
+        const appointmentId =
+          Number(created?.appointmentId ?? created?.AppointmentId ?? created?.id ?? created?.Id) || 0;
+        if (!appointmentId) {
+          throw new Error("Appointment was reserved, but its ID was not returned for Cashfree checkout.");
+        }
+        let billingId = Number(created?.billingId ?? created?.BillingId) || 0;
+        let amount =
+          Number(created?.consultationFee ?? created?.ConsultationFee ?? consultationFee) ||
+          consultationFee;
+        if (!billingId) {
+          const context = unwrapPaymentData(await fetchAppointmentPaymentContext(appointmentId));
+          billingId = Number(context?.billingId ?? context?.BillingId) || 0;
+          amount = Number(context?.totalAmount ?? context?.TotalAmount ?? amount) || amount;
+        }
+        if (!billingId) {
+          throw new Error("OP consultation invoice could not be found for Cashfree checkout.");
+        }
+        attempt = {
+          bookingKey,
+          appointmentId,
+          billingId,
+          tokenNumber: created?.tokenNumber ?? created?.TokenNumber ?? "",
+          amount,
+          idempotencyKey: crypto.randomUUID(),
+          order: null,
+          localOrderId: null,
+          reservationRecord: { ...reservationBody, ...(created || {}), id: appointmentId, appointmentId },
+        };
+        setPendingPayment(attempt);
+      }
+
+      if (!attempt.order) {
+        const order = await createHospitalPaymentOrder({
+          billingId: Number(attempt.billingId),
+          amount: Math.round(attempt.amount * 100) / 100,
+          idempotencyKey: attempt.idempotencyKey,
+        });
+        const { localOrderId } = readCheckoutOrder(order);
+        if (!localOrderId) {
+          throw new Error("Cashfree order was created without a local order ID. Check payment status before retrying.");
+        }
+        attempt = { ...attempt, order, localOrderId };
+        setPendingPayment(attempt);
+      }
+
+      const verifyResponse = await runVerifiedCheckout({
+        response: attempt.order,
+        verify: (verifyBody) =>
+          verifyHospitalPayment({ localOrderId: attempt.localOrderId, ...verifyBody }),
+      });
+      const verified = unwrapPaymentData(verifyResponse);
+      const gatewayPaymentId = verified?.gatewayPaymentId ?? verified?.GatewayPaymentId ?? "";
+      if (verified?.paymentConfirmed !== true || !gatewayPaymentId) {
+        throw new Error(
+          verified?.message ||
+            "Cashfree payment has not been confirmed yet. Use Refresh Payment Status to check again."
+        );
+      }
+
+      finalizeConfirmedBooking({
+        appointmentRecord: attempt.reservationRecord,
+        confirmedMode: verified?.mode ? `Cashfree (${verified.mode})` : "Cashfree",
+        transactionId: gatewayPaymentId,
+        paidAmount: attempt.amount,
+        branchNameForAppointment,
+        vitals,
+      });
     } catch (error) {
-      console.error("Booking failed", { error, selectedDoctor, branchIdForAppointment, body });
-      const text = error.message || "Unable to book appointment.";
+      console.error("Booking failed", { error, selectedDoctor, branchIdForAppointment });
+      const text = error.message || "Unable to complete appointment payment.";
       setMessage(text);
       toast.error(text);
     } finally {
+      bookingInFlightRef.current = false;
       setBookingLoading(false);
     }
   };
@@ -1210,6 +1412,7 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
     setForm((prev) => ({ ...prev, [name]: nextValue }));
     if (["patientId", "doctorId", "date"].includes(name)) {
       setPaymentStep(false);
+      setPendingPayment(null);
       setLastReceipt(null);
       setShowReceiptPreview(false);
     }
@@ -1643,6 +1846,7 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
                     onClick={() => {
                       setSelectedSlot(label);
                       setPaymentStep(false);
+                      setPendingPayment(null);
                     }}
                   >
                     <div className="rc-slot-time-box">
@@ -1677,20 +1881,49 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
               </div>
               <label>
                 <span>Payment Mode</span>
-                <select value={paymentMode} onChange={(e) => setPaymentMode(e.target.value)}>
-                  <option value="UPI">UPI</option>
+                <select
+                  value={paymentMode}
+                  disabled={bookingLoading || Boolean(pendingPayment?.appointmentId)}
+                  onChange={(e) => setPaymentMode(e.target.value)}
+                >
+                  <option value="Cashfree">Cashfree (UPI / Card / NetBanking)</option>
+                  <option value="UPI">UPI (via Cashfree)</option>
+                  <option value="Card">Card (via Cashfree)</option>
                   <option value="Cash">Cash</option>
-                  <option value="Card">Card</option>
                 </select>
               </label>
+              {pendingPayment?.appointmentId ? (
+                <div className="rc-payment-row">
+                  <span>
+                    Appointment #{pendingPayment.appointmentId}
+                    {pendingPayment.tokenNumber ? ` (${pendingPayment.tokenNumber})` : ""}
+                  </span>
+                  <strong>Pending Cashfree Verification</strong>
+                </div>
+              ) : null}
               <button
                 type="button"
                 className="rc-confirm"
                 onClick={submit}
                 disabled={bookingLoading}
               >
-                <CreditCard size={16} /> {bookingLoading ? "Processing..." : "Pay Now"}
+                <CreditCard size={16} />{" "}
+                {bookingLoading
+                  ? "Processing..."
+                  : pendingPayment?.appointmentId
+                    ? "Complete Cashfree Payment"
+                    : "Pay Now"}
               </button>
+              {pendingPayment?.appointmentId ? (
+                <button
+                  type="button"
+                  className="rc-receipt-preview-btn"
+                  onClick={refreshCashfreePaymentStatus}
+                  disabled={bookingLoading}
+                >
+                  <RefreshCw size={16} /> Refresh Payment Status
+                </button>
+              ) : null}
             </div>
           ) : null}
           {lastReceipt ? (
@@ -1732,6 +1965,12 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
                 <strong>{lastReceipt.slot || "-"}</strong>
                 <span>Payment</span>
                 <strong>{lastReceipt.paymentMode || "-"} - {formatIndianCurrency(lastReceipt.fee)}</strong>
+                {lastReceipt.appointment?.transactionId ? (
+                  <>
+                    <span>Cashfree Payment ID</span>
+                    <strong>{lastReceipt.appointment.transactionId}</strong>
+                  </>
+                ) : null}
                 <span>Complaint</span>
                 <strong>{lastReceipt.chiefComplaints || "-"}</strong>
               </div>

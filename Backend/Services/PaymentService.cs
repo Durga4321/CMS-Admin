@@ -241,8 +241,19 @@ public class PaymentService : IPaymentService
                     var priorCollected = await _context.BillingPaymentTransactions
                         .Where(x => x.BillingId == existingBill.Id && x.HospitalId == hospitalId && x.Status == "Paid")
                         .SumAsync(x => (decimal?)x.Amount) ?? 0m;
-                    if (payment.Amount <= 0 || payment.Amount > existingBill.TotalAmount - priorCollected)
-                        throw new InvalidOperationException("Consultation payment exceeds the outstanding OP invoice balance.");
+                    var reservedOrders = await _context.HospitalPaymentOrders.AsNoTracking()
+                        .Where(x => x.HospitalId == hospitalId && x.BillingId == existingBill.Id &&
+                            x.Status != "Captured" && x.Status != "Cancelled")
+                        .SumAsync(x => (decimal?)x.Amount) ?? 0m;
+                    var reservedQrs = await _context.HospitalPaymentQrs.AsNoTracking()
+                        .Where(x => x.HospitalId == hospitalId && x.BillingId == existingBill.Id &&
+                            (x.Status == "Active" || x.Status == "Creating" || x.Status == "ReviewRequired"))
+                        .SumAsync(x => (decimal?)x.Amount) ?? 0m;
+                    var reservedLinks = await HospitalPaymentLink
+                        .ActiveCashfreeReservations(_context.HospitalPaymentLinks, hospitalId, existingBill.Id)
+                        .SumAsync(x => x.Amount) ?? 0m;
+                    if (payment.Amount <= 0 || payment.Amount > existingBill.TotalAmount - priorCollected - reservedOrders - reservedQrs - reservedLinks)
+                        throw new InvalidOperationException("Consultation payment exceeds the unreserved outstanding OP invoice balance.");
                     existingBill.Status = priorCollected + payment.Amount >= existingBill.TotalAmount ? "Paid" : "PartiallyPaid";
                 }
             }

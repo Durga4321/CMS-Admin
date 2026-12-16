@@ -3033,54 +3033,6 @@ html body .content.superadmin-content .sa-report-search-filter > select {
   }
 }
 
-.sa-subscription-table-section > .sa-report-table-scroll {
-  display: block;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  overflow-x: scroll !important;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  scrollbar-width: auto !important;
-  -ms-overflow-style: auto !important;
-  scrollbar-color: var(--theme-primary) #d9eeee;
-}
-
-.sa-subscription-table-section .sa-report-table-content {
-  width: max-content;
-}
-
-.sa-subscription-table-section .sa-subscription-report-table {
-  width: max-content !important;
-  min-width: 100%;
-}
-
-.sa-subscription-table-section > .sa-report-table-scroll::-webkit-scrollbar {
-  display: block !important;
-  width: auto !important;
-  height: 14px !important;
-}
-
-.sa-subscription-table-section > .sa-report-table-scroll::-webkit-scrollbar-track {
-  display: block !important;
-  background: #d9eeee !important;
-  border-radius: 999px;
-}
-
-.sa-subscription-table-section > .sa-report-table-scroll::-webkit-scrollbar-thumb {
-  display: block !important;
-  background: #72cbc8 !important;
-  border: 3px solid #d9eeee !important;
-  border-radius: 999px;
-}
-
-.sa-subscription-table-section > .sa-report-table-scroll::-webkit-scrollbar-corner {
-  display: block !important;
-  width: auto !important;
-  height: auto !important;
-  background: #d9eeee !important;
-}
-
 .sa-report-table-wrap .sa-table {
   border: 0;
   border-radius: 10px 10px 0 0;
@@ -6391,6 +6343,71 @@ html body .content.superadmin-content .sa-subscriptions-page > .sa-page-header[d
 }
 
 /* Compact only the Subscription Reports KPI cards. */
+.content.superadmin-content:has(> .sa-subscription-kpis):not(:has(.sa-subscriptions-page)) .sa-subscription-table-section > .sa-report-table-scroll {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.content.superadmin-content:has(> .sa-subscription-kpis):not(:has(.sa-subscriptions-page)) .sa-subscription-table-section > .sa-report-table-scroll > div {
+  width: max-content;
+  min-width: 100%;
+}
+
+/* Keep the wide Subscription Reports table inside its card and scroll it horizontally. */
+.sa-subscription-table-section > .sa-report-table-scroll {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.sa-subscription-table-section > .sa-report-table-scroll > div {
+  width: max-content;
+  min-width: 100%;
+}
+
+.sa-subscription-table-section > .sa-report-table-scroll > div > .sa-subscription-report-table {
+  width: max-content !important;
+  min-width: 100%;
+  overflow: visible !important;
+}
+
+.sa-subscription-table-section > .sa-report-table-scroll > div > .sa-subscription-report-table > :is(.sa-table-head, .sa-table-row) {
+  width: max-content !important;
+  min-width: 100%;
+}
+
+.sa-subscription-table-section > .sa-report-table-scroll {
+  scrollbar-width: auto !important;
+  -ms-overflow-style: auto !important;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+}
+
+.sa-subscription-table-section > .sa-report-table-scroll::-webkit-scrollbar {
+  display: block !important;
+  height: 12px !important;
+}
+
+.sa-subscription-table-section > .sa-report-table-scroll::-webkit-scrollbar-track {
+  background: #e2f4f4;
+  border-radius: 999px;
+}
+
+.sa-subscription-table-section > .sa-report-table-scroll::-webkit-scrollbar-thumb {
+  background: var(--theme-primary, #0f9f9a);
+  border: 2px solid #e2f4f4;
+  border-radius: 999px;
+}
+
 .content.superadmin-content:has(> .sa-page-header + .sa-subscription-kpis):not(:has(.sa-subscriptions-page)) > .sa-subscription-kpis {
   grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
   justify-content: stretch;
@@ -6847,6 +6864,11 @@ html[data-cms-theme] .content.superadmin-content:has(> .sa-subscription-kpis):no
   border-radius: 999px;
 }
 
+.sa-subscriptions-page > .payment-workspace-tabs {
+  padding-block: 4px 8px;
+  margin-bottom: 6px;
+}
+
 /* Admin Management header must remain completely white in every theme. */
 html[data-cms-theme] .content.superadmin-content:has(.sa-table--admins) .sa-table--admins .sa-table-head,
 html[data-cms-theme] .content.superadmin-content:has(.sa-table--admins) .sa-table--admins .sa-table-head > * {
@@ -6953,6 +6975,10 @@ html[data-cms-theme] .sa-notifications-page .sa-delete-icon:focus-visible {
 }
 
 /* Allow long admin details to wrap without widening the shared header/row grid. */
+html body .content.superadmin-content .sa-admin-view-card {
+  padding: 18px !important;
+}
+
 .content.superadmin-content .sa-table--admins .sa-admin-name-highlight {
   max-width: 100%;
   padding: 4px 8px;

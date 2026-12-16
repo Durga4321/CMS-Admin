@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import DatePickerField from "../../components/DatePickerField";
 import { useNavigate, Link } from "react-router-dom";
-import { apiUrl } from "../../config/api";
+import { apiUrl, PATIENT_API } from "../../config/api";
 import { useToast } from "../../components/ToastProvider";
 import PasswordField from "../../components/PasswordField";
 import { buildAddress, emptyAddressParts, onlyPincodeValue } from "../../utils/address";
@@ -14,7 +14,7 @@ import { ChevronRight, ChevronLeft, Check, Heart } from "lucide-react";
 import clinicBg from '../../assests/clinic-bg.jpg';
 import "../../Login/styles/Auth.css";
 
-const REGISTER_API = apiUrl("patient-portal/register");
+const REGISTER_API = apiUrl(PATIENT_API.register);
 
 const DOB_REGEX = /^(\d{2})\/(\d{2})\/(\d{2,4})$/;
 const MAX_DOB_AGE = 100;

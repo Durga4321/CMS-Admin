@@ -675,6 +675,16 @@ export const syncAdminRoleMatrixFromBackend = async (profile = {}, seedData = nu
   return getRoleModulePermissions(profile);
 };
 
+export const seedRolePermissionsFromLogin = (profile = {}, authData = {}) => {
+  const rawPermissions = authData?.permissions ?? authData?.Permissions ?? authData;
+  const modulePermissions = extractPermissionMapFromResponse(rawPermissions);
+  const role = normalizeRole(profile?.role || profile?.roleLabel || authData?.role || "");
+  if (Object.keys(modulePermissions).length && role) {
+    saveRoleModulePermissions(profile, role, modulePermissions);
+  }
+  return getRoleModulePermissions(profile);
+};
+
 export const hasSyncedRolePermissions = (profile = {}) => {
   const syncKey = permissionIdentityKeys(profile).join("|");
   return Boolean(syncKey && syncedKeys.has(syncKey));

@@ -55,10 +55,12 @@ public class LabController : ControllerBase, IAsyncActionFilter
             return;
         }
 
-        var account = await _context.Users.AsNoTracking()
-            .Where(x => x.Id == UserId && x.IsActive)
-            .Select(x => new { x.HospitalId, x.BranchId, x.Role })
-            .FirstOrDefaultAsync();
+        var account = context.HttpContext.Items["__VerifiedUserTuple"] is ValueTuple<string, bool, int?, int?, bool, bool> cachedUser
+            ? new { HospitalId = cachedUser.Item3, BranchId = cachedUser.Item4, Role = cachedUser.Item1 }
+            : await _context.Users.AsNoTracking()
+                .Where(x => x.Id == UserId && x.IsActive)
+                .Select(x => new { x.HospitalId, x.BranchId, x.Role })
+                .FirstOrDefaultAsync();
 
         if (account == null || account.HospitalId != HospitalId ||
             !string.Equals(account.Role, User.FindFirstValue(ClaimTypes.Role), StringComparison.OrdinalIgnoreCase))
@@ -74,11 +76,19 @@ public class LabController : ControllerBase, IAsyncActionFilter
             return;
         }
 
-        var now = DateTime.UtcNow;
-        var labEnabled = await _context.ClinicSubscriptions.AsNoTracking()
-            .AnyAsync(x => x.HospitalId == HospitalId &&
-                x.Status == "Active" && x.IncludesLab &&
-                x.StartDate <= now && x.EndDate > now);
+        bool labEnabled;
+        if (context.HttpContext.Items["__VerifiedSubIncludesLab"] is bool cachedIncludesLab)
+        {
+            labEnabled = cachedIncludesLab;
+        }
+        else
+        {
+            var now = DateTime.UtcNow;
+            labEnabled = await _context.ClinicSubscriptions.AsNoTracking()
+                .AnyAsync(x => x.HospitalId == HospitalId &&
+                    x.Status == "Active" && x.IncludesLab &&
+                    x.StartDate <= now && x.EndDate > now);
+        }
 
         if (!labEnabled)
         {
@@ -326,7 +336,12 @@ public class LabController : ControllerBase, IAsyncActionFilter
         if (isActive.HasValue)
             q = q.Where(x => x.IsActive == isActive.Value);
 
-        return Ok(await q.OrderBy(x => x.Category).ThenBy(x => x.TestName).ToListAsync());
+        // Sort in memory after fetching to avoid SQL sort memory grants on nvarchar(max) columns.
+        var tests = await q.ToListAsync();
+        return Ok(tests
+            .OrderBy(x => x.Category, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(x => x.TestName, StringComparer.OrdinalIgnoreCase)
+            .ToList());
     }
 
     // Lightweight dropdown endpoint. Test names come from the persisted master catalogue.
@@ -356,7 +371,7 @@ public class LabController : ControllerBase, IAsyncActionFilter
             q = q.Where(x => x.TestName.Contains(term) || x.TestCode.Contains(term));
         }
 
-        return Ok(await q.OrderBy(x => x.TestName)
+        var items = await q
             .Select(x => new {
                 id = x.Id,
                 testCode = x.TestCode,
@@ -366,7 +381,11 @@ public class LabController : ControllerBase, IAsyncActionFilter
                 price = x.Price,
                 branchId = x.BranchId
             })
-            .ToListAsync());
+            .ToListAsync();
+
+        return Ok(items
+            .OrderBy(x => x.testName, StringComparer.OrdinalIgnoreCase)
+            .ToList());
     }
 
     [Authorize(Roles = "Admin")]
@@ -486,7 +505,9 @@ public class LabController : ControllerBase, IAsyncActionFilter
         var q = _context.LabTestMasters.AsNoTracking().Where(x => x.HospitalId == HospitalId);
         if (User.IsInRole("LabTechnician") && BranchId.HasValue) q = q.Where(x => x.BranchId == null || x.BranchId == BranchId.Value);
         else if (branchId.HasValue) q = q.Where(x => x.BranchId == null || x.BranchId == branchId.Value);
-        var rows = await q.OrderBy(x => x.TestCode).ToListAsync();
+        var rows = (await q.ToListAsync())
+            .OrderBy(x => x.TestCode, StringComparer.OrdinalIgnoreCase)
+            .ToList();
         using var wb = new XLWorkbook(); var ws = wb.Worksheets.Add("Lab Test Master");
         string[] headers = { "TestCode", "TestName", "Category", "SampleType", "Unit", "ReferenceRange", "Price", "TurnaroundHours", "Instructions", "BranchId", "IsActive" };
         for (int c = 0; c < headers.Length; c++) ws.Cell(1, c + 1).Value = headers[c];

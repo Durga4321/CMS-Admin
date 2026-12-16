@@ -12,14 +12,14 @@ public class CreatePatientDto
     { get; set; }
 
 
-    public string Phone { get; set; }
+    public string Phone { get; set; } = null!;
 
 
     public string? Gender
     { get; set; }
 
 
-    public string Email { get; set; }
+    public string Email { get; set; } = null!;
 
     public string? Address
     { get; set; }

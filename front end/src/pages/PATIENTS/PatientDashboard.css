@@ -2445,3 +2445,11 @@ html body :is(.content, .dr-layout-content, .rc-content, .lab-main, .nurse-conte
     margin-bottom: 0 !important;
   }
 }
+
+.patient-cashfree-card { padding:24px; margin:20px 0; border:1px solid #dbe7ec; border-radius:16px; background:linear-gradient(135deg,#f0fdfa,#fff); color:#193d46; }
+.patient-cashfree-card h3 { margin:8px 0; font-size:20px; }
+.patient-cashfree-card p { font-size:14px; line-height:1.6; }
+.patient-cashfree-eyebrow { font-size:12px; font-weight:700; letter-spacing:.08em; color:#0f766e; }
+.patient-cashfree-status { display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:12px 0; font-size:14px; }
+.patient-cashfree-status strong { padding:6px 12px; border-radius:20px; background:#d1fae5; color:#065f46; }
+.patient-cashfree-card [role=alert] { padding:12px; background:#fff1f2; color:#9f1239; border-radius:8px; }

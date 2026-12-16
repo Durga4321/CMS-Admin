@@ -11,7 +11,7 @@ public class Appointment
 
     public int DoctorId { get; set; }
 
-    public Doctor Doctor { get; set; }
+    public Doctor Doctor { get; set; } = null!;
     // =====================================================
     // BOOKING SOURCE
     // =====================================================
@@ -27,7 +27,7 @@ public class Appointment
 
     public int PatientId { get; set; }
 
-    public Patient Patient { get; set; }
+    public Patient Patient { get; set; } = null!;
 
 
     // =====================================================
@@ -43,7 +43,7 @@ public class Appointment
     // TOKEN NUMBER
     // =====================================================
 
-    public string TokenNumber { get; set; }
+    public string TokenNumber { get; set; } = null!;
 
 
     // =====================================================
@@ -109,7 +109,7 @@ public class Appointment
 
     public int HospitalId { get; set; }
 
-    public Hospital Hospital { get; set; }
+    public Hospital Hospital { get; set; } = null!;
 
 
     public int? BranchId { get; set; }

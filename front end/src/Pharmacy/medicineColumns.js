@@ -73,7 +73,8 @@ export function normalizeHeaderRow(row) {
 
 export async function normalizeMedicineWorkbook(file) {
   const XLSX = await import("xlsx");
-  const workbook = XLSX.read(await file.arrayBuffer(), { type: "array" });
+  const rawBuffer = await file.arrayBuffer();
+  const workbook = XLSX.read(new Uint8Array(rawBuffer), { type: "array", cellNF: true });
   let found = false;
   for (const name of workbook.SheetNames) {
     const sheet = workbook.Sheets[name];
@@ -104,7 +105,7 @@ export async function normalizeMedicineWorkbook(file) {
     }
   }
   if (!found) throw new Error("No medicine header row found. Include Medicine name and Medicine code, Quantity, or Batch number columns.");
-  const bytes = XLSX.write(workbook, { type: "array", bookType: "xlsx" });
+  const bytes = XLSX.write(workbook, { type: "array", bookType: "xlsx", compression: true });
   return new File([bytes], file.name.replace(/\.(xlsx|xls)$/i, ".xlsx"), {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   });

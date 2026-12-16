@@ -143,7 +143,7 @@ function Branches() {
   const { canCreate, canEdit, canDelete } = useAdminModulePermissions("Branches");
   const hospitalId = getStoredHospitalId();
   const clinicName = getStoredClinicName() || "Clinic";
-  const clinicBranding = getClinicInvoiceBranding({ clinicId: hospitalId, clinicName });
+  const clinicBranding = getClinicInvoiceBranding({ clinicId: hospitalId, clinicName });
   const [clinicSetupSaving, setClinicSetupSaving] = useState(false);
   const [clinicSetupError, setClinicSetupError] = useState("");
   const [clinicSetupSuccess, setClinicSetupSuccess] = useState("");
@@ -177,7 +177,7 @@ function Branches() {
   const [editingBranch, setEditingBranch] = useState(null);
   const [form, setForm] = useState(getEmptyForm(hospitalId));
   const [fieldErrors, setFieldErrors] = useState({});
-  const [areaOptions, setAreaOptions] = useState([]);
+  const [areaOptions, setAreaOptions] = useState([]);
 
   const selectedDistricts = useMemo(
     () =>
@@ -489,6 +489,7 @@ function Branches() {
     const isEditing = Boolean(branchId);
     if (isEditing ? !canEdit : !canCreate) {
       showError(`You do not have permission to ${isEditing ? "edit" : "create"} branches.`);
+      setSaving(false);
       return;
     }
 
@@ -548,12 +549,14 @@ function Branches() {
     const branchId = getBranchId(branch);
     if (!branchId || updatingStatusId) return;
 
-    const nextIsActive = !getBranchIsActive(branch);
+    // Swagger exposes reactivation only; disabling is not a status operation.
+    if (getBranchIsActive(branch)) return;
+    const nextIsActive = true;
     setUpdatingStatusId(branchId);
 
     try {
-      const response = await fetch(`${BRANCH_API_URL}/${branchId}/status`, {
-        method: "PATCH",
+      const response = await fetch(`${BRANCH_API_URL}/${encodeURIComponent(branchId)}/reactivate`, {
+        method: "PUT",
         headers: getApiHeaders(),
       });
 
@@ -687,7 +690,7 @@ function Branches() {
         </span>
         <span>Clinic Name</span>
         <b>{clinicName}</b>
-      
+
         <div className="admin-heading-search branches-search">
           <Search size={16} />
           <input
@@ -698,7 +701,7 @@ function Branches() {
         </div>
 </div>
 
-      
+
 
       {success ? <div className="branches-success">{success}</div> : null}
       {error ? <div className="branches-error">{error}</div> : null}
@@ -756,7 +759,7 @@ function Branches() {
                   setActiveActionState={setActiveActionState}
                   canView={true}
                   canEdit={canEdit}
-                  canStatus={canEdit}
+                  canStatus={canEdit && !isActive}
                   canDelete={canDelete}
                   statusChecked={isActive}
                   statusDisabled={saving || isUpdating || isDeleting}

@@ -1,6 +1,11 @@
-
 using System;
 using System.Data;
+using System.Linq;
+using System.Threading;
+using Microsoft.Extensions.DependencyInjection;
+using System.Globalization;
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.Authorization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -11,17 +16,18 @@ using AuthDemo.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Controllers;
 
 // =====================================================
-// PAYMENTS - CMS OWNER RAZORPAY WEBHOOK CONTROLLER
+// PAYMENTS - CMS OWNER CASHFREE WEBHOOK CONTROLLER
 //
 // 1. Verify webhook signature.
 // 2. Save webhook JSON in the durable inbox.
 // 3. Prevent duplicate event records.
-// 4. Reconcile payment.captured events.
+// 4. Reconcile PAYMENT_SUCCESS_WEBHOOK events.
 // 5. Retry events that have not been processed.
 //
 // IMPORTANT:
@@ -35,12 +41,14 @@ public sealed class CmsSubscriptionWebhookController
     : ControllerBase
 {
     private readonly AppDbContext _db;
-    private readonly CmsRazorpayWebhookVerifier _verifier;
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly CmsCashfreeWebhookVerifier _verifier;
     private readonly IConfiguration _configuration;
-    private readonly CmsRazorpayReconciliationService
+    private readonly CmsCashfreeReconciliationService
         _reconciliation;
     private readonly ILogger<CmsSubscriptionWebhookController>
         _logger;
+    private readonly IHostEnvironment? _environment;
 
     // =====================================================
     // PAYMENTS - DEPENDENCY INJECTION
@@ -48,36 +56,43 @@ public sealed class CmsSubscriptionWebhookController
 
     public CmsSubscriptionWebhookController(
         AppDbContext db,
-        CmsRazorpayWebhookVerifier verifier,
+        CmsCashfreeWebhookVerifier verifier,
         IConfiguration configuration,
-        CmsRazorpayReconciliationService reconciliation,
-        ILogger<CmsSubscriptionWebhookController> logger)
+        CmsCashfreeReconciliationService reconciliation,
+        ILogger<CmsSubscriptionWebhookController> logger,
+        IServiceScopeFactory scopeFactory,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _verifier = verifier;
         _configuration = configuration;
         _reconciliation = reconciliation;
         _logger = logger;
+        _scopeFactory = scopeFactory;
+        _environment = environment;
     }
 
     // =====================================================
-    // PAYMENTS - RECEIVE RAZORPAY WEBHOOK
+    // PAYMENTS - RECEIVE CASHFREE WEBHOOK
     // =====================================================
 
+    [AllowAnonymous]
     [HttpPost]
+    [HttpPost("{webhookMode}")]
     [RequestSizeLimit(1024 * 1024)]
-    public async Task<IActionResult> Receive()
+    public async Task<IActionResult> Receive(string? webhookMode = null)
     {
+        Response.Headers["Cache-Control"] = "no-store";
         // =================================================
         // PAYMENTS - SERVER-CONTROLLED MERCHANT MODE
         // =================================================
 
         // Must be explicitly configured per webhook endpoint.
         // Never infer Test/Live from an untrusted request body or header.
-        var mode = _configuration[
+        var mode = webhookMode ?? _configuration[
             "Payments:CmsOwner:WebhookMode"];
 
-        if (mode != "Test" && mode != "Live")
+        if (!PaymentModePolicy.IsValidMode(mode))
         {
             return StatusCode(503, new
             {
@@ -85,25 +100,48 @@ public sealed class CmsSubscriptionWebhookController
             });
         }
 
+        if (!IsFinancialEnvironmentAllowed(_db, mode))
+        {
+            _logger.LogWarning("Rejected CMS webhook for disallowed environment mode. Mode={Mode}", mode);
+            return StatusCode(503, new
+            {
+                received = false,
+                message = PaymentModePolicy.GetEnvironmentMismatchMessage(_configuration, mode, _environment)
+            });
+        }
+
         // =================================================
-        // PAYMENTS - READ RAZORPAY HEADERS
+        // PAYMENTS - READ CASHFREE HEADERS
         // =================================================
 
-        var signature = Request.Headers[
-            "X-Razorpay-Signature"].ToString();
-
-        var eventId = Request.Headers[
-            "X-Razorpay-Event-Id"].ToString();
+        var signatures = Request.Headers["x-webhook-signature"];
+        var timestamps = Request.Headers["x-webhook-timestamp"];
+        if (signatures.Count != 1 || timestamps.Count != 1)
+            return Unauthorized(new { message = "Exactly one signature and timestamp are required." });
+        var signature = signatures.ToString();
+        var timestamp = timestamps.ToString();
+        if (string.IsNullOrWhiteSpace(signature) || string.IsNullOrWhiteSpace(timestamp))
+            return Unauthorized(new { message = "Missing Cashfree signature or timestamp." });
 
         // =================================================
         // PAYMENTS - READ ORIGINAL REQUEST BODY
         // =================================================
 
-        using var reader = new StreamReader(
-            Request.Body,
-            Encoding.UTF8);
-
-        var rawBody = await reader.ReadToEndAsync();
+        const int maxBytes = 1024 * 1024;
+        if (Request.ContentLength > maxBytes) return StatusCode(413);
+        using var body = new MemoryStream();
+        var buffer = new byte[8192];
+        var ct = HttpContext.RequestAborted;
+        int read;
+        while ((read = await Request.Body.ReadAsync(buffer.AsMemory(), ct)) > 0)
+        {
+            if (body.Length + read > maxBytes) return StatusCode(413);
+            body.Write(buffer, 0, read);
+        }
+        var rawBytes = body.ToArray();
+        string rawBody;
+        try { rawBody = new UTF8Encoding(false, true).GetString(rawBytes); }
+        catch (DecoderFallbackException) { return BadRequest(new { message = "Invalid UTF-8 webhook body." }); }
 
         // =================================================
         // PAYMENTS - VERIFY WEBHOOK SIGNATURE
@@ -114,12 +152,13 @@ public sealed class CmsSubscriptionWebhookController
         if (!_verifier.Verify(
                 rawBody,
                 signature,
+                timestamp,
                 mode))
         {
             return Unauthorized(new
             {
                 message =
-                    "Invalid Razorpay webhook signature."
+                    "Invalid Cashfree webhook signature."
             });
         }
 
@@ -127,15 +166,10 @@ public sealed class CmsSubscriptionWebhookController
         // PAYMENTS - VALIDATE EVENT ID
         // =================================================
 
-        if (string.IsNullOrWhiteSpace(eventId) ||
-            eventId.Length > 150)
-        {
-            return BadRequest(new
-            {
-                message =
-                    "Invalid Razorpay webhook event ID."
-            });
-        }
+        // Scope the durable inbox identity to Cashfree; retain historical events.
+        // Hash the exact signed body, not the delivery timestamp (which may change).
+        var eventId = "cashfree:" + Convert.ToHexString(
+            SHA256.HashData(rawBytes));
 
         // =================================================
         // PAYMENTS - PARSE EVENT TYPE
@@ -148,8 +182,9 @@ public sealed class CmsSubscriptionWebhookController
             using var document = JsonDocument.Parse(
                 rawBody);
 
-            if (!document.RootElement.TryGetProperty(
-                    "event",
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty(
+                    "type",
                     out var eventElement) ||
                 eventElement.ValueKind !=
                     JsonValueKind.String)
@@ -157,7 +192,7 @@ public sealed class CmsSubscriptionWebhookController
                 return BadRequest(new
                 {
                     message =
-                        "Razorpay event type is missing."
+                        "Cashfree event type is missing."
                 });
             }
 
@@ -169,7 +204,7 @@ public sealed class CmsSubscriptionWebhookController
                 return BadRequest(new
                 {
                     message =
-                        "Invalid Razorpay event type."
+                        "Invalid Cashfree event type."
                 });
             }
         }
@@ -178,7 +213,7 @@ public sealed class CmsSubscriptionWebhookController
             return BadRequest(new
             {
                 message =
-                    "Invalid Razorpay webhook JSON."
+                    "Invalid Cashfree webhook JSON."
             });
         }
 
@@ -297,7 +332,7 @@ public sealed class CmsSubscriptionWebhookController
     // =====================================================
     // PAYMENTS - PROCESS STORED WEBHOOK EVENT
     //
-    // Only payment.captured is eligible for payment
+    // Only PAYMENT_SUCCESS_WEBHOOK is eligible for payment
     // reconciliation in the current service.
     //
     // Other events are stored for future processing.
@@ -309,13 +344,33 @@ public sealed class CmsSubscriptionWebhookController
         string eventType,
         bool duplicate)
     {
-        // Apply duplicate protection to ALL event types, not only payment.captured.
+        // Apply duplicate protection to ALL event types, not only PAYMENT_SUCCESS_WEBHOOK.
         var alreadyStored = await _db.CmsPaymentWebhookEvents
             .AsNoTracking()
             .FirstOrDefaultAsync(x => x.Id == recordId);
 
         if (alreadyStored == null)
             return StatusCode(503, new { message = "Webhook record missing." });
+
+        if (!IsFinancialEnvironmentAllowed(_db, alreadyStored.Mode))
+            return StatusCode(503, new
+            {
+                received = true,
+                eventId,
+                message = "Webhook mode does not match the financial database environment."
+            });
+
+        // A signed dispute notification is only inbox evidence. No unverified
+        // payload fields are mapped to a purchase, dispute or financial record.
+        if (IsDisputeNotification(eventType))
+            return await HoldDisputeNotificationAsync(alreadyStored, eventId, duplicate);
+
+        if (alreadyStored.ProcessingStatus == "Processed" && eventType == "PAYMENT_SUCCESS_WEBHOOK")
+        {
+            if (!await ActivateVerifiedInitialPurchaseAsync(recordId))
+                return StatusCode(503, new { received = true, eventId, paymentReconciled = true, activationPending = true, message = "Payment reconciled but initial subscription activation is pending. Do not pay again." });
+            await PublishSubscriptionPaymentAsync(recordId);
+        }
 
         if (alreadyStored.ProcessingStatus == "Processed")
             return Ok(new
@@ -327,48 +382,81 @@ public sealed class CmsSubscriptionWebhookController
                 message = "Webhook already processed."
             });
 
-        if (eventType == "refund.processed" || eventType == "refund.failed")
+        if (eventType == "REFUND_STATUS_WEBHOOK")
         {
             // Extract identifiers only from the signature-verified, stored payload.
             string? refundId;
             string? paymentId;
-            long? refundAmountPaise;
+            decimal? refundAmount;
             string? refundCurrency;
+            string? refundStatus;
+            string? orderId;
             try
             {
                 using var refundDoc = JsonDocument.Parse(alreadyStored.PayloadJson);
-                if (!refundDoc.RootElement.TryGetProperty("payload", out var payload) ||
-                    payload.ValueKind != JsonValueKind.Object ||
-                    !payload.TryGetProperty("refund", out var wrapper) ||
-                    wrapper.ValueKind != JsonValueKind.Object ||
-                    !wrapper.TryGetProperty("entity", out var entity) ||
+                if (!refundDoc.RootElement.TryGetProperty("data", out var data) ||
+                    data.ValueKind != JsonValueKind.Object ||
+                    !data.TryGetProperty("refund", out var entity) ||
                     entity.ValueKind != JsonValueKind.Object)
-                    return BadRequest(new { message = "Refund entity is missing from webhook payload." });
+                    return StatusCode(503, new { message = "Refund payload requires reconciliation." });
 
-                refundId = ReadJsonString(entity, "id");
-                paymentId = ReadJsonString(entity, "payment_id");
-                refundCurrency = ReadJsonString(entity, "currency");
-                refundAmountPaise = entity.TryGetProperty("amount", out var amountElement) &&
-                    amountElement.ValueKind == JsonValueKind.Number &&
-                    amountElement.TryGetInt64(out var paise) && paise > 0
-                        ? paise : null;
+                refundId = ReadJsonString(entity, "refund_id");
+                paymentId = ReadJsonString(entity, "cf_payment_id");
+                orderId = ReadJsonString(entity, "order_id");
+                refundCurrency = ReadJsonString(entity, "refund_currency");
+                refundStatus = ReadJsonString(entity, "refund_status");
+                refundAmount = ReadDecimal(entity, "refund_amount");
             }
             catch (JsonException)
             {
-                return BadRequest(new { message = "Invalid refund webhook JSON." });
+                return StatusCode(503, new { message = "Invalid refund webhook JSON." });
             }
 
+            // Cashfree amounts are in major currency units (INR), not paise.
             if (string.IsNullOrWhiteSpace(refundId) ||
-                string.IsNullOrWhiteSpace(paymentId))
-                return BadRequest(new { message = "Refund ID or payment ID is missing." });
+                string.IsNullOrWhiteSpace(orderId) ||
+                !refundAmount.HasValue || refundAmount.Value <= 0 || refundCurrency != "INR" ||
+                refundStatus is not ("SUCCESS" or "FAILED"))
+                return StatusCode(503, new { message = "Refund details or final status require reconciliation." });
 
-            // Only accept a refund with an explicit amount and INR currency.
-            // Razorpay reports the refund amount in the smallest currency unit.
-            if (!refundAmountPaise.HasValue || refundCurrency != "INR")
-                return StatusCode(503, new
-                {
-                    message = "Refund amount or currency could not be verified; reconciliation required."
-                });
+            // Resolve the original refund and credential, then independently fetch
+            // its current gateway state outside the SQL transaction.
+            var ct = HttpContext.RequestAborted;
+            var candidates = await _db.CmsSubscriptionRefunds.AsNoTracking()
+                .Where(x => x.GatewayRefundId == refundId && x.Mode == alreadyStored.Mode)
+                .Take(2).ToListAsync(ct);
+            if (candidates.Count != 1)
+                return StatusCode(503, new { message = "Unique original refund required." });
+            var originalRefund = candidates[0];
+            var originalPurchase = await _db.SubscriptionPurchases.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == originalRefund.SubscriptionPurchaseId, ct);
+            if (originalPurchase == null || !originalPurchase.HasVerifiedCashfreePayment ||
+                originalPurchase.GatewayMode != alreadyStored.Mode ||
+                originalPurchase.GatewayOrderId != orderId ||
+                originalPurchase.GatewayPaymentId != originalRefund.GatewayPaymentId ||
+                originalRefund.Amount != refundAmount ||
+                (paymentId != null && paymentId != originalPurchase.GatewayPaymentId))
+                return StatusCode(503, new { message = "Original refund context mismatch." });
+            try
+            {
+                await using var scope = _scopeFactory.CreateAsyncScope();
+                var gateway = scope.ServiceProvider.GetRequiredService<CmsSubscriptionCashfreeService>();
+                var remote = await gateway.FetchRefundAsync(alreadyStored.Mode, orderId!, refundId!,
+                    originalPurchase.CashfreeCredentialId!.Value, ct);
+                if (ReadJsonString(remote, "refund_id") != refundId ||
+                    ReadJsonString(remote, "order_id") != orderId ||
+                    ReadJsonString(remote, "cf_payment_id") != originalPurchase.GatewayPaymentId ||
+                    ReadJsonString(remote, "refund_currency") != "INR" ||
+                    ReadDecimal(remote, "refund_amount") != originalRefund.Amount ||
+                    ReadJsonString(remote, "refund_status") != refundStatus)
+                    return StatusCode(503, new { message = "Independent refund evidence differs; reconciliation required." });
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("CMS refund verification unavailable. RecordId={RecordId}, ErrorType={ErrorType}", recordId, ex.GetType().Name);
+                return StatusCode(503, new { message = "Refund verification unavailable; reservation retained." });
+            }
 
             // The gateway refund ID is authoritative. Never guess which partial
             // refund is intended from the payment ID or the newest request.
@@ -378,7 +466,7 @@ public sealed class CmsSubscriptionWebhookController
 
             var refundEvent = await _db.CmsPaymentWebhookEvents
                 .FromSqlInterpolated(
-                    $"SELECT * FROM CmsPaymentWebhookEvents WHERE Id = {recordId} FOR UPDATE")
+                    $"SELECT * FROM [CmsPaymentWebhookEvents] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {recordId}")
                 .SingleOrDefaultAsync();
 
             if (refundEvent == null)
@@ -412,14 +500,17 @@ public sealed class CmsSubscriptionWebhookController
 
             var savedRefund = await _db.CmsSubscriptionRefunds
                 .FromSqlInterpolated(
-                    $"SELECT * FROM CmsSubscriptionRefunds WHERE GatewayRefundId = {refundId} FOR UPDATE")
+                    $"SELECT * FROM [CmsSubscriptionRefunds] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {originalRefund.Id}")
                 .SingleOrDefaultAsync();
 
-            if (savedRefund == null || savedRefund.Mode != refundEvent.Mode)
+            if (savedRefund == null || savedRefund.Mode != refundEvent.Mode ||
+                savedRefund.GatewayRefundId != refundId ||
+                savedRefund.SubscriptionPurchaseId != originalRefund.SubscriptionPurchaseId ||
+                savedRefund.GatewayPaymentId != originalRefund.GatewayPaymentId)
             {
                 await tx.RollbackAsync();
                 // Keep event in durable inbox. The API response may have timed out
-                // before its refund ID was persisted; reconcile with Razorpay first.
+                // before its refund ID was persisted; reconcile with Cashfree first.
                 return StatusCode(503, new
                 {
                     message =
@@ -431,11 +522,15 @@ public sealed class CmsSubscriptionWebhookController
                 .AsNoTracking()
                 .FirstOrDefaultAsync(x => x.Id == savedRefund.SubscriptionPurchaseId);
 
-            if (purchase == null || purchase.GatewayMode != refundEvent.Mode ||
-                purchase.GatewayPaymentId != paymentId ||
-                savedRefund.Amount != refundAmountPaise.Value / 100m ||
+            if (purchase == null || !purchase.HasVerifiedCashfreePayment ||
+                purchase.CashfreeCredentialId != originalPurchase.CashfreeCredentialId ||
+                !IsFinancialEnvironmentAllowed(_db, refundEvent.Mode) || purchase.GatewayMode != refundEvent.Mode ||
+                purchase.GatewayOrderId != orderId ||
+                string.IsNullOrWhiteSpace(purchase.GatewayPaymentId) ||
+                (!string.IsNullOrWhiteSpace(paymentId) && purchase.GatewayPaymentId != paymentId) ||
+                savedRefund.Amount != refundAmount.Value ||
                 (!string.IsNullOrWhiteSpace(savedRefund.GatewayPaymentId) &&
-                 savedRefund.GatewayPaymentId != paymentId))
+                 savedRefund.GatewayPaymentId != purchase.GatewayPaymentId))
             {
                 await tx.RollbackAsync();
                 return StatusCode(503, new
@@ -445,10 +540,14 @@ public sealed class CmsSubscriptionWebhookController
                 });
             }
 
-            // Never let a delayed failure reverse a completed refund.
-            // Likewise, a late success may resolve an earlier failed state.
+            // A contradictory terminal result requires review; a failed refund
+            // might already have released funds for a different request.
+            if ((savedRefund.Status == "processed" && refundStatus != "SUCCESS") ||
+                (savedRefund.Status == "failed" && refundStatus != "FAILED"))
+                return StatusCode(503, new { message = "Conflicting terminal refund evidence; manual review required." });
             var now = DateTime.UtcNow;
-            if (eventType == "refund.processed")
+            paymentId = purchase.GatewayPaymentId;
+            if (refundStatus == "SUCCESS")
             {
                 savedRefund.Status = "processed";
                 savedRefund.CompletedAt ??= now;
@@ -464,7 +563,7 @@ public sealed class CmsSubscriptionWebhookController
             refundEvent.SubscriptionPurchaseId = purchase.Id;
             refundEvent.ProcessingStatus = "Processed";
             refundEvent.ProcessedAt = now;
-            refundEvent.AttemptCount++;
+            if (refundEvent.AttemptCount < int.MaxValue) refundEvent.AttemptCount++;
 
             await _db.SaveChangesAsync();
             await tx.CommitAsync();
@@ -478,157 +577,22 @@ public sealed class CmsSubscriptionWebhookController
             });
         }
 
-        if (eventType.StartsWith("payment.dispute.", StringComparison.OrdinalIgnoreCase))
+        // Disputes and automatic refunds require provider-side reconciliation.
+        // Do not apply an unconfirmed payload shape to financial records.
+        if (eventType.Contains("DISPUTE", StringComparison.OrdinalIgnoreCase) ||
+            eventType.Contains("CHARGEBACK", StringComparison.OrdinalIgnoreCase) ||
+            eventType.Contains("REFUND", StringComparison.OrdinalIgnoreCase))
         {
-            // Parse the already verified and durably stored payload.
-            string? disputeId;
-            string? paymentId;
-            string? reason;
-            string currency;
-            decimal? disputeAmount;
-            DateTime? due;
-
-            try
+            return StatusCode(503, new
             {
-                using var disputeDoc = JsonDocument.Parse(alreadyStored.PayloadJson);
-                var root = disputeDoc.RootElement;
-                if (!root.TryGetProperty("payload", out var payload) ||
-                    payload.ValueKind != JsonValueKind.Object ||
-                    !payload.TryGetProperty("dispute", out var wrapper) ||
-                    wrapper.ValueKind != JsonValueKind.Object ||
-                    !wrapper.TryGetProperty("entity", out var entity) ||
-                    entity.ValueKind != JsonValueKind.Object)
-                    return BadRequest(new { message = "Dispute entity is missing from webhook payload." });
-
-                disputeId = ReadJsonString(entity, "id");
-                paymentId = ReadJsonString(entity, "payment_id");
-                reason = ReadJsonString(entity, "reason_code");
-                currency = ReadJsonString(entity, "currency") ?? "INR";
-                disputeAmount = entity.TryGetProperty("amount", out var amountElement) &&
-                    amountElement.ValueKind == JsonValueKind.Number &&
-                    amountElement.TryGetInt64(out var paise) && paise >= 0
-                        ? paise / 100m
-                        : null;
-
-                due = null;
-                if (TryReadUnixDate(entity, "respond_by", out var responseDue))
-                    due = responseDue;
-                else if (TryReadUnixDate(entity, "evidence_due_by", out var evidenceDue))
-                    due = evidenceDue;
-            }
-            catch (JsonException)
-            {
-                return BadRequest(new { message = "Invalid dispute webhook JSON." });
-            }
-
-            if (string.IsNullOrWhiteSpace(disputeId) ||
-                string.IsNullOrWhiteSpace(paymentId))
-                return BadRequest(new { message = "Dispute or payment ID is missing." });
-
-            // The event lock ensures repeated deliveries of the same event
-            // cannot apply its changes concurrently.
-            await using var disputeTx = await _db.Database.BeginTransactionAsync(
-                IsolationLevel.Serializable);
-
-            var disputeEvent = await _db.CmsPaymentWebhookEvents
-                .FromSqlInterpolated(
-                    $"SELECT * FROM CmsPaymentWebhookEvents WHERE Id = {recordId} FOR UPDATE")
-                .SingleOrDefaultAsync();
-
-            if (disputeEvent == null)
-            {
-                await disputeTx.RollbackAsync();
-                return StatusCode(503, new { message = "Dispute webhook record missing." });
-            }
-
-            if (disputeEvent.ProcessingStatus == "Processed")
-            {
-                await disputeTx.CommitAsync();
-                return Ok(new { received = true, duplicate = true, eventId, processingStatus = "Processed" });
-            }
-
-            var purchase = await _db.SubscriptionPurchases
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x =>
-                    x.GatewayPaymentId == paymentId &&
-                    x.GatewayMode == disputeEvent.Mode &&
-                    x.IsGatewayPaymentVerified);
-
-            if (purchase == null)
-            {
-                await disputeTx.RollbackAsync();
-                return StatusCode(503, new { message = "Matching CMS subscription purchase not found for dispute webhook." });
-            }
-
-            // Serializable isolation and an update lock protect an existing
-            // dispute row against concurrent updates from different events.
-            var saved = await _db.CmsSubscriptionDisputes
-                .FromSqlInterpolated(
-                    $"SELECT * FROM CmsSubscriptionDisputes WHERE GatewayDisputeId = {disputeId} FOR UPDATE")
-                .SingleOrDefaultAsync();
-
-            if (saved != null &&
-                (saved.SubscriptionPurchaseId != purchase.Id ||
-                 saved.GatewayPaymentId != paymentId ||
-                 saved.Mode != disputeEvent.Mode))
-            {
-                await disputeTx.RollbackAsync();
-                return StatusCode(503, new { message = "Dispute identity conflicts with an existing record." });
-            }
-
-            var status = eventType.ToLowerInvariant() switch
-            {
-                "payment.dispute.created" => "Created",
-                "payment.dispute.under_review" => "UnderReview",
-                "payment.dispute.action_required" => "ActionRequired",
-                "payment.dispute.won" => "Won",
-                "payment.dispute.lost" => "Lost",
-                "payment.dispute.closed" when saved?.Status is "Won" or "Lost" => saved.Status,
-                "payment.dispute.closed" => "Closed",
-                _ => "Unknown"
-            };
-
-            var now = DateTime.UtcNow;
-            if (saved == null)
-            {
-                saved = new CmsSubscriptionDispute
-                {
-                    SubscriptionPurchaseId = purchase.Id,
-                    GatewayDisputeId = disputeId,
-                    GatewayPaymentId = paymentId,
-                    Mode = disputeEvent.Mode,
-                    Amount = disputeAmount ?? purchase.Amount,
-                    Currency = currency,
-                    Reason = reason,
-                    Status = status,
-                    EvidenceDueBy = due,
-                    PayloadJson = disputeEvent.PayloadJson
-                };
-                _db.CmsSubscriptionDisputes.Add(saved);
-            }
-            else if (saved.Status is not ("Won" or "Lost" or "Closed"))
-            {
-                // Do not let a late intermediate event reverse a terminal outcome.
-                saved.Status = status;
-                saved.Reason = reason ?? saved.Reason;
-                saved.EvidenceDueBy = due ?? saved.EvidenceDueBy;
-                saved.PayloadJson = disputeEvent.PayloadJson;
-                saved.UpdatedAt = now;
-            }
-
-            if (saved.Status is "Won" or "Lost" or "Closed")
-                saved.ClosedAt ??= now;
-
-            disputeEvent.ProcessingStatus = "Processed";
-            disputeEvent.ProcessedAt = now;
-            disputeEvent.AttemptCount++;
-
-            await _db.SaveChangesAsync();
-            await disputeTx.CommitAsync();
-            return Ok(new { received = true, duplicate, eventId, processingStatus = "Processed", disputeId, status = saved.Status });
+                received = true,
+                eventId,
+                processingStatus = "ReconciliationPending",
+                message = "Event stored; dedicated Cashfree reconciliation required."
+            });
         }
 
-        if (eventType != "payment.captured")
+        if (eventType != "PAYMENT_SUCCESS_WEBHOOK")
         {
             return Ok(new
             {
@@ -638,7 +602,7 @@ public sealed class CmsSubscriptionWebhookController
                 eventType,
                 processingStatus = "Received",
                 message =
-                    "Webhook stored. Event is not eligible for capture reconciliation."
+                    "Webhook stored. Event is not eligible for payment reconciliation."
             });
         }
 
@@ -663,6 +627,9 @@ public sealed class CmsSubscriptionWebhookController
 
         if (stored.ProcessingStatus == "Processed")
         {
+            if (!await ActivateVerifiedInitialPurchaseAsync(recordId))
+                return StatusCode(503, new { received = true, eventId, paymentReconciled = true, activationPending = true, message = "Payment reconciled but initial subscription activation is pending. Do not pay again." });
+            await PublishSubscriptionPaymentAsync(recordId);
             return Ok(new
             {
                 received = true,
@@ -678,9 +645,9 @@ public sealed class CmsSubscriptionWebhookController
         // PAYMENTS - VERIFY AND RECONCILE PAYMENT
         //
         // The reconciliation service:
-        // - Extracts Razorpay payment/order IDs.
+        // - Extracts Cashfree payment/order IDs.
         // - Checks the matching subscription purchase.
-        // - Independently verifies captured payment.
+        // - Independently verifies successful payment.
         // - Checks amount and gateway mode.
         // - Updates verified payment information.
         // =====================================================
@@ -696,7 +663,7 @@ public sealed class CmsSubscriptionWebhookController
         {
             _logger.LogError(
                 ex,
-                "CMS Razorpay reconciliation failed. EventId={EventId}, RecordId={RecordId}",
+                "CMS Cashfree reconciliation failed. EventId={EventId}, RecordId={RecordId}",
                 eventId,
                 recordId);
 
@@ -721,6 +688,9 @@ public sealed class CmsSubscriptionWebhookController
         if (result == "Processed" ||
             result == "AlreadyProcessed")
         {
+            if (!await ActivateVerifiedInitialPurchaseAsync(recordId))
+                return StatusCode(503, new { received = true, eventId, paymentReconciled = true, activationPending = true, message = "Payment reconciled but initial subscription activation is pending. Do not pay again." });
+            await PublishSubscriptionPaymentAsync(recordId);
             return Ok(new
             {
                 received = true,
@@ -729,7 +699,7 @@ public sealed class CmsSubscriptionWebhookController
                 processingStatus = "Processed",
                 reconciliation = result,
                 message =
-                    "Razorpay captured payment verified and recorded."
+                    "Cashfree webhook reconciled; check purchase status for payment mode and activation details."
             });
         }
 
@@ -741,7 +711,7 @@ public sealed class CmsSubscriptionWebhookController
         // =====================================================
 
         _logger.LogWarning(
-            "CMS Razorpay webhook reconciliation incomplete. EventId={EventId}, Result={Result}",
+            "CMS Cashfree webhook reconciliation incomplete. EventId={EventId}, Result={Result}",
             eventId,
             result);
 
@@ -757,29 +727,297 @@ public sealed class CmsSubscriptionWebhookController
                 "Webhook stored but payment reconciliation is incomplete."
         });
     }
-    private static bool TryReadUnixDate(JsonElement entity, string property, out DateTime date)
-    {
-        date = default;
-        if (!entity.TryGetProperty(property, out var value) ||
-            value.ValueKind != JsonValueKind.Number ||
-            !value.TryGetInt64(out var seconds) || seconds <= 0)
-            return false;
 
+    private static bool IsDisputeNotification(string eventType) =>
+        eventType.Contains("DISPUTE", StringComparison.OrdinalIgnoreCase) ||
+        eventType.Contains("CHARGEBACK", StringComparison.OrdinalIgnoreCase);
+
+    // Reuse the durable inbox. The signature verifier authenticates an eligible
+    // CMS credential, but does not expose its ID. Do not infer original merchant
+    // attribution or a verified dispute outcome from that signature alone.
+    private async Task<IActionResult> HoldDisputeNotificationAsync(
+        CmsPaymentWebhookEvent snapshot, string eventId, bool duplicate)
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        var ct = HttpContext.RequestAborted;
         try
         {
-            date = DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime;
-            return true;
+            await using var tx = await _db.Database.BeginTransactionAsync(
+                IsolationLevel.Serializable, ct);
+            var stored = await _db.CmsPaymentWebhookEvents.FromSqlInterpolated(
+                $"SELECT * FROM [CmsPaymentWebhookEvents] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {snapshot.Id}")
+                .SingleOrDefaultAsync(ct);
+            if (stored == null || stored.EventId != eventId ||
+                stored.EventId != snapshot.EventId || stored.Mode != snapshot.Mode ||
+                stored.EventType != snapshot.EventType || stored.PayloadJson != snapshot.PayloadJson ||
+                !stored.EventId.StartsWith("cashfree:", StringComparison.Ordinal) ||
+                !IsDisputeNotification(stored.EventType))
+                return StatusCode(503, new { received = false, message = "Dispute inbox identity requires review." });
+
+            // Preserve historical processed records and never overwrite an
+            // already-established financial outcome. New events remain unprocessed.
+            if (stored.ProcessingStatus != "Processed")
+            {
+                stored.ProcessingStatus = "ReviewRequired";
+                stored.LastError = "CMS dispute contract and original merchant attribution require verification.";
+                await _db.SaveChangesAsync(ct);
+            }
+            await tx.CommitAsync(ct);
+            // Keep a non-success response until dedicated dispute processing is
+            // available. Duplicate deliveries reuse the same inbox record.
+            return StatusCode(503, new
+            {
+                received = true,
+                stored = true,
+                duplicate,
+                eventId,
+                recordId = stored.Id,
+                processingStatus = stored.ProcessingStatus,
+                requiresManualReview = true,
+                disputeEvidenceVerified = false,
+                originalMerchantAttributionVerified = false,
+                financialProcessingConfirmed = false,
+                message = "Dispute notification retained; dedicated reconciliation is not enabled."
+            });
         }
-        catch (ArgumentOutOfRangeException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
         {
+            _db.ChangeTracker.Clear();
+            _logger.LogWarning("CMS dispute inbox review failed. RecordId={RecordId}, ErrorType={ErrorType}",
+                snapshot.Id, ex.GetType().Name);
+            return StatusCode(503, new
+            {
+                received = true,
+                eventId,
+                message = "Dispute review status could not be confirmed; reconcile stored inbox record."
+            });
+        }
+    }
+
+    // Activate an INITIAL purchase only after the existing reconciliation service
+    // has independently verified Cashfree payment success and marked the event Processed.
+    // Renewal/upgrade activation remains in their existing dedicated workflows.
+    // This must be consistent with the activation logic used by the verify API.
+    private async Task<bool> ActivateVerifiedInitialPurchaseAsync(long eventRecordId)
+    {
+        try
+        {
+            return await RecoverVerifiedInitialPurchaseAsync(eventRecordId);
+        }
+        catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // Payment reconciliation has already committed. Do not undo it
+            // or tell the Admin to create a new payment when activation fails.
+            _db.ChangeTracker.Clear();
+            _logger.LogWarning(ex, "CMS subscription activation requires recovery. EventRecordId={EventRecordId}", eventRecordId);
             return false;
         }
     }
 
-    private static string? ReadJsonString(JsonElement element, string name) =>
-        element.TryGetProperty(name, out var value) &&
-        value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
+    private async Task<bool> RecoverVerifiedInitialPurchaseAsync(long eventRecordId)
+    {
+        _db.ChangeTracker.Clear();
+        await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+        var webhook = await _db.CmsPaymentWebhookEvents.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == eventRecordId);
+        if (webhook == null || webhook.ProcessingStatus != "Processed" ||
+            webhook.EventType != "PAYMENT_SUCCESS_WEBHOOK" || !webhook.SubscriptionPurchaseId.HasValue)
+            return false;
 
+        // Both modes may activate only in their designated financial environment.
+        if (!IsFinancialEnvironmentAllowed(_db, webhook.Mode) ||
+            string.IsNullOrWhiteSpace(webhook.PayloadJson) ||
+            webhook.EventId != "cashfree:" + Convert.ToHexString(
+                SHA256.HashData(Encoding.UTF8.GetBytes(webhook.PayloadJson)))) return false;
+
+        var purchase = await _db.SubscriptionPurchases
+            .FromSqlInterpolated($"SELECT * FROM [SubscriptionPurchases] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {webhook.SubscriptionPurchaseId.Value}")
+            .SingleOrDefaultAsync();
+        if (purchase == null || purchase.GatewayOrderId != webhook.GatewayOrderId ||
+            purchase.GatewayPaymentId != webhook.GatewayPaymentId ||
+            purchase.GatewayMode != webhook.Mode ||
+             !purchase.HasVerifiedCashfreePayment)
+            return false;
+
+        if (!await HasOriginalCredentialAsync(_db, purchase)) return false;
+        if (purchase.PurchaseType is not ("Initial" or "Renewal" or "Upgrade")) return false;
+        // Step 7 may already have activated the purchase in its own transaction.
+        // Never create a second entitlement on duplicate webhook delivery.
+        if (purchase.ActivatedAt.HasValue)
+        {
+            await tx.CommitAsync();
+            return true;
+        }
+        if (purchase.PurchaseType != "Initial")
+        {
+            await tx.CommitAsync();
+            return true;
+        }
+
+        // Previously paid onboarding purchases without an Admin or hospital
+        // are handled by the existing SuperAdmin onboarding workflow.
+        if (!purchase.HospitalId.HasValue &&
+            ((purchase.AdminCreationStatus == "Pending" && !purchase.AdminUserId.HasValue) ||
+             (purchase.AdminCreationStatus == "Created" && purchase.AdminUserId is > 0)))
+        {
+            await tx.CommitAsync();
+            return true;
+        }
+
+        if (purchase.AdminCreationStatus != "Created" ||
+            purchase.AdminUserId is not > 0 || purchase.HospitalId is not > 0 ||
+            purchase.SubscriptionPlanId <= 0 || purchase.Amount <= 0 || !purchase.PurchasedIncludesCms ||
+            purchase.PurchasedMaxBranches is < 1 or > 10000 ||
+            purchase.PurchasedDailyAppointmentLimit is < 1 or > 1000000 ||
+            purchase.PurchasedDurationMonths is not (1 or 3 or 6 or 12))
+            return false;
+
+        var admin = await _db.Users.AsNoTracking().FirstOrDefaultAsync(x =>
+            x.Id == purchase.AdminUserId.Value && x.Role == "Admin" &&
+            x.IsActive && x.EmailVerified && !x.MustChangePassword && x.HospitalId == purchase.HospitalId);
+        if (admin == null) return false;
+
+        if (await _db.SubscriptionPurchases.AnyAsync(x => x.Id != purchase.Id &&
+                x.GatewayPaymentId == purchase.GatewayPaymentId) ||
+            await _db.CmsSubscriptionRefunds.AnyAsync(x =>
+                x.SubscriptionPurchaseId == purchase.Id && x.Status != "failed") ||
+            await _db.CmsSubscriptionDisputes.AnyAsync(x =>
+                x.SubscriptionPurchaseId == purchase.Id || x.GatewayPaymentId == purchase.GatewayPaymentId) ||
+            !await _db.Hospitals.AnyAsync(x => x.Id == purchase.HospitalId) ||
+            !await _db.SubscriptionPlans.AnyAsync(x => x.Id == purchase.SubscriptionPlanId))
+            return false;
+
+        var exists = await _db.ClinicSubscriptions.AnyAsync(x => x.HospitalId == purchase.HospitalId);
+        if (exists) return false; // Never create a second initial subscription.
+
+        var now = DateTime.UtcNow;
+        _db.ClinicSubscriptions.Add(new ClinicSubscription
+        {
+            HospitalId = purchase.HospitalId.Value,
+            SubscriptionPlanId = purchase.SubscriptionPlanId,
+            StartDate = now,
+            EndDate = now.AddMonths(purchase.PurchasedDurationMonths),
+            Amount = purchase.Amount,
+            Status = "Active",
+            IncludesCms = purchase.PurchasedIncludesCms,
+            IncludesLab = purchase.PurchasedIncludesLab,
+            IncludesPharmacy = purchase.PurchasedIncludesPharmacy,
+            PurchasedMaxBranches = purchase.PurchasedMaxBranches,
+            PurchasedDailyAppointmentLimit = purchase.PurchasedDailyAppointmentLimit,
+            CreatedByUserId = admin.Id,
+            CreatedAt = now
+        });
+        purchase.ActivatedAt = now;
+        await _db.SaveChangesAsync();
+        await tx.CommitAsync();
+        return true;
+    }
+
+    // Best-effort dashboard delivery only after the financial commit.
+    // A fresh scope prevents notification writes from affecting payment state.
+    private async Task PublishSubscriptionPaymentAsync(long eventRecordId)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var ct = timeout.Token;
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+            var webhook = await db.CmsPaymentWebhookEvents.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == eventRecordId, ct);
+            if (webhook == null || !IsFinancialEnvironmentAllowed(db, webhook.Mode) ||
+                webhook.ProcessingStatus != "Processed" ||
+                webhook.EventType != "PAYMENT_SUCCESS_WEBHOOK" ||
+                !webhook.SubscriptionPurchaseId.HasValue ||
+                !webhook.EventId.StartsWith("cashfree:", StringComparison.Ordinal))
+                return;
+            var purchaseId = webhook.SubscriptionPurchaseId.Value;
+            var purchase = await db.SubscriptionPurchases.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == purchaseId, ct);
+            if (purchase == null || !purchase.HasVerifiedCashfreePayment || purchase.GatewayMode != webhook.Mode ||
+                purchase.GatewayOrderId != webhook.GatewayOrderId ||
+                purchase.GatewayPaymentId != webhook.GatewayPaymentId ||
+                purchase.PaymentStatus != "Paid" || !purchase.IsGatewayPaymentVerified ||
+                !purchase.GatewayVerifiedAt.HasValue || !purchase.PaidAt.HasValue ||
+                purchase.CashfreeCredentialId is null or <= 0 || purchase.Amount <= 0m ||
+                string.IsNullOrWhiteSpace(purchase.GatewayOrderId) ||
+                string.IsNullOrWhiteSpace(purchase.GatewayPaymentId) ||
+                purchase.PurchaseType is not ("Initial" or "Renewal" or "Upgrade"))
+                return;
+
+            var recipients = await db.Users.AsNoTracking()
+                .Where(x => x.IsActive && (x.Role == "SuperAdmin" ||
+                    (x.Role == "Admin" && x.Id == purchase.AdminUserId &&
+                     x.HospitalId == purchase.HospitalId)))
+                .Select(x => x.Id).Distinct().ToListAsync(ct);
+            if (!await HasOriginalCredentialAsync(db, purchase)) return;
+            var title = PaymentModePolicy.GetNotificationTitle("Subscription payment received", webhook.Mode);
+            // Stable text: activation may occur later, so do not include mutable status.
+            var message = PaymentModePolicy.GetNotificationMessage(FormattableString.Invariant(
+                $"Cashfree subscription payment INR {purchase.Amount:F2} recorded for hospital {purchase.HospitalId}, purchase {purchase.Id}."), webhook.Mode);
+            foreach (var userId in recipients)
+            {
+                var target = userId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (await db.Notifications.AnyAsync(x => x.PatientId == null &&
+                    x.TargetUsers == target && x.TargetRoles == null &&
+                    x.Title == title && x.Message == message, ct))
+                    continue;
+                db.Notifications.Add(new Notification
+                {
+                    Title = title,
+                    Message = message,
+                    TargetUsers = target,
+                    IsRead = false,
+                    IsSent = true,
+                    CreatedAt = DateTime.UtcNow
+                });
+            }
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Subscription payment committed; dashboard notification failed. EventRecordId={EventRecordId}", eventRecordId);
+        }
+    }
+
+    private bool IsFinancialEnvironmentAllowed(AppDbContext db, string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, db, mode, _environment);
+
+    private static async Task<bool> HasOriginalCredentialAsync(AppDbContext db, SubscriptionPurchase purchase)
+    {
+        var credential = await db.CashfreeMerchantCredentials.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == purchase.CashfreeCredentialId &&
+                x.MerchantType == "CMS" && x.HospitalId == null && x.Mode == purchase.GatewayMode);
+        return credential != null && credential.IsVerified && credential.HasStoredCredentials() &&
+            PaymentModePolicy.IsModeAllowed(purchase.GatewayMode, credential.Mode);
+    }
+
+    private static decimal? ReadDecimal(JsonElement entity, string name)
+    {
+        if (!entity.TryGetProperty(name, out var value)) return null;
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetDecimal(out var number))
+            return number;
+        if (value.ValueKind == JsonValueKind.String && decimal.TryParse(value.GetString(),
+            NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out number))
+            return number;
+        return null;
+    }
+
+    private static string? ReadJsonString(JsonElement element, string name)
+    {
+        if (!element.TryGetProperty(name, out var value)) return null;
+        return value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString(),
+            JsonValueKind.Number => value.GetRawText(),
+            _ => null
+        };
+    }
 }

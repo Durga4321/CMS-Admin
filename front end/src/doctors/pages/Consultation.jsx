@@ -15,6 +15,7 @@ import {
   mergeDiagnosisOption,
 } from "../utils/diagnosisOptions";
 import { formatDateMMDDYYYY } from "../../utils/dateFormat";
+import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
 import { fetchConsultationVitals, mergeStoredAppointmentVitals } from "../../utils/appointmentVitals";
 import { getClinicDisplayName } from "../../utils/clinicDisplay";
 import { getClinicInvoiceBranding } from "../../utils/clinicBranding";
@@ -177,6 +178,9 @@ const fetchPatientMedicalHistory = async (patientId, headers) => {
     headers,
     cache: "no-store",
   });
+  if (response.status === 404) {
+    return null;
+  }
   if (!response.ok) {
     throw new Error(`Unable to load patient medical history (HTTP ${response.status}).`);
   }
@@ -212,37 +216,20 @@ const updateAppointmentStatusAPI = async (appointmentId, newStatus, headers = {}
   };
   const finalHeaders = { ...defaultHeaders, ...headers };
 
-  const routes = [
-    `${APPOINTMENTS_API}/${appointmentId}`,
-  ];
+  const response = await fetch(`${APPOINTMENTS_API}/${encodeURIComponent(appointmentId)}/status?status=${encodeURIComponent(newStatus)}`, {
+    method: "PATCH", headers: finalHeaders,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.message || data.title || "Unable to update appointment status.");
+  return data;
 
-  const payload = JSON.stringify({ status: newStatus });
-
-  for (const url of routes) {
-    try {
-      const response = await fetch(url, {
-        method: "PATCH",
-        headers: finalHeaders,
-        body: payload,
-      });
-      if (response.ok) {
-        const data = await response.json().catch(() => ({}));
-        return data || { status: newStatus };
-      }
-    } catch (err) {
-      console.warn(`Failed to update status at ${url}:`, err.message);
-    }
-  }
-
-  console.warn(`Could not update appointment ${appointmentId} to status "${newStatus}"`);
-  return { status: newStatus };
 };
 
 const getStepFromStatus = (status) => {
-  const cleanStatus = String(status || "").trim().toLowerCase();
+  const cleanStatus = String(status || "").trim().toLowerCase().replace(/\s+/g, "");
 
   if (cleanStatus === "completed") return 3;
-  if (cleanStatus === "prescription added") return 2;
+  if (cleanStatus === "prescriptionadded") return 2;
   return 1;
 };
 
@@ -280,6 +267,20 @@ const fetchConsultationForAppointment = async (appointmentId, headers) => {
   if (!id) return null;
 
   try {
+    const response = await fetch(`${CONSULTATION_API}/appointment/${encodeURIComponent(id)}`, { headers });
+    if (response.status === 404) return null;
+    if (response.ok) {
+      const payload = await response.json().catch(() => null);
+      if (Array.isArray(payload) || Array.isArray(payload?.data) || Array.isArray(payload?.items)) {
+        return parseList(payload).find((item) => getRecordAppointmentId(item) === id) || null;
+      }
+      return payload && typeof payload === "object" ? payload : null;
+    }
+  } catch {
+    // Fall back to collection endpoint if single-appointment route is unavailable.
+  }
+
+  try {
     const response = await fetch(CONSULTATION_API, { headers });
     if (!response.ok) return null;
     return (
@@ -308,6 +309,8 @@ function Consultation() {
   const [message, setMessage] = useState("");
   const [diagnosisOptions, setDiagnosisOptions] = useState([]);
   const [labTests, setLabTests] = useState([]);
+  const [labTestsLoading, setLabTestsLoading] = useState(true);
+  const [labTestsError, setLabTestsError] = useState("");
   const [form, setForm] = useState({
     complaintsChoice: "",
     diagnosis: "",
@@ -336,24 +339,41 @@ function Consultation() {
     };
   }, [sessionDoctor.specialization]);
 
-  useEffect(() => {
-    let isActive = true;
-
-    fetchLabMasterTests()
-      .then((tests) => {
-        if (isActive) setLabTests(tests);
-      })
-      .catch((err) => {
-        console.warn("Unable to load lab test master.", err);
-        if (isActive) setLabTests([]);
-      });
-
-    return () => {
-      isActive = false;
-    };
+  const loadLabTests = React.useCallback(async (isActiveRef = { current: true }) => {
+    setLabTestsLoading(true);
+    setLabTestsError("");
+    try {
+      const tests = await fetchLabMasterTests();
+      if (isActiveRef.current) setLabTests(tests);
+    } catch (firstErr) {
+      await new Promise((resolve) => window.setTimeout(resolve, 350));
+      if (!isActiveRef.current) return;
+      try {
+        const retriedTests = await fetchLabMasterTests();
+        if (isActiveRef.current) setLabTests(retriedTests);
+      } catch (err) {
+        console.warn("Unable to load lab test master.", err || firstErr);
+        if (isActiveRef.current) {
+          setLabTests([]);
+          setLabTestsError(err?.message || firstErr?.message || "Unable to load lab tests.");
+        }
+      }
+    } finally {
+      if (isActiveRef.current) setLabTestsLoading(false);
+    }
   }, []);
 
   useEffect(() => {
+    const activeRef = { current: true };
+    loadLabTests(activeRef);
+    return () => {
+      activeRef.current = false;
+    };
+  }, [loadLabTests]);
+
+  useEffect(() => {
+    let isActive = true;
+
     const loadConsultation = async () => {
       try {
         setLoading(true);
@@ -387,18 +407,40 @@ function Consultation() {
           ? `${APPOINTMENTS_API}?${params.toString()}`
           : APPOINTMENTS_API;
 
-        let apiAppointments = [];
-        const appointmentsResponse = await fetch(appointmentsUrl, {
-          headers,
-        });
+        const knownAppointmentId = String(
+          routeState.appointmentId || routeAppointment?.appointmentId || ""
+        ).trim();
+        const knownPatientId = String(
+          routeState.patientId || routeAppointment?.patientId || ""
+        ).trim();
 
-        if (appointmentsResponse.ok) {
-          const data = await appointmentsResponse.json();
+        const safeMedicalHistoryFetch = (patientId) =>
+          patientId
+            ? fetchPatientMedicalHistory(patientId, headers).catch((historyError) => {
+                console.warn("Unable to load patient medical history for consultation.", historyError);
+                if (isActive) {
+                  setError(historyError.message || "Unable to load patient medical history.");
+                }
+                return null;
+              })
+            : Promise.resolve(null);
+
+        const appointmentsPromise = fetch(appointmentsUrl, { headers }).catch(() => null);
+        const consultationPromise = knownAppointmentId
+          ? fetchConsultationForAppointment(knownAppointmentId, headers)
+          : null;
+        const vitalsPromise = knownAppointmentId
+          ? fetchConsultationVitals(knownAppointmentId, headers)
+          : null;
+        const historyPromise =
+          knownAppointmentId && knownPatientId ? safeMedicalHistoryFetch(knownPatientId) : null;
+
+        const appointmentsResponse = await appointmentsPromise;
+        let apiAppointments = [];
+        if (appointmentsResponse?.ok) {
+          const data = await appointmentsResponse.json().catch(() => []);
           let rawAppointments = Array.isArray(data) ? data : [];
-          rawAppointments = filterByLoggedInDoctor(
-            rawAppointments,
-            currentDoctor
-          );
+          rawAppointments = filterByLoggedInDoctor(rawAppointments, currentDoctor);
 
           apiAppointments = rawAppointments.map((item) =>
             normalizeAppointment(item, {
@@ -430,29 +472,24 @@ function Consultation() {
         });
         const detailedAppointment = selectedAppointment;
 
-        const savedConsultation = await fetchConsultationForAppointment(
-          detailedAppointment.appointmentId,
-          headers
-        );
+        const [savedConsultation, backendVitals] = await Promise.all([
+          consultationPromise ||
+            fetchConsultationForAppointment(detailedAppointment.appointmentId, headers),
+          vitalsPromise ||
+            fetchConsultationVitals(detailedAppointment.appointmentId, headers),
+        ]);
 
-        const backendVitals = await fetchConsultationVitals(detailedAppointment.appointmentId, headers);
-        const appointmentVitals = {
+        const hydratedAppointment = mergeStoredAppointmentVitals({
           ...detailedAppointment,
           ...(backendVitals || {}),
           patientId: detailedAppointment.patientId || savedConsultation?.patientId,
-        };
-        const sugarLevel = pickVital(backendVitals || {}, detailedAppointment, "sugarLevel");
-        const hydratedAppointment = {
-          ...mergeStoredAppointmentVitals(appointmentVitals),
-          sugarLevel,
-        };
-        let medicalHistory = null;
-        try {
-          medicalHistory = await fetchPatientMedicalHistory(hydratedAppointment.patientId, headers);
-        } catch (historyError) {
-          console.warn("Unable to load patient medical history for consultation.", historyError);
-          setError(historyError.message || "Unable to load patient medical history.");
-        }
+        });
+
+        const medicalHistory = historyPromise
+          ? await historyPromise
+          : await safeMedicalHistoryFetch(hydratedAppointment.patientId);
+
+        if (!isActive) return;
 
         const appointmentComplaint = hydratedAppointment.chiefComplaints || "";
 
@@ -470,21 +507,25 @@ function Consultation() {
               []
           ),
           bp: hydratedAppointment.bloodPressure || "",
-          sugar: sugarLevel,
+          sugar: hydratedAppointment.sugarLevel || "",
           temp: hydratedAppointment.temperature || "",
           weight: hydratedAppointment.weight || "",
           pulse: hydratedAppointment.pulseRate || "",
           resp: hydratedAppointment.respiratoryRate || "",
         });
       } catch (err) {
+        if (!isActive) return;
         console.error(err);
         setError(err.message || "Unable to load consultation.");
       } finally {
-        setLoading(false);
+        if (isActive) setLoading(false);
       }
     };
 
     loadConsultation();
+    return () => {
+      isActive = false;
+    };
   }, [routeState]);
 
   useEffect(() => {
@@ -496,6 +537,7 @@ function Consultation() {
         return {
           ...prev,
           bp: hydrated.bloodPressure || prev.bp,
+          sugar: hydrated.sugarLevel || prev.sugar,
           temp: hydrated.temperature || prev.temp,
           weight: hydrated.weight || prev.weight,
           pulse: hydrated.pulseRate || prev.pulse,
@@ -708,12 +750,13 @@ function Consultation() {
         const fallback = response.status === 401 ? "Your doctor session expired. Sign in again."
           : response.status === 403 ? "Your doctor account is not permitted to save this consultation."
           : response.status === 404 ? "The consultation endpoint or selected appointment was not found for this doctor."
+          : response.status === 502 ? "Unable to reach the backend server (HTTP 502). Ensure the backend service is running and try again."
           : response.status >= 500 ? "The backend failed while saving the consultation. Check the backend logs for this request."
           : "The backend rejected the consultation. Check the appointment and required fields.";
         throw new Error(`Consultation save failed (HTTP ${response.status}): ${data.message || data.Message || validationMessage || data.detail || data.title || plainMessage || fallback}`);
       }
 
-      const updatedStatus = "Prescription Added";
+      const updatedStatus = "PrescriptionAdded";
       await updateAppointmentStatusAPI(appointment.appointmentId, updatedStatus, headers);
 
       setAppointment((prev) => ({
@@ -765,8 +808,8 @@ function Consultation() {
       state: {
         appointmentId: appointment.appointmentId,
         patientId: appointment.patientId,
-        appointment: { ...appointment, status: "Prescription Added" },
-        patient: { ...appointment, status: "Prescription Added" },
+        appointment: { ...appointment, status: "PrescriptionAdded" },
+        patient: { ...appointment, status: "PrescriptionAdded" },
         consultation: {
           ...result,
           diagnosis: result.diagnosis || form.diagnosis,
@@ -785,7 +828,7 @@ function Consultation() {
   };
 
   const buildConsultationHtml = () => {
-    const printedAt = formatPrintDateTime(new Date());
+    const printedAt = formatUtcDateTimeIST(new Date());
     const consultDate = formatPrintDateTime(appointment?.date || new Date());
     const logoUrl = clinicBranding.logoUrl;
     const watermarkUrl = clinicBranding.watermarkUrl;
@@ -1063,7 +1106,11 @@ function Consultation() {
               onChange={(event) => addDiagnosisTest(event.target.value)}
             >
               <option value="">
-                {diagnosisTestOptions.length ? "Select diagnosis test" : "No lab file tests available"}
+                {diagnosisTestOptions.length
+                  ? "Select diagnosis test"
+                  : labTestsLoading
+                  ? "Loading lab tests..."
+                  : "No lab file tests available"}
               </option>
               {diagnosisTestOptions.map((test) => {
                 const testName = test.item || test.testName;
@@ -1074,6 +1121,16 @@ function Consultation() {
                 );
               })}
             </select>
+            {!labTestsLoading && !diagnosisTestOptions.length && labTestsError ? (
+              <button
+                type="button"
+                className="cn-retry-lab-tests"
+                onClick={() => loadLabTests()}
+                style={{ marginTop: "6px", fontSize: "12px" }}
+              >
+                Retry loading lab tests
+              </button>
+            ) : null}
             <div className="cn-test-chips">
               {selectedDiagnosisTests.length ? (
                 selectedDiagnosisTests.map((test) => (

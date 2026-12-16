@@ -14,6 +14,7 @@ import Header from "../../../components/superadmin/Header";
 import DataTable from "../../../components/superadmin/DataTable";
 import SearchFilter from "../../../components/superadmin/SearchFilter";
 import { fetchAuditLogs, fetchLoginHistory } from "../../SUPERADMIN/superAdminApi";
+import { formatUtcDateTimeIST } from "../../../utils/dateTimeFormat";
 
 const views = [
   { key: "all", label: "All Audit Logs" },
@@ -86,13 +87,7 @@ const parseAuditDate = (value) => {
 };
 
 const formatDateTime = (value) => {
-  const date = parseAuditDate(value);
-  if (Number.isNaN(date.getTime())) return String(value || "-");
-  return date.toLocaleString("en-IN", {
-    dateStyle: "medium",
-    timeStyle: "short",
-    timeZone: "Asia/Kolkata",
-  });
+  return formatUtcDateTimeIST(value, String(value || "-"));
 };
 
 const isWithinDateRange = (row, startDate, endDate) => {
@@ -227,8 +222,8 @@ function AdminAuditLogs() {
       <div className="sa-audit-scope-filter">
         <label><span>Start Date</span><DatePickerField value={startDate} onChange={setStartDate} /></label>
         <label><span>End Date</span><DatePickerField value={endDate} onChange={setEndDate} /></label>
-        <label><span>Clinic</span><select value="current"><option>Current Admin Clinic</option></select></label>
-        <label><span>Branch</span><select value="all"><option>All Branches</option></select></label>
+        <label><span>Clinic</span><select value="current" disabled><option>Current Admin Clinic</option></select></label>
+        <label><span>Branch</span><select value="all" disabled><option>All Branches</option></select></label>
       </div>
 
       <DataTable className="sa-table--audit" columns={columns} rows={pagedRows} loading={loading} error={error} emptyMessage="No admin audit logs found." preserveColumnFractions />

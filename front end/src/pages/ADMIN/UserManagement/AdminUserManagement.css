@@ -300,7 +300,7 @@ html body .content .admin-users-page .admin-users-toolbar {
 .admin-users-row {
   min-width: 1120px !important;
   display: grid !important;
-  grid-template-columns: 72px minmax(220px, 1.4fr) minmax(220px, 1.5fr) minmax(120px, 0.8fr) minmax(110px, 0.8fr) minmax(115px, 0.8fr) 134px minmax(130px, 0.9fr) !important;
+  grid-template-columns: 60px minmax(220px, 1.4fr) minmax(220px, 1.5fr) minmax(120px, 0.8fr) minmax(110px, 0.8fr) minmax(115px, 0.8fr) 134px minmax(130px, 0.9fr) !important;
   column-gap: 14px !important;
   row-gap: 4px !important;
   align-items: center !important;
@@ -335,10 +335,6 @@ html body .content .admin-users-page .admin-users-toolbar {
   font-weight: 700;
   color: #475569;
   width: 100% !important;
-}
-
-.admin-users-sno-head {
-  white-space: nowrap;
 }
 
 /* Column 2: Name */
@@ -948,4 +944,24 @@ html body :is(.content, .dr-layout-content, .rc-content, .lab-main, .nurse-conte
 }
 @media screen and (max-width: 640px) {
   html body .content .admin-users-header:has(> .admin-heading-search) > .admin-heading-search { flex-basis: 100% !important; min-width: 0 !important; max-width: none !important; order: 3; }
+}
+
+/* Keep the serial-number heading on one line and give the directory rows a consistent height. */
+.admin-users-page .admin-users-table .admin-users-table-head {
+  min-height: 54px !important;
+  height: 54px !important;
+  box-sizing: border-box !important;
+}
+
+.admin-users-page .admin-users-table .admin-users-sno-head {
+  min-width: 64px !important;
+  white-space: nowrap !important;
+  overflow-wrap: normal !important;
+  word-break: keep-all !important;
+  letter-spacing: 0.04em;
+}
+
+.admin-users-page .admin-users-table .admin-users-row {
+  min-height: 56px !important;
+  box-sizing: border-box !important;
 }

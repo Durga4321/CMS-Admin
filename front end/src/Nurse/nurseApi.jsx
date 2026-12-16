@@ -1,4 +1,4 @@
-import { apiUrl } from "../config/api";
+import { apiUrl, getApiSessionToken } from "../config/api";
 import { getNurseProfile, getNurseToken, isNurseSession } from "./nurseSession";
 import { getRecordClinicId } from "./nurseScope";
 
@@ -60,7 +60,7 @@ const nurseApiPath = (path, method = "GET") => {
 };
 
 export const requestJson = async (path, options = {}) => {
-  const token = getNurseToken();
+  const token = isNurseSession() ? getNurseToken() : getApiSessionToken();
   const headers = {
     "ngrok-skip-browser-warning": "true",
     ...(options.body instanceof FormData ? {} : { "Content-Type": "application/json" }),

@@ -191,7 +191,7 @@ public class OverviewController
 
     (
         doctorId == null ||
-        x.Appointment.DoctorId == doctorId
+        (x.Appointment != null && x.Appointment.DoctorId == doctorId)
     )
 )
 

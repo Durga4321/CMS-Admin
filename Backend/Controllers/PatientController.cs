@@ -192,7 +192,7 @@ public class PatientController
         var patientCode =
             $"P-{new Random()
                 .Next(10000, 99999)}";
-        var age = DateTime.Today.Year - dto.DateOfBirth.Value.Year;
+        var age = DateTime.Today.Year - dto.DateOfBirth!.Value.Year;
 
         if (dto.DateOfBirth.Value.Date >
             DateTime.Today.AddYears(-age))
@@ -210,14 +210,14 @@ public class PatientController
                     patientCode,
 
                 Name =
-                    dto.Name,
+                    dto.Name!,
 
                 Phone =
                     dto.Phone,
 
                 Age = age,
                 Gender =
-                    dto.Gender,
+                    dto.Gender!,
 
                 Email =
                     dto.Email,
@@ -582,11 +582,11 @@ public class PatientController
         if (addressError != null) return BadRequest(new { message = addressError });
 
         patient.Name =
-            dto.Name;
+            dto.Name!;
 
         patient.Phone =
             dto.Phone;
-        var age = DateTime.Today.Year - dto.DateOfBirth.Value.Year;
+        var age = DateTime.Today.Year - dto.DateOfBirth!.Value.Year;
 
         if (dto.DateOfBirth.Value.Date >
             DateTime.Today.AddYears(-age))
@@ -597,7 +597,7 @@ public class PatientController
         patient.Age = age;
 
         patient.Gender =
-            dto.Gender;
+            dto.Gender!;
 
         patient.Email =
             dto.Email;
