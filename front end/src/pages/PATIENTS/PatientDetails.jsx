@@ -33,8 +33,6 @@ import { getApiHeaders } from "../../utils/branchApi";
 const PATIENT_API_URL =
   apiUrl("Patient");
 
-const PATIENT_HISTORY_API_URL =
-  apiUrl("Appointment/patient");
 
 const APPOINTMENT_API_URL =
   apiUrl("Appointment");
@@ -378,28 +376,6 @@ function PatientDetails() {
       }
 
       let history = [];
-
-      try {
-        const historyResponse = await fetch(
-          `${PATIENT_HISTORY_API_URL}/${id}/history`,
-          {
-            headers: getApiHeaders(),
-          }
-        );
-
-        if (historyResponse.ok) {
-          const historyData =
-            await historyResponse.json();
-
-          history =
-            normalizeHistory(historyData);
-        }
-      } catch (historyError) {
-        console.warn(
-          "Unable to load patient history.",
-          historyError
-        );
-      }
 
       if (history.length === 0) {
         try {

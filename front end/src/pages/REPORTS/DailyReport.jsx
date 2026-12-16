@@ -5,6 +5,7 @@ import React, {
   useState,
 } from "react";
 import DatePickerField from "../../components/DatePickerField";
+import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
 
 import "./ReportsTheme.css";
 import "./DailyReport.css";
@@ -328,14 +329,7 @@ function DailyReport() {
     const clinicId = localStorage.getItem("hospitalId") || localStorage.getItem("clinicId") || "";
     const branding = getClinicInvoiceBranding({ clinicId, clinicName });
     const selectedDoctor = doctors.find((doctor) => getDoctorId(doctor) === String(doctorId));
-    const generatedAt = new Date().toLocaleString("en-IN", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-    });
+    const generatedAt = formatUtcDateTimeIST(new Date());
     const rowsHtml = data.length
       ? data
           .map(

@@ -18,11 +18,11 @@ namespace AuthDemo.Controllers;
 public sealed class CmsWebhookReconciliationController
     : ControllerBase
 {
-    private readonly CmsRazorpayReconciliationService _service;
+    private readonly CmsCashfreeReconciliationService _service;
     private readonly ILogger<CmsWebhookReconciliationController> _logger;
 
     public CmsWebhookReconciliationController(
-        CmsRazorpayReconciliationService service,
+        CmsCashfreeReconciliationService service,
         ILogger<CmsWebhookReconciliationController> logger)
     {
         _service = service;

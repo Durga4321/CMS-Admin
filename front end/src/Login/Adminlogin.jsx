@@ -4,10 +4,13 @@ import { X } from 'lucide-react';
 import clinicBg from '../assests/clinic-bg.jpg';
 import './styles/Auth.css';
 import { apiUrl } from '../config/api';
-import { recordAuditLog } from '../pages/SUPERADMIN/superAdminApi';
 import { useToast } from '../components/ToastProvider';
 import { validateGmail } from '../utils/validation';
-import { syncAdminRoleMatrixFromBackend } from '../utils/rolePermissions';
+import {
+  seedRolePermissionsFromLogin,
+  syncAdminRoleMatrixFromBackend,
+} from '../utils/rolePermissions';
+import { getAdminSubscriptionDestination } from '../utils/subscriptionFlow';
 import ThemePicker from '../components/ThemePicker';
 const EyeIcon = () => (
   <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -220,6 +223,7 @@ const clearStoredSession = () => {
     'userRole',
     'adminEmail',
     'adminName',
+    'adminMobileNumber',
     'adminId',
     'adminUserId',
     'userId',
@@ -346,7 +350,7 @@ const AdminLogin = () => {
 
         data = await readJson(response);
 
-        if (response.ok || response.status >= 500) {
+        if (response.ok || response.status === 401 || response.status === 403 || response.status >= 500) {
           break;
         }
       }
@@ -492,28 +496,16 @@ const AdminLogin = () => {
         localStorage.removeItem('rememberedEmail');
         localStorage.setItem('rememberMe', 'false');
       }
-      const auditPayload = {
-        userName: displayName,
-        user: displayName,
-        userEmail: loginEmail,
-        email: loginEmail,
-        action: `${displayName} logged in`,
-        systemAction: 'Login',
-        isLoginActivity: true,
-        role,
-        ipAddress: loginIp,
-        timestamp: new Date().toISOString(),
-      };
-      window.setTimeout(() => {
-        recordAuditLog(auditPayload).catch(() => {});
-        if (!loginIp) {
+      // AuthService.LoginAsync already records the authoritative login AuditLog entry on the server.
+      if (!loginIp) {
+        window.setTimeout(() => {
           fetchPublicIp()
             .then((ipAddress) => {
               if (ipAddress) localStorage.setItem('loginIpAddress', ipAddress);
             })
             .catch(() => {});
-        }
-      }, 0);
+        }, 0);
+      }
 
       if (normalizedRole === 'superadmin') {
         setSessionItem('adminToken', token);
@@ -526,33 +518,71 @@ const AdminLogin = () => {
       }
 
       if (normalizedRole === 'doctor') {
+        const doctorIdValue = String(authData.doctorId || authData.DoctorId || getClaim(claims, 'DoctorId', 'doctorId') || '');
         setSessionItem('doctorToken', token);
         setSessionItem('doctorRole', role);
         setSessionItem('doctorEmail', loginEmail);
         setSessionItem('doctorName', displayName);
-        setSessionItem('doctorId', String(authData.doctorId || authData.DoctorId || getClaim(claims, 'DoctorId', 'doctorId') || ''));
+        setSessionItem('doctorId', doctorIdValue);
+        if (branchId) setSessionItem('doctorBranchId', String(branchId));
+        if (branchName) setSessionItem('doctorBranchName', String(branchName));
+        seedRolePermissionsFromLogin(
+          {
+            id: accountUserId || doctorIdValue,
+            userId: accountUserId,
+            doctorId: doctorIdValue,
+            email: loginEmail,
+            name: displayName,
+            role: 'Doctor',
+          },
+          authData
+        );
         toast.success({ title: 'Login successful', description: 'Welcome back, Doctor!' });
         navigate('/doctor/dashboard', { replace: true });
         return;
       }
 
       if (normalizedRole === 'receptionist') {
+        const receptionistIdValue = String(authData.receptionistId || authData.ReceptionistId || getClaim(claims, 'ReceptionistId', 'receptionistId') || '');
         setSessionItem('receptionistToken', token);
         setSessionItem('receptionistRole', role);
         setSessionItem('receptionistEmail', loginEmail);
         setSessionItem('receptionistName', displayName);
-        setSessionItem('receptionistId', String(authData.receptionistId || authData.ReceptionistId || getClaim(claims, 'ReceptionistId', 'receptionistId') || ''));
+        setSessionItem('receptionistId', receptionistIdValue);
+        seedRolePermissionsFromLogin(
+          {
+            id: accountUserId || receptionistIdValue,
+            userId: accountUserId,
+            receptionistId: receptionistIdValue,
+            email: loginEmail,
+            name: displayName,
+            role: 'Receptionist',
+          },
+          authData
+        );
         toast.success({ title: 'Login successful', description: 'Welcome back, Receptionist!' });
         navigate('/reception/dashboard', { replace: true });
         return;
       }
 
       if (normalizedRole === 'nurse') {
+        const nurseIdValue = String(authData.nurseId || getClaim(claims, 'NurseId') || '');
         setSessionItem('nurseToken', token);
         setSessionItem('nurseRole', role);
         setSessionItem('nurseEmail', loginEmail);
         setSessionItem('nurseName', displayName);
-        setSessionItem('nurseId', String(authData.nurseId || getClaim(claims, 'NurseId') || ''));
+        setSessionItem('nurseId', nurseIdValue);
+        seedRolePermissionsFromLogin(
+          {
+            id: accountUserId || nurseIdValue,
+            userId: accountUserId,
+            nurseId: nurseIdValue,
+            email: loginEmail,
+            name: displayName,
+            role: 'Nurse',
+          },
+          authData
+        );
         toast.success({ title: 'Login successful', description: 'Welcome back, Nurse!' });
         navigate('/nurse/dashboard', { replace: true });
         return;
@@ -595,6 +625,13 @@ const AdminLogin = () => {
       setSessionItem('adminRole', role);
       setSessionItem('adminEmail', loginEmail);
       setSessionItem('adminName', displayName);
+      let registration = {};
+      try { registration = JSON.parse(sessionStorage.getItem('cmsAdminRegistration') || '{}'); } catch { /* No registration draft. */ }
+      const registrationMatches = String(registration.email || '').toLowerCase() === String(loginEmail).toLowerCase();
+      const mobileNumber = getFirstText(authData.mobileNumber, authData.phoneNumber, authData.phone,
+        getClaim(claims, 'mobileNumber', 'MobileNumber', 'phone_number'), registrationMatches ? registration.mobileNumber : '');
+      if (mobileNumber) setSessionItem('adminMobileNumber', mobileNumber);
+      sessionStorage.removeItem('cmsAdminRegistration');
       await syncAdminRoleMatrixFromBackend(
         {
           id: adminUserId,
@@ -611,7 +648,7 @@ const AdminLogin = () => {
         authData
       );
       toast.success({ title: 'Login successful', description: 'Welcome back!' });
-      navigate('/dashboard', { replace: true });
+      navigate(await getAdminSubscriptionDestination(location.state?.from), { replace: true });
     } catch {
       setErrors({
         api: 'Unable to reach server. Please try again.',

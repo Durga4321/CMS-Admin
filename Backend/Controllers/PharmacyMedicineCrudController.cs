@@ -84,45 +84,46 @@ public class PharmacyMedicineCrudController : ControllerBase
                     p.HospitalId == hospitalId.Value &&
                     p.Module == PermissionModule);
 
-            if (permission == null)
-                return false;
-
-            return action switch
-            {
-                "view" => permission.CanView,
-                "create" => permission.CanCreate,
-                "edit" => permission.CanEdit,
-                "delete" => permission.CanDelete,
-                _ => false
-            };
+            // Follow the app's default-true policy when Admin has not saved an explicit override row.
+            return permission == null || HasAllowedAction(action, permission.CanView, permission.CanCreate, permission.CanEdit, permission.CanDelete);
         }
 
         // Admin permissions.
         if (role == "Admin")
         {
-            var permission = await _db.RolePermissions
+            var permissions = await _db.RolePermissions
                 .AsNoTracking()
-                .FirstOrDefaultAsync(p =>
+                .Where(p =>
                     p.AdminUserId == userId.Value &&
                     p.HospitalId == hospitalId.Value &&
                     p.RoleName == "Admin" &&
-                    p.Module == PermissionModule);
+                    (p.Module == PermissionModule || p.Module == "Pharmacists"))
+                .ToListAsync();
 
-            if (permission == null)
-                return false;
+            var permission = permissions.FirstOrDefault(p =>
+                    string.Equals(p.Module, PermissionModule, StringComparison.OrdinalIgnoreCase))
+                ?? permissions.FirstOrDefault(p =>
+                    string.Equals(p.Module, "Pharmacists", StringComparison.OrdinalIgnoreCase));
 
-            return action switch
-            {
-                "view" => permission.CanView,
-                "create" => permission.CanCreate,
-                "edit" => permission.CanEdit,
-                "delete" => permission.CanDelete,
-                _ => false
-            };
+            return permission == null || HasAllowedAction(action, permission.CanView, permission.CanCreate, permission.CanEdit, permission.CanDelete);
         }
 
         return false;
     }
+
+    private static bool HasAllowedAction(
+        string action,
+        bool canView,
+        bool canCreate,
+        bool canEdit,
+        bool canDelete) => action switch
+    {
+        "view" => canView,
+        "create" => canCreate,
+        "edit" => canEdit,
+        "delete" => canDelete,
+        _ => false
+    };
 
     private async Task<IActionResult?> CheckAsync(string action)
     {

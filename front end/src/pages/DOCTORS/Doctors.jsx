@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { formatUtcDateIST } from "../../utils/dateTimeFormat";
 import "./Doctors.css";
 import {
   Eye,
@@ -190,13 +191,7 @@ const getDoctorDateAddedValue = (doctor = {}) =>
 
 const formatDateAdded = (value) => {
   if (!value) return "-";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return cleanDisplayText(value);
-  return date.toLocaleDateString("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-  });
+  return formatUtcDateIST(value, cleanDisplayText(value));
 };
 
 const getDoctorAvailabilityDateValue = (doctor = {}) =>

@@ -12,7 +12,7 @@ using Microsoft.Extensions.Logging;
 namespace AuthDemo.Services;
 
 /// <summary>
-/// Optional scheduler for settlement reconciliation. Does not directly modify
+/// Optional scheduler for Cashfree settlement reconciliation. Does not directly modify
 /// billing, captured payments, or refunds. The reconciliation service MUST
 /// acquire the hospital/settlement SQL application lock internally for both
 /// manual and scheduled entry points.
@@ -36,13 +36,24 @@ public sealed class HospitalSettlementReconciliationBackgroundService : Backgrou
 
     private bool IsEnabled() =>
         _configuration.GetValue<bool>($"{Prefix}:Enabled") &&
-        _configuration.GetValue<bool>($"{Prefix}:GatewayEvidenceVerified");
+        _configuration.GetValue<bool>($"{Prefix}:CashfreeEvidenceVerified");
+
+    // A missing adapter is a deployment blocker, not a failed settlement attempt.
+    private bool HasEvidenceProvider()
+    {
+        using var scope = _scopeFactory.CreateScope();
+        return scope.ServiceProvider.GetService<ICashfreeSettlementEvidenceProvider>() != null;
+    }
+
+    private bool HasCredentialPin(int hospitalId, string mode, string gatewaySettlementId) =>
+        int.TryParse(_configuration[$"{Prefix}:CashfreeCredentialPins:{hospitalId}:{mode}:{gatewaySettlementId}"],
+            out var credentialId) && credentialId > 0;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!IsEnabled())
+        if (!IsEnabled() || !HasEvidenceProvider())
         {
-            _logger.LogInformation("Hospital settlement reconciliation worker disabled by safety configuration.");
+            _logger.LogInformation("Hospital settlement reconciliation worker disabled: Cashfree evidence flag or adapter is missing.");
             return;
         }
 
@@ -99,7 +110,7 @@ public sealed class HospitalSettlementReconciliationBackgroundService : Backgrou
         var ageCutoff = now.AddMinutes(-minimumAgeMinutes);
         var retryCutoff = now.AddMinutes(-retryDelayMinutes);
 
-        (long Id, int HospitalId)[] candidates;
+        (long Id, int HospitalId, string Mode, string SettlementId)[] candidates;
         await using (var scope = _scopeFactory.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -116,16 +127,21 @@ public sealed class HospitalSettlementReconciliationBackgroundService : Backgrou
                 .OrderBy(x => x.SettledAt)
                 .ThenBy(x => x.Id)
                 .Take(batchSize)
-                .Select(x => new { x.Id, x.HospitalId })
+                .Select(x => new { x.Id, x.HospitalId, x.Mode, x.SettlementId })
                 .ToListAsync(token);
 
-            candidates = rows.Select(x => (x.Id, x.HospitalId)).ToArray();
+            candidates = rows.Select(x => (x.Id, x.HospitalId, x.Mode, x.SettlementId)).ToArray();
         }
 
         foreach (var candidate in candidates)
         {
             token.ThrowIfCancellationRequested();
-            if (!IsEnabled()) return;
+            if (!IsEnabled() || !HasEvidenceProvider()) return;
+            if (!HasCredentialPin(candidate.HospitalId, candidate.Mode, candidate.SettlementId))
+            {
+                _logger.LogWarning("Skipping settlement {SettlementId}: Cashfree credential pin missing.", candidate.Id);
+                continue;
+            }
 
             // Capture the state seen before invoking reconciliation. A competing
             // worker may complete or record a failure before this worker does.
@@ -142,6 +158,8 @@ public sealed class HospitalSettlementReconciliationBackgroundService : Backgrou
                 var eligible = await db.HospitalGatewaySettlements.AsNoTracking()
                     .Where(x => x.Id == candidate.Id &&
                                 x.HospitalId == candidate.HospitalId &&
+                                x.Mode == candidate.Mode && x.SettlementId == candidate.SettlementId &&
+                                x.SettledAt <= ageCutoff &&
                                 (x.Mode == "Test" || x.Mode == "Live") &&
                                 x.Status == "processed" &&
                                 x.ReconciliationStatus == "Pending" &&
@@ -158,7 +176,7 @@ public sealed class HospitalSettlementReconciliationBackgroundService : Backgrou
                 if (eligible == null) continue;
                 observedAttempts = eligible.ReconciliationAttemptCount;
                 observedLastAttempt = eligible.LastReconciliationAttemptAtUtc;
-                if (!IsEnabled()) return;
+                if (!IsEnabled() || !HasCredentialPin(candidate.HospitalId, candidate.Mode, candidate.SettlementId)) return;
 
                 // IMPORTANT: ReconcileAsync must acquire the SQL app lock.
                 // Do NOT acquire the same session-owned lock here as well:
@@ -188,7 +206,8 @@ public sealed class HospitalSettlementReconciliationBackgroundService : Backgrou
                     continue;
                 }
 
-                if (observedAttempts == null) continue;
+                if (observedAttempts == null || !IsEnabled() || !HasEvidenceProvider() ||
+                    !HasCredentialPin(candidate.HospitalId, candidate.Mode, candidate.SettlementId)) continue;
                 try
                 {
                     await RecordFailureAsync(candidate.HospitalId, candidate.Id, maxAttempts,

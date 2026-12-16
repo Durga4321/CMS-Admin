@@ -27,15 +27,21 @@ public class AppointmentController
     private readonly AppDbContext
         _context;
 
+    private readonly ILogger<AppointmentController>?
+        _logger;
+
     public AppointmentController(
         IAppointmentService appointmentService,
-        AppDbContext context)
+        AppDbContext context,
+        ILogger<AppointmentController>? logger = null)
     {
         _appointmentService =
             appointmentService;
 
         _context =
             context;
+
+        _logger = logger;
     }
 
 
@@ -90,16 +96,54 @@ public class AppointmentController
             if (!assignedBranchId.HasValue || assignedBranchId.Value <= 0)
                 return StatusCode(403, new { message = "Receptionist branch is missing from the authentication token." });
 
-            // BookSlotDto's branch property must be checked in the service,
-            // since its exact declaration was not provided in this upload.
+            if (dto.BranchId != assignedBranchId)
+                return Forbid();
+        }
+
+        // Gateway payments must begin with an unpaid appointment and OP invoice.
+        // Never trust a client-supplied Paid status or gateway transaction ID.
+        var paymentMode = dto.PaymentMode?.Trim();
+        if (string.Equals(paymentMode, "Razorpay", StringComparison.OrdinalIgnoreCase))
+            return BadRequest(new { message = "Razorpay is no longer supported for new appointments." });
+
+        if (string.Equals(paymentMode, "Cashfree", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(paymentMode, "Online", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.Equals(dto.PaymentStatus, "Pending", StringComparison.OrdinalIgnoreCase) ||
+                !string.IsNullOrWhiteSpace(dto.TransactionId))
+                return BadRequest(new { message = "Cashfree bookings must start Pending without a transaction ID." });
+
+            // Keep disabled until AppointmentService creates an unpaid OP bill.
+            var configuration = HttpContext.RequestServices.GetService(
+                typeof(Microsoft.Extensions.Configuration.IConfiguration))
+                as Microsoft.Extensions.Configuration.IConfiguration;
+            if (!bool.TryParse(configuration?["Payments:AppointmentCashfree:Enabled"], out var enabled) || !enabled)
+                return StatusCode(503, new { message = "Cashfree appointment booking is not enabled yet." });
+
+            dto.PaymentMode = "Cashfree";
+            dto.PaymentStatus = "Pending";
+            dto.TransactionId = null;
+        }
+        else if (paymentMode is not ("Cash" or "Card" or "UPI"))
+        {
+            return BadRequest(new { message = "Supported payment modes: Cash, Card, UPI, Cashfree or Online." });
         }
 
         try
         {
-            await _appointmentService.CreateAsync(dto, hospitalId);
+            var booked = await _appointmentService.CreateAsync(dto, hospitalId);
             return Ok(new
             {
-                message = "Appointment booked successfully",
+                message = string.Equals(booked.PaymentStatus, "Paid", StringComparison.OrdinalIgnoreCase)
+                    ? "Appointment booked successfully"
+                    : "Appointment reserved. Complete Cashfree payment to confirm.",
+                appointmentId = booked.AppointmentId,
+                billingId = booked.BillingId,
+                branchId = booked.BranchId,
+                tokenNumber = booked.TokenNumber,
+                consultationFee = booked.ConsultationFee,
+                paymentMode = booked.PaymentMode,
+                paymentStatus = booked.PaymentStatus,
                 appointmentDate = dto.Date.Date.ToString("yyyy-MM-dd"),
                 appointmentTime = dto.StartTime
             });
@@ -113,21 +157,75 @@ public class AppointmentController
             // Booking conflicts and unavailable slots are business-rule errors.
             return Conflict(new { message = ex.Message });
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex)
         {
+            _logger?.LogError(
+                ex,
+                "Database error while booking appointment. HospitalId={HospitalId}, BranchId={BranchId}, DoctorId={DoctorId}, PatientId={PatientId}.",
+                hospitalId, dto.BranchId, dto.DoctorId, dto.PatientId);
             // Do not disclose database implementation details to clients.
             return StatusCode(500, new
             {
                 message = "Appointment could not be saved. Check server logs for the database error."
             });
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            _logger?.LogError(
+                ex,
+                "Unexpected error while booking appointment. HospitalId={HospitalId}, BranchId={BranchId}, DoctorId={DoctorId}, PatientId={PatientId}.",
+                hospitalId, dto.BranchId, dto.DoctorId, dto.PatientId);
             return StatusCode(500, new
             {
                 message = "Unexpected appointment booking error. Check server logs."
             });
         }
+    }
+
+    // Read-only bridge to the existing hospital payment order / QR APIs.
+    // No payment or appointment status is changed by this endpoint.
+    [Authorize(Roles = "Admin,Receptionist")]
+    [HttpGet("{appointmentId:int}/payment-context")]
+    public async Task<IActionResult> GetPaymentContext(int appointmentId,
+        System.Threading.CancellationToken ct)
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        var hospitalId = GetHospitalId();
+        if (hospitalId <= 0) return Forbid();
+        if (appointmentId <= 0) return BadRequest(new { message = "Valid appointment ID required." });
+
+        var appointment = await _context.Appointments.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == appointmentId && x.HospitalId == hospitalId, ct);
+        if (appointment == null) return NotFound();
+        if (User.IsInRole("Receptionist") &&
+            (GetBranchId() is null or <= 0 || GetBranchId() != appointment.BranchId))
+            return Forbid();
+
+        var bills = await _context.Billings.AsNoTracking()
+            .Where(x => x.HospitalId == hospitalId && x.AppointmentId == appointmentId &&
+                x.BillingType == "OP")
+            .Take(2).ToListAsync(ct);
+        if (bills.Count == 0) return NotFound(new { message = "OP invoice not found." });
+        if (bills.Count != 1) return Conflict(new { message = "Multiple OP invoices require review." });
+        var bill = bills[0];
+        if (bill.BranchId != appointment.BranchId || bill.PatientId != appointment.PatientId ||
+            bill.DoctorId != appointment.DoctorId)
+            return Conflict(new { message = "Appointment invoice mapping requires review." });
+
+        return Ok(new
+        {
+            appointmentId = appointment.Id,
+            billingId = bill.Id,
+            branchId = bill.BranchId,
+            tokenNumber = appointment.TokenNumber,
+            transactionId = appointment.TransactionId,
+            totalAmount = bill.TotalAmount,
+            currency = "INR",
+            appointmentPaymentStatus = appointment.PaymentStatus,
+            billingStatus = bill.Status,
+            paymentMode = appointment.PaymentMode,
+            note = "Use the hospital payment APIs for verified payment and balance validation."
+        });
     }
 
     // =====================================================
@@ -150,23 +248,9 @@ public class AppointmentController
         var data =
             await _appointmentService
                 .GetAllAsync(
-                    hospitalId
+                    hospitalId,
+                    role == "Doctor" ? doctorId : null
                 );
-
-        // =========================================
-        // DOCTOR ONLY HIS APPOINTMENTS
-        // =========================================
-
-        if (role == "Doctor")
-        {
-            data =
-                data.Where(x =>
-                    x.DoctorId ==
-                    doctorId
-                )
-
-                .ToList();
-        }
 
         return Ok(data);
     }
@@ -187,26 +271,37 @@ public class AppointmentController
         var hospitalId =
             GetHospitalId();
 
-        var updated =
-            await _appointmentService
-                .UpdateStatusAsync(
-                    id,
-                    status,
-                    hospitalId
-                );
-
-        if (!updated)
+        try
         {
-            return NotFound(
-                "Appointment not found"
-            );
+            var updated =
+                await _appointmentService
+                    .UpdateStatusAsync(
+                        id,
+                        status,
+                        hospitalId
+                    );
+
+            if (!updated)
+            {
+                return NotFound(new
+                {
+                    message = "Appointment not found"
+                });
+            }
+
+            return Ok(new
+            {
+                message =
+                    "Appointment status updated"
+            });
         }
-
-        return Ok(new
+        catch (InvalidOperationException ex)
         {
-            message =
-                "Appointment status updated"
-        });
+            return BadRequest(new
+            {
+                message = ex.Message
+            });
+        }
     }
     // =====================================================
     // UPLOAD APPOINTMENT DOCUMENT

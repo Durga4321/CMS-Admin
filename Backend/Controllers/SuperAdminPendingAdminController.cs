@@ -11,9 +11,11 @@ using System.Threading.Tasks;
 using AuthDemo.Data;
 using AuthDemo.Models;
 using AuthDemo.Services.Interfaces;
+using AuthDemo.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 
 namespace AuthDemo.Controllers;
 
@@ -26,17 +28,76 @@ public class SuperAdminPendingAdminController : ControllerBase
     private readonly IAuthService _authService;
     private readonly IConfiguration _configuration;
     private readonly ILogger<SuperAdminPendingAdminController> _logger;
+    private readonly IHostEnvironment? _environment;
 
     public SuperAdminPendingAdminController(
         AppDbContext context,
         IAuthService authService,
         IConfiguration configuration,
-        ILogger<SuperAdminPendingAdminController> logger)
+        ILogger<SuperAdminPendingAdminController> logger,
+        IHostEnvironment? environment = null)
     {
         _context = context;
         _authService = authService;
         _configuration = configuration;
         _logger = logger;
+        _environment = environment;
+    }
+
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _context, mode, _environment);
+
+    private static bool IsValidDuration(int months) => months is 1 or 3 or 6 or 12;
+
+    private async Task<bool> HasVerifiedCmsGatewayPaymentAsync(SubscriptionPurchase purchase)
+    {
+        if (purchase.PaymentStatus != "Paid" || !purchase.PaidAt.HasValue ||
+            !purchase.IsGatewayPaymentVerified || !purchase.GatewayVerifiedAt.HasValue ||
+            !IsFinancialEnvironmentAllowed(purchase.GatewayMode) ||
+            purchase.CashfreeCredentialId is null or <= 0 || purchase.Amount <= 0m ||
+            decimal.Round(purchase.Amount, 2) != purchase.Amount ||
+            string.IsNullOrWhiteSpace(purchase.GatewayOrderId) ||
+            string.IsNullOrWhiteSpace(purchase.GatewayPaymentId) ||
+            !purchase.PurchasedIncludesCms || !IsValidDuration(purchase.PurchasedDurationMonths) ||
+            purchase.PurchasedMaxBranches < 1 || purchase.PurchasedDailyAppointmentLimit < 1)
+            return false;
+
+        var credential = await _context.CashfreeMerchantCredentials.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == purchase.CashfreeCredentialId &&
+                x.MerchantType == "CMS" && x.HospitalId == null && x.Mode == purchase.GatewayMode);
+        if (credential == null || !credential.HasStoredCredentials() ||
+            !PaymentModePolicy.IsModeAllowed(purchase.GatewayMode, credential.Mode) || !credential.IsVerified)
+            return false;
+
+        // Refunded, disputed or reserved funds cannot authorize a new entitlement.
+        return !await _context.CmsSubscriptionRefunds.AnyAsync(x =>
+                   x.SubscriptionPurchaseId == purchase.Id && x.Status != "failed") &&
+               !await _context.CmsSubscriptionDisputes.AnyAsync(x =>
+                   x.SubscriptionPurchaseId == purchase.Id || x.GatewayPaymentId == purchase.GatewayPaymentId);
+    }
+
+    private IQueryable<SubscriptionPurchase> EligiblePurchases()
+    {
+        var testAllowed = IsFinancialEnvironmentAllowed("Test");
+        var liveAllowed = IsFinancialEnvironmentAllowed("Live");
+        return _context.SubscriptionPurchases.Where(x =>
+            x.PurchaseType == "Initial" && x.PaymentStatus == "Paid" && x.PaidAt.HasValue &&
+            x.IsGatewayPaymentVerified && x.GatewayVerifiedAt.HasValue &&
+            ((testAllowed && x.GatewayMode == "Test") || (liveAllowed && x.GatewayMode == "Live")) &&
+            x.CashfreeCredentialId > 0 && x.GatewayOrderId != null && x.GatewayOrderId != "" &&
+            x.GatewayPaymentId != null && x.GatewayPaymentId != "" &&
+            x.AdminCreationStatus == "Pending" && x.AdminUserId == null && x.HospitalId == null &&
+            x.ActivatedAt == null && x.PurchasedIncludesCms && x.PurchasedMaxBranches > 0 &&
+            x.PurchasedDailyAppointmentLimit > 0 && x.Amount > 0 &&
+            (x.PurchasedDurationMonths == 1 || x.PurchasedDurationMonths == 3 ||
+             x.PurchasedDurationMonths == 6 || x.PurchasedDurationMonths == 12) &&
+            _context.CashfreeMerchantCredentials.Any(c => c.Id == x.CashfreeCredentialId &&
+                c.MerchantType == "CMS" && c.HospitalId == null && c.Mode == x.GatewayMode &&
+                c.IsVerified && c.EncryptedAppId != null && c.EncryptedAppId != "" &&
+                c.EncryptedSecretKey != null && c.EncryptedSecretKey != "") &&
+            !_context.CmsSubscriptionRefunds.Any(r => r.SubscriptionPurchaseId == x.Id && r.Status != "failed") &&
+            !_context.CmsSubscriptionDisputes.Any(d => d.SubscriptionPurchaseId == x.Id ||
+                d.GatewayPaymentId == x.GatewayPaymentId));
     }
 
     // ============================================================
@@ -47,27 +108,8 @@ public class SuperAdminPendingAdminController : ControllerBase
     [HttpGet]
     public async Task<IActionResult> GetPendingAdminCreations()
     {
-        var purchases = await _context.SubscriptionPurchases
-            .AsNoTracking()
-            .Where(x =>
-                x.PurchaseType == "Initial" &&
-                x.PaymentStatus == "Paid" &&
-                x.PaidAt.HasValue &&
-                x.IsGatewayPaymentVerified &&
-                x.GatewayVerifiedAt.HasValue &&
-                (x.GatewayMode == "Test" || x.GatewayMode == "Live") &&
-                x.GatewayOrderId != null && x.GatewayOrderId != "" &&
-                x.GatewayPaymentId != null && x.GatewayPaymentId != "" &&
-                x.AdminCreationStatus == "Pending" &&
-                x.AdminUserId == null &&
-                x.HospitalId == null &&
-                x.ActivatedAt == null &&
-                x.PurchasedIncludesCms &&
-                (x.PurchasedDurationMonths == 1 ||
-                 x.PurchasedDurationMonths == 3 ||
-                 x.PurchasedDurationMonths == 6 ||
-                 x.PurchasedDurationMonths == 12) &&
-                x.Amount > 0)
+        Response.Headers["Cache-Control"] = "no-store";
+        var purchases = await EligiblePurchases().AsNoTracking()
             .OrderByDescending(x => x.PaidAt)
             .Select(x => new
             {
@@ -90,6 +132,8 @@ public class SuperAdminPendingAdminController : ControllerBase
 
                 x.PaymentMethod,
                 x.PaymentStatus,
+                x.GatewayMode,
+                isSandbox = x.GatewayMode == "Test",
                 x.GatewayPaymentId,
                 x.TransactionReference,
                 x.PaymentAttemptCount,
@@ -128,6 +172,8 @@ public class SuperAdminPendingAdminController : ControllerBase
             });
         }
 
+        Response.Headers["Cache-Control"] = "no-store";
+        var eligible = EligiblePurchases();
         var purchase = await _context.SubscriptionPurchases
             .AsNoTracking()
             .Where(x => x.Id == id)
@@ -153,6 +199,8 @@ public class SuperAdminPendingAdminController : ControllerBase
 
                 x.PaymentMethod,
                 x.PaymentStatus,
+                x.GatewayMode,
+                isSandbox = x.GatewayMode == "Test",
 
                 x.GatewayOrderId,
                 x.GatewayPaymentId,
@@ -160,25 +208,7 @@ public class SuperAdminPendingAdminController : ControllerBase
                 x.PaymentFailureReason,
                 x.PaymentAttemptCount,
                 x.LastPaymentAttemptAt,
-                eligibleForAdminCreation =
-                    x.PurchaseType == "Initial" &&
-                    x.PaymentStatus == "Paid" &&
-                    x.PaidAt.HasValue &&
-                    x.IsGatewayPaymentVerified &&
-                    x.GatewayVerifiedAt.HasValue &&
-                    (x.GatewayMode == "Test" || x.GatewayMode == "Live") &&
-                    x.GatewayOrderId != null && x.GatewayOrderId != "" &&
-                    x.GatewayPaymentId != null && x.GatewayPaymentId != "" &&
-                    x.AdminCreationStatus == "Pending" &&
-                    !x.AdminUserId.HasValue &&
-                    !x.HospitalId.HasValue &&
-                    !x.ActivatedAt.HasValue &&
-                    x.PurchasedIncludesCms &&
-                    (x.PurchasedDurationMonths == 1 ||
-                     x.PurchasedDurationMonths == 3 ||
-                     x.PurchasedDurationMonths == 6 ||
-                     x.PurchasedDurationMonths == 12) &&
-                    x.Amount > 0,
+                eligibleForAdminCreation = eligible.Any(p => p.Id == x.Id),
 
                 x.AdminCreationStatus,
                 x.AdminUserId,
@@ -229,6 +259,7 @@ public class SuperAdminPendingAdminController : ControllerBase
         int purchasedDurationMonths;
         decimal purchasedAmount;
         string temporaryPassword;
+        string paymentMode;
 
         // Serializable transaction prevents concurrent creation
         // of multiple Admins for the same purchase.
@@ -239,7 +270,7 @@ public class SuperAdminPendingAdminController : ControllerBase
             // Lock this purchase row until commit so two simultaneous requests
             // cannot create separate Admin accounts for the same purchase.
             var purchase = await _context.SubscriptionPurchases
-                .FromSqlInterpolated($"SELECT * FROM SubscriptionPurchases WHERE Id = {id} FOR UPDATE")
+                .FromSqlInterpolated($"SELECT * FROM dbo.SubscriptionPurchases WITH (UPDLOCK, HOLDLOCK) WHERE Id = {id}")
                 .SingleOrDefaultAsync();
 
             if (purchase == null)
@@ -266,19 +297,16 @@ public class SuperAdminPendingAdminController : ControllerBase
             // PAYMENTS - PHASE 5B: INITIAL ADMIN CREATION SECURITY.
             // A demo/simulated Paid flag is not captured-payment proof.
             if (purchase.PurchaseType != "Initial" ||
-                !purchase.IsGatewayPaymentVerified ||
-                !purchase.GatewayVerifiedAt.HasValue ||
-                (purchase.GatewayMode != "Test" && purchase.GatewayMode != "Live") ||
-                string.IsNullOrWhiteSpace(purchase.GatewayOrderId) ||
-                string.IsNullOrWhiteSpace(purchase.GatewayPaymentId))
+                !await HasVerifiedCmsGatewayPaymentAsync(purchase))
             {
                 return Conflict(new
                 {
-                    message = "Initial Admin creation requires a verified Razorpay payment.",
+                    message = "Initial Admin creation requires a verified Cashfree payment in the correct database environment, without unresolved refunds or disputes.",
                     purchaseId = purchase.Id,
                     isGatewayPaymentVerified = purchase.IsGatewayPaymentVerified
                 });
             }
+            paymentMode = purchase.GatewayMode!;
 
             if (purchase.AdminCreationStatus != "Pending" ||
                 purchase.AdminUserId.HasValue)
@@ -424,7 +452,7 @@ public class SuperAdminPendingAdminController : ControllerBase
             await SendTemporaryPasswordEmailAsync(
                 admin.Name ?? "Admin",
                 admin.Email!,
-                temporaryPassword);
+                temporaryPassword, paymentMode == "Test");
 
             welcomeEmailSent = true;
         }
@@ -444,6 +472,8 @@ public class SuperAdminPendingAdminController : ControllerBase
                 : "Admin created, but the welcome email could not be sent. Check SMTP settings and retry sending the credentials securely.",
 
             purchaseId,
+            gatewayMode = paymentMode,
+            isSandbox = paymentMode == "Test",
 
             adminUserId = admin.Id,
             adminName = admin.Name,
@@ -489,6 +519,9 @@ public class SuperAdminPendingAdminController : ControllerBase
         if (purchase == null)
             return NotFound(new { message = "Subscription purchase not found." });
 
+        if (purchase.PurchaseType != "Initial" || !await HasVerifiedCmsGatewayPaymentAsync(purchase))
+            return Conflict(new { message = "Verified Cashfree purchase in the correct database environment is required." });
+
         if (purchase.AdminCreationStatus != "Created" ||
             !purchase.AdminUserId.HasValue ||
             !string.Equals(purchase.PaymentStatus, "Paid", StringComparison.OrdinalIgnoreCase))
@@ -508,7 +541,7 @@ public class SuperAdminPendingAdminController : ControllerBase
         try
         {
             await SendTemporaryPasswordEmailAsync(admin.Name ?? "Admin", admin.Email,
-                replacementPassword);
+                replacementPassword, purchase.GatewayMode == "Test");
         }
         catch (Exception ex)
         {
@@ -546,7 +579,7 @@ public class SuperAdminPendingAdminController : ControllerBase
     private async Task SendTemporaryPasswordEmailAsync(
         string adminName,
         string adminEmail,
-        string temporaryPassword)
+        string temporaryPassword, bool isSandbox)
     {
         // Prefer the existing EmailSettings used by the OTP service.
         // The Smtp section remains supported as a fallback.
@@ -555,6 +588,8 @@ public class SuperAdminPendingAdminController : ControllerBase
         var username = _configuration["EmailSettings:Email"] ?? _configuration["Smtp:Username"];
         var password = _configuration["EmailSettings:Password"] ?? _configuration["Smtp:Password"];
         var fromEmail = _configuration["Smtp:FromEmail"] ?? username;
+        if (isSandbox && !string.Equals(adminEmail, username, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Sandbox credential emails are restricted to the configured SMTP test account.");
         var fromName = _configuration["Smtp:FromName"] ?? "CMS Support";
         var enableSslValue = _configuration["Smtp:EnableSsl"];
 
@@ -586,7 +621,7 @@ public class SuperAdminPendingAdminController : ControllerBase
         using var message = new MailMessage
         {
             From = new MailAddress(fromEmail, fromName),
-            Subject = "Your CMS Admin account is ready",
+            Subject = isSandbox ? "TEST - Your CMS Admin account is ready" : "Your CMS Admin account is ready",
             IsBodyHtml = true,
             Body = $@"
 <!doctype html>
@@ -594,6 +629,7 @@ public class SuperAdminPendingAdminController : ControllerBase
 <body style=""font-family:Arial,sans-serif;color:#222;line-height:1.6"">
   <h2>Welcome to CMS, {safeName}</h2>
   <p>Your Admin account has been created.</p>
+  {(isSandbox ? "<p><strong>TEST ACCOUNT:</strong> Sandbox payment; no real money was collected.</p>" : "")}
   <p><strong>Login email:</strong> {safeEmail}</p>
   <p><strong>Temporary password:</strong>
     <span style=""font-family:monospace;font-size:16px"">{safePassword}</span>

@@ -94,9 +94,6 @@ public class ClinicController : ControllerBase
     private Task<User?> CurrentAdminAsync() => _context.Users
         .FirstOrDefaultAsync(x => x.Id == UserId && x.Role == "Admin" && x.IsActive);
 
-    private static bool IsValidDuration(int months) =>
-        months == 1 || months == 3 || months == 6 || months == 12;
-
     private static string? ValidateClinic(CreateClinicDto dto)
     {
         var name = dto.ClinicName?.Trim() ?? string.Empty;
@@ -117,7 +114,9 @@ public class ClinicController : ControllerBase
     }
 
     // POST /api/clinics
-    // The paid purchase becomes active only when the Admin creates the first clinic.
+    // Create the clinic and Main Branch before the first subscription purchase.
+    // The clinic is NOT subscription-activated by this operation.
+    // Operational API access must remain blocked by the onboarding/subscription gate.
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] CreateClinicDto dto)
     {
@@ -128,86 +127,29 @@ public class ClinicController : ControllerBase
         if (validationError != null)
             return BadRequest(new { message = validationError });
 
+        if (UserId <= 0) return Unauthorized();
+
         var (postal, postalError, postalStatus) = await LookupPostalAsync(dto.PostalCode);
         if (postalError != null)
             return StatusCode(postalStatus, new { message = postalError });
 
-        if (!dto.IsActive)
-            return BadRequest(new { message = "A new clinic must be active for subscription onboarding." });
-
-        if (UserId <= 0) return Unauthorized();
-
         var name = dto.ClinicName!.Trim();
         var email = dto.Email!.Trim().ToLowerInvariant();
 
-        // One transaction ensures clinic, Admin assignment and subscription
-        // are committed together or all rolled back on failure.
         await using var transaction = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
 
         var admin = await CurrentAdminAsync();
         if (admin == null) return Unauthorized();
-
         if (admin.MustChangePassword)
-            return Conflict(new
-            {
-                message = "Change your temporary password before creating your clinic."
-            });
-
+            return Conflict(new { message = "Change your temporary password before creating your clinic." });
+        if (!admin.EmailVerified)
+            return StatusCode(403, new { message = "Verify your email OTP before creating a clinic." });
         if (admin.HospitalId.HasValue)
-            return Conflict(new { message = "This Admin already has a clinic." });
+            return Conflict(new { message = "This Admin already has a clinic.", clinicId = admin.HospitalId.Value });
 
-        // Only initial purchases can activate the first clinic.
-        // Renewal purchases are never eligible for initial onboarding.
-        var purchases = await _context.SubscriptionPurchases
-            .Where(x => x.AdminUserId == admin.Id &&
-                        x.PaymentStatus == "Paid" && x.PaidAt.HasValue &&
-                        x.IsGatewayPaymentVerified && x.GatewayVerifiedAt.HasValue &&
-                        (x.GatewayMode == "Test" || x.GatewayMode == "Live") &&
-                        x.GatewayOrderId != null && x.GatewayOrderId != "" &&
-                        x.GatewayPaymentId != null && x.GatewayPaymentId != "" &&
-                        x.AdminCreationStatus == "Created" &&
-                        x.PurchaseType == "Initial" &&
-                        x.HospitalId == null && x.ActivatedAt == null)
-            .OrderBy(x => x.PaidAt)
-            .ThenBy(x => x.Id)
-            .Take(2)
-            .ToListAsync();
-
-        if (purchases.Count == 0)
-            return Conflict(new
-            {
-                message = "No confirmed, unactivated purchase is linked to this Admin."
-            });
-
-        if (purchases.Count > 1)
-            return Conflict(new
-            {
-                message = "Multiple unactivated purchases are linked to this Admin. Contact support."
-            });
-
-        var purchase = purchases[0];
-
-        if (purchase.Amount <= 0 || !IsValidDuration(purchase.PurchasedDurationMonths))
-            return Conflict(new { message = "The purchased subscription details are invalid." });
-
-        if (!purchase.PurchasedIncludesCms)
-            return Conflict(new
-            {
-                message = "The purchased subscription does not include mandatory CMS access."
-            });
-
-        var planExists = await _context.SubscriptionPlans.AsNoTracking()
-            .AnyAsync(x => x.Id == purchase.SubscriptionPlanId);
-
-        if (!planExists)
-            return Conflict(new { message = "The purchased subscription plan no longer exists." });
-
-        // Never use current plan price or module flags here. They may have
-        // changed after checkout; the purchase snapshot is authoritative.
         var duplicate = await _context.Hospitals.AnyAsync(x =>
-            x.Name.ToLower() == name.ToLower() ||
+            (x.Name != null && x.Name.ToLower() == name.ToLower()) ||
             (x.Email != null && x.Email.ToLower() == email));
-
         if (duplicate)
             return Conflict(new { message = "Clinic name or email already exists." });
 
@@ -219,68 +161,49 @@ public class ClinicController : ControllerBase
             Phone = dto.PhoneNumber?.Trim(),
             Address = BuildAddress(dto, postal),
             City = postal!.City,
-            State = postal!.State,
-            District = postal!.District,
-            Country = postal!.Country,
+            State = postal.State,
+            District = postal.District,
+            Country = postal.Country,
             PostalCode = dto.PostalCode?.Trim(),
+            // This is the clinic's administrative status, NOT subscription access.
+            // Program.cs must still block operational APIs until activation.
             IsActive = true
         };
 
         _context.Hospitals.Add(hospital);
         await _context.SaveChangesAsync();
 
-        // The first branch is created with the clinic in the same transaction.
-        // It counts against the purchased branch limit (minimum plan limit is one).
         _context.Branches.Add(new Branch
         {
-            HospitalId = hospital.Id, Name = "Main Branch", Phone = hospital.Phone,
-            Email = hospital.Email, Address = hospital.Address, City = hospital.City,
-            District = hospital.District, State = hospital.State, Country = hospital.Country,
-            PostalCode = hospital.PostalCode, IsActive = true, CreatedAt = now
+            HospitalId = hospital.Id,
+            Name = "Main Branch",
+            Phone = hospital.Phone,
+            Email = hospital.Email,
+            Address = hospital.Address,
+            City = hospital.City,
+            District = hospital.District,
+            State = hospital.State,
+            Country = hospital.Country,
+            PostalCode = hospital.PostalCode,
+            IsActive = true,
+            CreatedAt = now
         });
 
         admin.HospitalId = hospital.Id;
-        purchase.HospitalId = hospital.Id;
-        purchase.ActivatedAt = now;
-
-        var subscription = new ClinicSubscription
-        {
-            HospitalId = hospital.Id,
-            SubscriptionPlanId = purchase.SubscriptionPlanId,
-            StartDate = now,
-            EndDate = now.AddMonths(purchase.PurchasedDurationMonths),
-            Amount = purchase.Amount,
-            IncludesCms = purchase.PurchasedIncludesCms,
-            IncludesLab = purchase.PurchasedIncludesLab,
-            IncludesPharmacy = purchase.PurchasedIncludesPharmacy,
-            Status = "Active",
-            CreatedByUserId = admin.Id,
-            CreatedAt = now
-        };
-
-        _context.ClinicSubscriptions.Add(subscription);
+        // No ClinicSubscription or SubscriptionPurchase is created or activated here.
         await _context.SaveChangesAsync();
         await transaction.CommitAsync();
 
-        return Ok(new
+        return StatusCode(201, new
         {
-            message = "Clinic and Main Branch created; verified paid subscription activated successfully.",
-            mainBranchCreated = true,
+            message = "Clinic and Main Branch created. Select and pay for a subscription to activate clinic operations.",
             id = hospital.Id,
             clinicId = hospital.Id,
             adminUserId = admin.Id,
-            purchaseId = purchase.Id,
-            subscriptionId = subscription.Id,
-            planId = subscription.SubscriptionPlanId,
-            amount = subscription.Amount,
-            currency = "INR",
-            durationMonths = purchase.PurchasedDurationMonths,
-            subscriptionStartDate = subscription.StartDate,
-            subscriptionEndDate = subscription.EndDate,
-            includesCms = subscription.IncludesCms,
-            includesLab = subscription.IncludesLab,
-            includesPharmacy = subscription.IncludesPharmacy,
-            requiresRelogin = false,
+            mainBranchCreated = true,
+            subscriptionRequired = true,
+            subscriptionActive = false,
+            onboardingStage = "SubscriptionPending",
             refreshTokenRequired = true
         });
     }
@@ -363,7 +286,7 @@ public class ClinicController : ControllerBase
         var email = dto.Email!.Trim().ToLowerInvariant();
 
         var duplicate = await _context.Hospitals.AnyAsync(x => x.Id != id &&
-            (x.Name.ToLower() == name.ToLower() ||
+            ((x.Name != null && x.Name.ToLower() == name.ToLower()) ||
              (x.Email != null && x.Email.ToLower() == email)));
         if (duplicate)
             return Conflict(new { message = "Clinic name or email already exists." });
@@ -378,6 +301,25 @@ public class ClinicController : ControllerBase
         clinic.Country = postal!.Country;
         clinic.PostalCode = dto.PostalCode?.Trim();
         clinic.IsActive = dto.IsActive;
+
+        // Keep Main Branch address in sync when it has not been customized separately.
+        var mainBranch = await _context.Branches
+            .Where(x => x.HospitalId == clinic.Id)
+            .OrderBy(x => x.Id)
+            .FirstOrDefaultAsync();
+        if (mainBranch != null && string.IsNullOrWhiteSpace(mainBranch.Address))
+        {
+            mainBranch.Address = clinic.Address;
+            mainBranch.City = clinic.City;
+            mainBranch.State = clinic.State;
+            mainBranch.District = clinic.District;
+            mainBranch.Country = clinic.Country;
+            mainBranch.PostalCode = clinic.PostalCode;
+            if (string.IsNullOrWhiteSpace(mainBranch.Phone))
+                mainBranch.Phone = clinic.Phone;
+            if (string.IsNullOrWhiteSpace(mainBranch.Email))
+                mainBranch.Email = clinic.Email;
+        }
 
         await _context.SaveChangesAsync();
         return Ok(new { message = "Clinic updated successfully.", clinicId = clinic.Id });

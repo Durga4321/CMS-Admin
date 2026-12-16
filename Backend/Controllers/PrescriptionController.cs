@@ -460,7 +460,7 @@ public class PrescriptionController
                         .Include(x => x.Patient)
                         .Include(x => x.Medicines)
                         .Include(x => x.Appointment)
-                            .ThenInclude(x => x.Doctor)
+                            .ThenInclude(x => x!.Doctor)
                         .Where(x =>
                             x.HospitalId == hospitalId)
                         .OrderByDescending(x => x.CreatedAt)
@@ -501,9 +501,10 @@ public class PrescriptionController
                     .Include(x => x.Patient)
                     .Include(x => x.Medicines)
                     .Include(x => x.Appointment)
-                        .ThenInclude(x => x.Doctor)
+                        .ThenInclude(x => x!.Doctor)
                     .Where(x =>
                         x.HospitalId == hospitalId &&
+                        x.Appointment != null &&
                         x.Appointment.DoctorId == doctorId)
                     .OrderByDescending(x => x.CreatedAt)
                     .ToListAsync();
@@ -565,7 +566,7 @@ public class PrescriptionController
 
                     .Include(x =>
                         x.Appointment)
-                    .ThenInclude(x => x.Doctor)
+                    .ThenInclude(x => x!.Doctor)
 
                     .FirstOrDefaultAsync(x =>
 
@@ -575,7 +576,7 @@ public class PrescriptionController
                         x.HospitalId ==
                         hospitalId &&
 
-                        (!doctorId.HasValue || x.Appointment.DoctorId == doctorId.Value)
+                        (!doctorId.HasValue || (x.Appointment != null && x.Appointment.DoctorId == doctorId.Value))
                     );
 
             if (prescription == null)

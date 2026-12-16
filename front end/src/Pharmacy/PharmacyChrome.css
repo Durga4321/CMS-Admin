@@ -34,7 +34,7 @@
 .pharmacy-collapse-button { display: flex; gap: 10px; align-items: center; width: 100%; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--theme-primary-soft) 70%, transparent); border-radius: 10px; background: rgba(255,255,255,.6); color: #475569; font-size: 12px; font-weight: 700; cursor: pointer; transition: background .2s, box-shadow .2s; }
 .pharmacy-collapse-button:hover { background: #fff; box-shadow: 0 2px 8px color-mix(in srgb, var(--theme-primary-glow) 40%, transparent); }
 .pharmacy-main { margin-left: 256px; transition: margin-left .28s ease; }
-.pharmacy-topbar { min-height: 82px; gap: 18px; padding: 12px 28px 12px 20px; background: #fff; border-bottom: 1px solid #e2e8f0; box-shadow: 0 2px 10px rgba(148,163,184,.04); }
+.pharmacy-topbar { min-height: 82px; gap: 18px; padding: 12px 28px 12px 20px; background: #f4f6f8; border-bottom: 1px solid #e2e8f0; box-shadow: 0 2px 10px rgba(148,163,184,.04); }
 .pharmacy-menu-button { display: grid; place-items: center; flex-shrink: 0; border-color: var(--theme-primary-soft); cursor: pointer; transition: background .2s, box-shadow .2s; }
 .pharmacy-menu-button:hover { background: var(--theme-primary-soft); box-shadow: 0 3px 10px color-mix(in srgb, var(--theme-primary) 10%, transparent); }
 .pharmacy-topbar-title { flex: 0 1 auto; min-width: 0; }

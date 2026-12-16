@@ -51,13 +51,13 @@ public class StaffService
                         x.Id,
 
                     Name =
-                        x.User.Name,
+                        x.User != null ? x.User.Name : null,
 
                     Email =
-                        x.User.Email,
+                        x.User != null ? x.User.Email : null,
 
                     Phone =
-                        x.User.MobileNumber,
+                        x.User != null ? x.User.MobileNumber : null,
 
                     Role =
                         x.Role,
@@ -297,7 +297,7 @@ public class StaffService
         // UPDATE USER
         // =================================================
 
-        staff.User.Name =
+        staff.User!.Name =
             dto.Name;
 
         staff.User.Email =
@@ -373,7 +373,7 @@ public class StaffService
 
         staff.IsActive =
             !staff.IsActive;
-        staff.User.IsActive = staff.IsActive;
+        staff.User!.IsActive = staff.IsActive;
 
         await _context
             .SaveChangesAsync();
@@ -415,7 +415,7 @@ public class StaffService
         // =================================================
 
         _context.Users
-            .Remove(staff.User);
+            .Remove(staff.User!);
 
         // =================================================
         // DELETE STAFF

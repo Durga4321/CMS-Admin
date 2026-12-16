@@ -23,7 +23,7 @@ import {
 } from "../../../utils/validation";
 import { getJsonHeaders, parseErrorMessage } from "../../../utils/branchApi";
 import { formatClinicName } from "../../../utils/clinicDisplay";
-import { clearAdminSession, refreshAdminSession } from "../../../utils/adminAuthSession";
+import { getAdminSubscriptionDestination, SUBSCRIPTION_RETURN_PATH_KEY } from "../../../utils/subscriptionFlow";
 import "./AdminClinicSetup.css";
 
 const emptyClinic = {
@@ -193,7 +193,7 @@ function AdminClinicSetup() {
   const handleSubmit = async (event) => {
     event.preventDefault();
     if (!hasAdminSession()) {
-      const message = "Sign in with the verified Admin account that completed payment before creating a clinic.";
+      const message = "Sign in with your verified Admin account before creating a clinic.";
       setError(message);
       toast.error(message);
       return;
@@ -236,20 +236,12 @@ function AdminClinicSetup() {
       sessionStorage.setItem("clinicName", nextClinicName);
       sessionStorage.setItem("assignedClinic", nextClinicName);
 
-      try {
-        await refreshAdminSession();
-      } catch (refreshError) {
-        clearAdminSession();
-        const message = refreshError.message || "Clinic created. Sign in again to continue with subscription setup.";
-        toast.error(message);
-        navigate("/login", { replace: true, state: { message } });
-        return;
-      }
-
       const message = "Clinic created successfully.";
       setSuccess(message);
       toast.success(message);
-      navigate("/plans", { replace: true });
+      sessionStorage.removeItem(SUBSCRIPTION_RETURN_PATH_KEY);
+      sessionStorage.removeItem("cmsSelectedSubscriptionPlan");
+      navigate(await getAdminSubscriptionDestination(), { replace: true });
     } catch (requestError) {
       const message = requestError.message || "Unable to create clinic.";
       setError(message);

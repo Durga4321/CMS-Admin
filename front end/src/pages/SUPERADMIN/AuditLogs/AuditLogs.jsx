@@ -486,39 +486,7 @@ function AuditLogs() {
 
     setSelectedBranchId("");
     if (!clinic) {
-      setLoadingBranches(true);
-      (async () => {
-        let options = [];
-        try {
-          options = buildBranchOptions(await fetchBranchesForHospital(""));
-        } catch {
-          // Try each clinic using the existing clinic-scoped branch lookup.
-        }
-
-        if (!options.length) {
-          const collected = [];
-          for (const item of clinics) {
-            for (const candidate of getClinicIdCandidates(item)) {
-              try {
-                collected.push(...buildBranchOptions(await fetchBranchesForHospital(candidate)));
-              } catch {
-                // Try the next clinic id shape.
-              }
-            }
-          }
-          options = mergeBranchOptions(collected);
-        }
-        return options;
-      })()
-        .then((options) => {
-          if (active) setBranches(options);
-        })
-        .catch(() => {
-          if (active) setBranches([]);
-        })
-        .finally(() => {
-          if (active) setLoadingBranches(false);
-        });
+      setBranches([]);
       return () => {
         active = false;
       };
@@ -872,7 +840,7 @@ function AuditLogs() {
           <select
             value={selectedBranchId}
             onChange={(event) => setSelectedBranchId(event.target.value)}
-            disabled={loadingBranches}
+            disabled={!selectedClinicId || loadingBranches}
           >
             <option value="">
               {!selectedClinicId

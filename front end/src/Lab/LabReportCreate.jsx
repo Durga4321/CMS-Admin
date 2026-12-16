@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { downloadBlob, parseList, requestJson } from "./labApi";
+import { formatUtcDateTimeIST } from "../utils/dateTimeFormat";
 import { getLabProfile } from "./labSession";
 import { getClinicDisplayName } from "../utils/clinicDisplay";
 import { getClinicInvoiceBranding } from "../utils/clinicBranding";
@@ -426,7 +427,7 @@ const buildFilmHtml = ({ record = {}, filmUrl = "", filmName = "", clinicName = 
   const testName = readFirst(record, ["reportName", "ReportName", "testName", "TestName"], "Scan Film");
   const patientCode = readFirst(record, ["patientId", "PatientId", "patient.id", "Patient.Id"], "-");
   const referredBy = readFirst(record, ["doctorName", "DoctorName", "referredBy", "ReferredBy", "doctor.name", "Doctor.Name"], "-");
-  const dateText = new Date().toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+    const dateText = formatUtcDateTimeIST(new Date());
   const isPdf = /\.pdf$/i.test(filmName);
 
   return `<!doctype html>
@@ -696,13 +697,7 @@ function LabReportCreate() {
       readFirst(payload, ["age", "Age", "patient.age", "Patient.Age"], ""),
       readFirst(payload, ["gender", "Gender", "patient.gender", "Patient.Gender"], ""),
     ].filter(Boolean).join(" / ") || "-";
-    const reportDate = new Date(payload.reportedAt || Date.now()).toLocaleString("en-IN", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const reportDate = formatUtcDateTimeIST(payload.reportedAt || Date.now());
     return buildPdfBlob({
       title: `${payload.reportName || selectedTestName} - ${getPatientName(payload)}`,
       lines: [
@@ -1209,7 +1204,7 @@ function LabReportCreate() {
                 <div className="lab-latest-report-row" key={readFirst(report, ["reportId", "ReportId", "id", "Id"], `${readFirst(report, ["reportName", "ReportName"], "report")}-${readFirst(report, ["reportedAt", "createdAt"], "")}`)}>
                   <div>
                     <b>{readFirst(report, ["reportName", "ReportName", "testName", "TestName"], "Lab Report")}</b>
-                    <span>{new Date(readFirst(report, ["reportedAt", "reportDate", "date", "createdAt"], new Date())).toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
+                    <span>{formatUtcDateTimeIST(readFirst(report, ["reportedAt", "reportDate", "date", "createdAt"], new Date()))}</span>
                   </div>
                   <div className="lab-row-actions">
                     <button className="lab-action-btn report" type="button" title="Preview report" onClick={() => setPreviewReport(report)}><Eye size={16} /></button>

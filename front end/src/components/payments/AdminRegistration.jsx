@@ -1,17 +1,19 @@
 import React, { useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { registerAdmin, verifyAdminRegistrationOtp, resendAdminRegistrationOtp } from '../../utils/paymentApi';
-import { unwrapPaymentData } from '../../utils/paymentAdministration.mjs';
+import { unwrapPaymentData } from '../../utils/paymentApi';
+import { getSubscriptionReturnPath } from '../../utils/subscriptionFlow';
 import './PaymentAdministration.css';
 
-export default function AdminRegistration({ standalone = false }) {
+export default function AdminRegistration({ standalone = false, returnTo }) {
+  const destination = getSubscriptionReturnPath(returnTo) || '/plans';
   const [stage, setStage] = useState('register');
   const [form, setForm] = useState({ name: '', email: '', mobileNumber: '', password: '', otp: '' });
   const [busy, setBusy] = useState(false);
-  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const lock = useRef(false);
   const change = event => setForm(current => ({ ...current, [event.target.name]: event.target.value }));
   const perform = async action => {
@@ -32,6 +34,7 @@ export default function AdminRegistration({ standalone = false }) {
       const email = form.email.trim();
       if (stage === 'register') {
         checked(await registerAdmin({ name: form.name.trim(), email, mobileNumber: form.mobileNumber.trim(), password: form.password }));
+        sessionStorage.setItem('cmsAdminRegistration', JSON.stringify({ name: form.name.trim(), email, mobileNumber: form.mobileNumber.trim() }));
         setForm(current => ({ ...current, password: '', otp: '' }));
         setStage('otp');
         setMessage('Enter the registration OTP sent to your email.');
@@ -47,14 +50,14 @@ export default function AdminRegistration({ standalone = false }) {
       <p>Create and verify an Admin account before purchasing a subscription.</p>
       {error && <p role="alert">{error}</p>}
       {message && <p role="status">{message}</p>}
-      {stage === 'verified' ? <Link to="/login" state={{ email: form.email }}>Sign in as Admin</Link> : <form onSubmit={submit}>
+      {stage === 'verified' ? <Link to="/login" state={{ email: form.email, from: destination }}>Sign in and choose your plan</Link> : <form onSubmit={submit}>
         <fieldset disabled={busy}>
           <div className="payment-api-grid">
             {stage === 'register' && <label>Admin name<input name="name" value={form.name} onChange={change} minLength={2} maxLength={150} autoComplete="name" required /></label>}
             <label>Registration email<input name="email" type="email" value={form.email} onChange={change} maxLength={200} autoComplete="email" required /></label>
             {stage === 'register' ? <>
               <label>Mobile number<input name="mobileNumber" type="tel" value={form.mobileNumber} onChange={change} pattern="[6-9][0-9]{9}" maxLength={10} autoComplete="tel-national" required /></label>
-              <label>Registration password<div className="payment-api-password-field"><input name="password" type={showPassword ? 'text' : 'password'} value={form.password} onChange={change} maxLength={100} autoComplete="new-password" required /><button type="button" className="payment-api-password-toggle" onClick={() => setShowPassword(current => !current)} aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword}>{showPassword ? <Eye size={18} /> : <EyeOff size={18} />}</button></div></label>
+              <label>Registration password<span className="payment-password-field"><input name="password" type={showPassword ? 'text' : 'password'} value={form.password} onChange={change} maxLength={100} autoComplete="new-password" required /><button className="payment-password-toggle" type="button" aria-label={showPassword ? 'Hide registration password' : 'Show registration password'} aria-pressed={showPassword} onMouseDown={event => event.preventDefault()} onClick={() => setShowPassword(current => !current)}>{showPassword ? <Eye size={18} /> : <EyeOff size={18} />}</button></span></label>
             </> : <label>Registration OTP<input name="otp" value={form.otp} onChange={change} inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="one-time-code" required /></label>}
           </div>
           <div className="payment-api-actions">
@@ -70,6 +73,7 @@ export default function AdminRegistration({ standalone = false }) {
           </div>
         </fieldset>
       </form>}
+      {stage !== 'verified' && <p>Already verified? <Link to="/login" state={{ email: form.email, from: destination }}>Sign in to choose your plan</Link>.</p>}
   </>;
   return <section className="payment-api-panel" aria-label="Admin registration">
     {standalone ? registrationForm : <details><summary>Clinic owner registration</summary>{registrationForm}</details>}

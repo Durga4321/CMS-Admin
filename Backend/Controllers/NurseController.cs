@@ -423,7 +423,7 @@ public class NurseController : ControllerBase
                 x.Patient.Name.Contains(term) ||
                 x.Patient.PatientCode.Contains(term) ||
                 x.Patient.Phone.Contains(term) ||
-                x.Doctor.Name.Contains(term));
+                (x.Doctor.Name != null && x.Doctor.Name.Contains(term)));
         }
 
         var appointments =
@@ -1109,10 +1109,10 @@ public class NurseController : ControllerBase
                 .AsNoTracking()
                 .Include(x => x.Appointment)
                     .ThenInclude(x =>
-                        x.Patient)
+                        x!.Patient)
                 .Include(x => x.Appointment)
                     .ThenInclude(x =>
-                        x.Doctor)
+                        x!.Doctor)
                 .Include(x =>
                     x.Medicines)
                 .Include(x =>
@@ -1127,6 +1127,7 @@ public class NurseController : ControllerBase
         if (IsNurse)
         {
             query = query.Where(x =>
+                x.Appointment != null &&
                 x.Appointment.BranchId ==
                 BranchId);
         }
@@ -1144,7 +1145,7 @@ public class NurseController : ControllerBase
                         x.AppointmentId,
 
                     patientId =
-                        x.Appointment.PatientId,
+                        x.Appointment!.PatientId,
 
                     patientName =
                         x.Appointment.Patient.Name,

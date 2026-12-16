@@ -19,6 +19,7 @@ import {
   getStoredHospitalId,
 } from "../../../utils/branchApi";
 import { getClinicInvoiceBranding } from "../../../utils/clinicBranding";
+import { formatUtcDateTimeIST } from "../../../utils/dateTimeFormat";
 import "./AdminUserManagement.css";
 
 const parseList = (data) => {
@@ -52,28 +53,11 @@ const getStoredBranchId = () =>
   ).trim();
 
 const formatDateTime = (value) => {
-  if (!value) return "-";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleString("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return formatUtcDateTimeIST(value, String(value || "-"));
 };
 
 const formatLastActive = (value) => {
-  if (!value) return "Never";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleString("en-IN", {
-    day: "2-digit",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return formatUtcDateTimeIST(value, "Never");
 };
 
 const getDisplayStatus = (user = {}) => {
@@ -615,7 +599,7 @@ function AdminUserManagement() {
 
         <div className="admin-users-table">
           <div className="admin-users-table-head">
-            <span className="admin-users-sno-head">S.No</span>
+            <span className="admin-users-sno-head">S.No.</span>
             <span className="admin-users-name-head">Name</span>
             <span className="admin-users-email-head">Email</span>
             <span className="admin-users-clinic-head">Clinic</span>

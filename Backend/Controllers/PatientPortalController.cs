@@ -147,12 +147,12 @@ public class PatientPortalController : ControllerBase
         return true;
     }
 
-    // All appointment writers must lock the same hospital row in MySQL
+    // All appointment writers must lock the same hospital row in a SQL Server
     // SERIALIZABLE transaction before checking the shared clinic quota.
     private async Task<bool> LockClinicForBookingAsync(int hospitalId)
     {
         var lockedId = await _context.Hospitals
-            .FromSqlInterpolated($"SELECT * FROM Hospitals WHERE Id = {hospitalId} FOR UPDATE")
+            .FromSqlInterpolated($"SELECT * FROM [Hospitals] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {hospitalId}")
             .AsNoTracking()
             .Select(x => x.Id)
             .FirstOrDefaultAsync();
@@ -609,6 +609,22 @@ public class PatientPortalController : ControllerBase
     // 4. Appointment Booking Supporting APIs
     // =====================================================
 
+    private static string? FirstNonEmptyText(params string?[] values) =>
+        values.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x))?.Trim();
+
+    private static string? FormatResolvedAddress(string? explicitAddress, params string?[] parts)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitAddress))
+            return explicitAddress.Trim();
+
+        var segments = parts
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        return segments.Length > 0 ? string.Join(", ", segments) : null;
+    }
+
     [Authorize(Roles = "Patient")]
     [HttpGet("branches")]
     public async Task<IActionResult> GetBranches()
@@ -625,17 +641,50 @@ public class PatientPortalController : ControllerBase
             return BadRequest(new { message = "Hospital is not assigned to the patient." });
         }
 
-        var branches = await _context.Branches
-            .Where(x => x.HospitalId == patient.HospitalId && x.IsActive)
+        var hospitalId = patient.HospitalId.Value;
+        var hospital = await _context.Hospitals.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == hospitalId);
+        var invoiceSettings = await _context.InvoiceSettings.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.HospitalId == hospitalId);
+
+        var branchRows = await _context.Branches.AsNoTracking()
+            .Where(x => x.HospitalId == hospitalId && x.IsActive)
             .OrderBy(x => x.Name)
-            .Select(x => new
+            .ToListAsync();
+
+        var mainBranchId = await _context.Branches.AsNoTracking()
+            .Where(x => x.HospitalId == hospitalId)
+            .OrderBy(x => x.Id)
+            .Select(x => x.Id)
+            .FirstOrDefaultAsync();
+
+        var hospitalFallbackAddress = FirstNonEmptyText(
+            FormatResolvedAddress(hospital?.Address, hospital?.City, hospital?.District, hospital?.State, hospital?.Country, hospital?.PostalCode),
+            invoiceSettings?.ClinicAddress);
+
+        var branches = branchRows.Select(x =>
+        {
+            var isMainBranch = mainBranchId.HasValue && x.Id == mainBranchId.Value;
+            var branchAddress = FormatResolvedAddress(x.Address, x.City, x.District, x.State, x.Country, x.PostalCode);
+            var resolvedAddress = branchAddress ?? (isMainBranch ? hospitalFallbackAddress : null);
+
+            return new
             {
                 branchId = x.Id,
                 branchName = x.Name,
-                x.Address,
-                x.Phone
-            })
-            .ToListAsync();
+                address = resolvedAddress,
+                phone = FirstNonEmptyText(x.Phone, isMainBranch ? invoiceSettings?.ClinicPhone : null, isMainBranch ? hospital?.Phone : null),
+                email = FirstNonEmptyText(x.Email, isMainBranch ? invoiceSettings?.ClinicEmail : null, isMainBranch ? hospital?.Email : null),
+                city = FirstNonEmptyText(x.City, isMainBranch ? hospital?.City : null),
+                district = FirstNonEmptyText(x.District, isMainBranch ? hospital?.District : null),
+                state = FirstNonEmptyText(x.State, isMainBranch ? hospital?.State : null),
+                country = FirstNonEmptyText(x.Country, isMainBranch ? hospital?.Country : null),
+                postalCode = FirstNonEmptyText(x.PostalCode, isMainBranch ? hospital?.PostalCode : null),
+                clinicName = FirstNonEmptyText(invoiceSettings?.ClinicName, hospital?.Name),
+                hospitalName = hospital?.Name,
+                clinicAddress = hospitalFallbackAddress
+            };
+        }).ToList();
 
         return Ok(branches);
     }
@@ -1075,6 +1124,40 @@ public class PatientPortalController : ControllerBase
 
         _context.Appointments.Add(appointment);
         await _context.SaveChangesAsync();
+
+        // Create the single OP billing invoice in the booking transaction so online
+        // Cashfree payment orders and invoice allocation reconcile cleanly.
+        Billing? opBill = null;
+        if (appointment.ConsultationFee > 0m)
+        {
+            opBill = new Billing
+            {
+                AppointmentId = appointment.Id,
+                PatientId = patient.Id,
+                DoctorId = dto.DoctorId,
+                HospitalId = hospitalId,
+                BranchId = dto.BranchId,
+                BillingType = "OP",
+                ConsultationCharge = appointment.ConsultationFee,
+                LabCharge = 0m,
+                MedicineCharge = 0m,
+                SubTotal = appointment.ConsultationFee,
+                Discount = 0m,
+                TaxableAmount = appointment.ConsultationFee,
+                GstPercentage = 0m,
+                GstAmount = 0m,
+                TaxType = "None",
+                TotalAmount = appointment.ConsultationFee,
+                PaymentMode = "Cashfree",
+                Status = "Pending",
+                CreatedAt = DateTime.UtcNow
+            };
+            _context.Billings.Add(opBill);
+            await _context.SaveChangesAsync();
+            opBill.InvoiceNumber = $"BILL-{opBill.Id}";
+            await _context.SaveChangesAsync();
+        }
+
         await bookingTransaction.CommitAsync();
 
         await CreateNotification(
@@ -1086,6 +1169,8 @@ public class PatientPortalController : ControllerBase
         {
             message = "Please complete the consultation fee payment to confirm your appointment.",
             appointmentId = appointment.Id,
+            billId = opBill?.Id,
+            invoiceNumber = opBill?.InvoiceNumber,
             patientId = patient.Id,
             hospitalId,
             branchId = dto.BranchId,
@@ -1601,11 +1686,11 @@ public class PatientPortalController : ControllerBase
 
         var data = await _context.Prescriptions
             .Include(x => x.Appointment)
-                .ThenInclude(a => a.Doctor)
+                .ThenInclude(a => a!.Doctor)
             .Include(x => x.Appointment)
-                .ThenInclude(a => a.Hospital)
+                .ThenInclude(a => a!.Hospital)
             .Include(x => x.Appointment)
-                .ThenInclude(a => a.Branch)
+                .ThenInclude(a => a!.Branch)
             .Include(x => x.Medicines)
             .Where(x => x.PatientId == patient.Id)
             .OrderByDescending(x => x.CreatedAt)
@@ -1613,7 +1698,7 @@ public class PatientPortalController : ControllerBase
             {
                 prescriptionId = x.Id,
 
-                hospital = x.Appointment.Hospital.Name,
+                hospital = x.Appointment!.Hospital.Name,
                 branch = x.Appointment.Branch != null
                             ? x.Appointment.Branch.Name
                             : null,
@@ -1657,11 +1742,11 @@ public class PatientPortalController : ControllerBase
 
         var prescription = await _context.Prescriptions
             .Include(x => x.Appointment)
-                .ThenInclude(a => a.Doctor)
+                .ThenInclude(a => a!.Doctor)
             .Include(x => x.Appointment)
-                .ThenInclude(a => a.Hospital)
+                .ThenInclude(a => a!.Hospital)
             .Include(x => x.Appointment)
-                .ThenInclude(a => a.Branch)
+                .ThenInclude(a => a!.Branch)
             .Include(x => x.Medicines)
             .FirstOrDefaultAsync(x =>
                 x.Id == id &&
@@ -1676,7 +1761,7 @@ public class PatientPortalController : ControllerBase
         {
             prescriptionId = prescription.Id,
 
-            hospital = prescription.Appointment.Hospital.Name,
+            hospital = prescription.Appointment!.Hospital.Name,
 
             branch = prescription.Appointment.Branch != null
                         ? prescription.Appointment.Branch.Name

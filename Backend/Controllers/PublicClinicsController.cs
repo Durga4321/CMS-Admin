@@ -38,7 +38,8 @@ public class PublicClinicsController : ControllerBase
             var keyword = search.Trim();
 
             query = query.Where(x =>
-                x.Name.Contains(keyword) ||
+                (x.Name != null &&
+                 x.Name.Contains(keyword)) ||
                 (x.City != null &&
                  x.City.Contains(keyword)) ||
                 (x.District != null &&

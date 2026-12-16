@@ -67,6 +67,7 @@ public class PharmacyPrescriptionsController : ControllerBase
             .AsNoTracking()
             .Where(p =>
                 p.HospitalId == hospitalId &&
+                p.Appointment != null &&
                 p.Appointment.BranchId == branchId &&
                 p.Status != null && p.Status.Trim().ToLower() == "completed" &&
                 !_context.PharmacyDispenses.Any(d =>
@@ -82,7 +83,7 @@ public class PharmacyPrescriptionsController : ControllerBase
                 patientName = p.Patient != null
                     ? p.Patient.Name
                     : "",
-                doctorId = p.Appointment.DoctorId,
+                doctorId = p.Appointment!.DoctorId,
                 doctorName = p.Appointment.Doctor != null
                     ? p.Appointment.Doctor.Name
                     : null,
@@ -121,6 +122,7 @@ public class PharmacyPrescriptionsController : ControllerBase
 
         var scoped = _context.Prescriptions.AsNoTracking()
             .Where(p => p.HospitalId == hospitalId &&
+                        p.Appointment != null &&
                         p.Appointment.BranchId == branchId);
 
         int totalPrescriptions = await scoped.CountAsync();
@@ -168,10 +170,11 @@ public class PharmacyPrescriptionsController : ControllerBase
             .Include(p => p.Patient)
             .Include(p => p.Medicines)
             .Include(p => p.Appointment)
-                .ThenInclude(a => a.Doctor)
+                .ThenInclude(a => a!.Doctor)
             .FirstOrDefaultAsync(p =>
                 p.Id == id &&
                 p.HospitalId == hospitalId &&
+                p.Appointment != null &&
                 p.Appointment.BranchId == branchId);
 
         if (prescription == null)
@@ -234,7 +237,7 @@ public class PharmacyPrescriptionsController : ControllerBase
             prescription.AppointmentId,
             prescription.PatientId,
             patientName = prescription.Patient?.Name,
-            doctorId = prescription.Appointment.DoctorId,
+            doctorId = prescription.Appointment!.DoctorId,
             doctorName = prescription.Appointment.Doctor?.Name,
             prescription.Diagnosis,
             prescription.Instructions,
@@ -293,6 +296,7 @@ public class PharmacyPrescriptionsController : ControllerBase
         decimal totalAmount = savedItems.Sum(i => i.lineTotal);
         var prescribedItems = await _context.Prescriptions.AsNoTracking()
             .Where(p => p.Id == id && p.HospitalId == hospitalId &&
+                        p.Appointment != null &&
                         p.Appointment.BranchId == branchId)
             .SelectMany(p => p.Medicines)
             .Select(i => new { i.Id, i.MedicineId, i.PrescribedQuantity })
@@ -362,6 +366,7 @@ public class PharmacyPrescriptionsController : ControllerBase
                 .FirstOrDefaultAsync(p =>
                     p.Id == id &&
                     p.HospitalId == hospitalId &&
+                    p.Appointment != null &&
                     p.Appointment.BranchId == branchId);
 
             if (prescription == null)
@@ -657,7 +662,7 @@ public class PharmacyPrescriptionsController : ControllerBase
                 .AsNoTracking()
                 .Include(p => p.Medicines)
                 .FirstOrDefaultAsync(p => p.Id == id && p.HospitalId == hospitalId &&
-                    p.Appointment.BranchId == branchId && p.Status != null &&
+                    p.Appointment != null && p.Appointment.BranchId == branchId && p.Status != null &&
                     p.Status.Trim().ToLower() == "completed");
             if (prescription == null)
                 return NotFound(new { message = "Completed prescription not found for this branch." });

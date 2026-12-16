@@ -6,7 +6,9 @@ using MailKit;
 using MailKit.Net.Smtp;
 using MailKit.Security;
 using MimeKit;
+using AuthDemo.Services;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Helpers;
@@ -15,11 +17,13 @@ public class EmailHelper
 {
     private readonly IConfiguration _config;
     private readonly ILogger<EmailHelper>? _logger;
+    private readonly IHostEnvironment? _environment;
 
-    public EmailHelper(IConfiguration config, ILogger<EmailHelper>? logger = null)
+    public EmailHelper(IConfiguration config, ILogger<EmailHelper>? logger = null, IHostEnvironment? environment = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _logger = logger;
+        _environment = environment;
     }
 
     public async Task SendEmail(string toEmail, string otp)
@@ -102,7 +106,7 @@ public class EmailHelper
         string toEmail,
         string patientName,
         string hospitalName,
-        string DoctorName,
+        string? DoctorName,
         string tokenNumber,
         DateTime appointmentDate,
         TimeSpan appointmentTime)
@@ -123,6 +127,81 @@ public class EmailHelper
             <p>Thank you,<br/>{safeHospital}</p>";
 
         await SendHtmlAsync(toEmail, "Appointment Booked Successfully", body);
+    }
+
+    // Transport only: the caller must load the committed Test or Live payment and
+    // verify merchant, ledger, recipient and notification deduplication first.
+    // Never call from inside the financial transaction or from a raw webhook.
+    public async Task SendVerifiedAppointmentPaymentConfirmationAsync(
+        string toEmail,
+        string patientName,
+        string hospitalName,
+        string? doctorName,
+        string tokenNumber,
+        DateTime appointmentDate,
+        TimeSpan appointmentTime,
+        int appointmentId,
+        long appointmentPaymentId,
+        decimal amount,
+        string currency,
+        string mode,
+        bool gatewayPaymentVerified,
+        bool allocationCompleted)
+    {
+        if (mode is not ("Test" or "Live") || !gatewayPaymentVerified || !allocationCompleted)
+            throw new InvalidOperationException("A verified and allocated Cashfree payment is required.");
+
+        // This transport helper cannot verify the actual database connection.
+        // The caller must enforce database isolation against the committed ledger.
+        if (!PaymentModePolicy.IsFinancialEnvironmentConfigured(_config, mode, _environment))
+            throw new InvalidOperationException("Payment email mode does not match the deployment isolation configuration.");
+
+        var isSandbox = mode == "Test";
+        if (isSandbox)
+        {
+            // Do not redirect patient information to another mailbox.
+            // Only synthetic test patients using the configured SMTP account are eligible.
+            var testRecipient = FirstNonEmpty("EmailSettings:Email", "Smtp:Username");
+            if (string.IsNullOrWhiteSpace(testRecipient) ||
+                !string.Equals(toEmail?.Trim(), testRecipient, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Sandbox payment emails are restricted to the configured SMTP test account.");
+        }
+
+        if (appointmentId <= 0 || appointmentPaymentId <= 0 || amount <= 0m ||
+            decimal.Round(amount, 2) != amount || currency != "INR")
+            throw new ArgumentException("Invalid appointment payment details.");
+
+        if (appointmentTime < TimeSpan.Zero || appointmentTime >= TimeSpan.FromDays(1))
+            throw new ArgumentOutOfRangeException(nameof(appointmentTime));
+
+        var safeHospital = WebUtility.HtmlEncode(hospitalName);
+        var safeDoctor = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(doctorName)
+            ? "Not specified" : doctorName);
+        var date = appointmentDate.ToString("dd MMM yyyy", CultureInfo.InvariantCulture);
+        var time = appointmentTime.ToString(@"hh\:mm", CultureInfo.InvariantCulture);
+        var formattedAmount = amount.ToString("0.00", CultureInfo.InvariantCulture);
+        var heading = isSandbox ? "TEST - Appointment Payment Confirmation" : "Appointment Payment Confirmation";
+        var confirmation = isSandbox
+            ? "Sandbox payment verified and recorded in the test system. No real money was transferred."
+            : "Your Cashfree payment has been verified and recorded.";
+        var amountLabel = isSandbox ? "Simulated payment amount" : "Amount received";
+
+        var body = $@"
+            <h2>{heading}</h2>
+            <p>Dear {WebUtility.HtmlEncode(patientName)},</p>
+            <p>{confirmation}</p>
+            <p><strong>Hospital:</strong> {safeHospital}</p>
+            <p><strong>Appointment ID:</strong> {appointmentId}</p>
+            <p><strong>Payment reference:</strong> {appointmentPaymentId}</p>
+            <p><strong>{amountLabel}:</strong> INR {formattedAmount}</p>
+            <p><strong>Token Number:</strong> {WebUtility.HtmlEncode(tokenNumber)}</p>
+            <p><strong>Doctor:</strong> {safeDoctor}</p>
+            <p><strong>Date:</strong> {date}</p>
+            <p><strong>Time:</strong> {time}</p>
+            <p>Please check your appointment status in the patient portal.</p>
+            <p>Thank you,<br/>{safeHospital}</p>";
+
+        await SendHtmlAsync(toEmail!, isSandbox ? "TEST - Appointment Payment Received" : "Appointment Payment Received", body);
     }
 
     private string? FirstNonEmpty(params string[] keys)

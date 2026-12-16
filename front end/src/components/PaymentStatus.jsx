@@ -1,54 +1,35 @@
 import React from "react";
+import { formatUtcDateTimeIST } from "../utils/dateTimeFormat";
 
 export const formatPaidDateTime = (value) => {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
+  return formatUtcDateTimeIST(value, "");
+};
 
-  const months = [
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sept",
-    "Oct",
-    "Nov",
-    "Dec",
-  ];
-  const day = String(date.getDate()).padStart(2, "0");
-  const month = months[date.getMonth()];
-  const year = date.getFullYear();
+export const formatPaymentStatusLabel = (status = "Paid") => {
+  const normalizedStatus = String(status || "Paid").trim();
+  const compactKey = normalizedStatus.toLowerCase().replace(/[\s_-]+/g, "");
 
-  let hours = date.getHours();
-  const minutes = String(date.getMinutes()).padStart(2, "0");
-  const ampm = hours >= 12 ? "PM" : "AM";
-  hours = hours % 12;
-  hours = hours ? hours : 12;
-  const formattedHours = String(hours).padStart(2, "0");
-
-  return `${day} ${month} ${year}, ${formattedHours}:${minutes} ${ampm}`;
+  if (["partiallypaid", "partial", "partialpaid"].includes(compactKey)) return "PARTIALLY PAID";
+  if (["paid", "completed", "success", "succeeded", "captured"].includes(compactKey)) return "PAID";
+  if (["pending", "awaitingpayment", "created", "initiated", "draft", "unpaid"].includes(compactKey)) return "PENDING";
+  if (["cancelled", "canceled"].includes(compactKey)) return "CANCELLED";
+  if (["void", "voided"].includes(compactKey)) return "VOIDED";
+  if (["failed", "expired"].includes(compactKey)) return compactKey.toUpperCase();
+  return normalizedStatus.toUpperCase();
 };
 
 export const PaymentStatusBadge = ({ status = "Paid", className = "" }) => {
-  const normalizedStatus = String(status || "Paid").trim();
-  const key = normalizedStatus.toLowerCase();
+  const displayLabel = formatPaymentStatusLabel(status);
+  const compactKey = displayLabel.toLowerCase().replace(/[\s_-]+/g, "");
 
-  let statusClass = "rc-status-badge-paid";
-  let displayLabel = "PAID";
+  let statusClass = "rc-status-badge-pending";
 
-  if (key === "pending") {
-    statusClass = "rc-status-badge-pending";
-    displayLabel = "PENDING";
-  } else if (key === "partial") {
+  if (compactKey === "paid") {
+    statusClass = "rc-status-badge-paid";
+  } else if (compactKey === "partiallypaid") {
     statusClass = "rc-status-badge-partial";
-    displayLabel = "PARTIAL";
-  } else if (key === "cancelled" || key === "canceled") {
+  } else if (["cancelled", "voided", "failed", "expired"].includes(compactKey)) {
     statusClass = "rc-status-badge-cancelled";
-    displayLabel = "CANCELLED";
   }
 
   return (

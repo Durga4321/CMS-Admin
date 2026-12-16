@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { RefreshCw, ShieldCheck, UserPlus } from "lucide-react";
-import "./RegisterDoctor.css";
+import "./Doctors.css";
 import { apiUrl } from "../../config/api";
 import PasswordField from "../../components/PasswordField";
 import { useToast } from "../../components/ToastProvider";

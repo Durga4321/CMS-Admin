@@ -63,7 +63,7 @@ public class ReceptionistController
             Guid.NewGuid()
                 .ToString("N")[..6];
 
-        if (!dto.Email.EndsWith("@gmail.com"))
+        if (string.IsNullOrEmpty(dto.Email) || !dto.Email.EndsWith("@gmail.com"))
         {
             return BadRequest(new
             {
@@ -71,7 +71,8 @@ public class ReceptionistController
             });
         }
 
-        if (dto.Phone.Length != 10 ||
+        if (string.IsNullOrEmpty(dto.Phone) ||
+            dto.Phone.Length != 10 ||
             !dto.Phone.All(char.IsDigit) ||
             !"6789".Contains(dto.Phone[0]))
         {

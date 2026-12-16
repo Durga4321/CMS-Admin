@@ -9,12 +9,12 @@ public class CreateClinicDto
     [Required]
     [RegularExpression(@"^[a-zA-Z0-9._%+-]+@gmail\.com$",
     ErrorMessage = "Only Gmail addresses are allowed")]
-    public string Email { get; set; }
+    public string Email { get; set; } = null!;
 
     [Required]
     [RegularExpression(@"^[6-9]\d{9}$",
      ErrorMessage = "Enter valid 10 digit mobile number")]
-    public string PhoneNumber { get; set; }
+    public string PhoneNumber { get; set; } = null!;
     public string? Address { get; set; }
     public string? Location { get; set; }
 

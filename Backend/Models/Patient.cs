@@ -9,23 +9,23 @@ public class Patient
     // =====================================================
 
     public string PatientCode
-    { get; set; }
+    { get; set; } = null!;
 
     // =====================================================
     // BASIC DETAILS
     // =====================================================
 
     public string Name
-    { get; set; }
+    { get; set; } = null!;
 
     public string Phone
-    { get; set; }
+    { get; set; } = null!;
 
     public int Age
     { get; set; }
 
     public string Gender
-    { get; set; }
+    { get; set; } = null!;
 
     public string? Email
     { get; set; }

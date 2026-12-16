@@ -2,7 +2,7 @@ import { apiUrl } from "../config/api";
 
 const LAB_MASTER_CACHE_KEY = "labMasterTestsCache";
 const LAB_MASTER_IMPORTED_FILE_KEY = "labMasterImportedFileRows";
-const LAB_MASTER_TIMEOUT_MS = 5000;
+const LAB_MASTER_TIMEOUT_MS = 15000;
 
 export const parseLabMasterList = (data) => {
   if (Array.isArray(data)) return data;
@@ -66,12 +66,31 @@ const readToken = () => {
             "nurseToken",
             "authToken",
           ];
-  return keys.map((key) => localStorage.getItem(key)).find(Boolean) || "";
+  for (const key of keys) {
+    const token = sessionStorage.getItem(key) || localStorage.getItem(key);
+    if (token) return token;
+  }
+  return "";
 };
 
 const readTokenCandidates = () => {
-  const pathToken = readToken();
-  return pathToken ? [pathToken] : [""];
+  const path = String(window.location?.pathname || "").toLowerCase();
+  const keys = path.startsWith("/doctor")
+    ? ["doctorToken", "token"]
+    : path.startsWith("/reception")
+      ? ["receptionistToken", "receptionToken", "token"]
+      : path.startsWith("/lab")
+        ? ["labToken", "token"]
+        : [];
+  const tokens = Array.from(
+    new Set(
+      [
+        readToken(),
+        ...keys.flatMap((key) => [sessionStorage.getItem(key), localStorage.getItem(key)]),
+      ].filter(Boolean)
+    )
+  );
+  return tokens.length ? tokens : [""];
 };
 
 export const normalizeLabTest = (item = {}) => {
@@ -200,30 +219,36 @@ export const fetchLabMasterTests = async () => {
     includeAll: "true",
     all: "true",
   }).toString();
+  const endpoints = [`Lab/master?${query}`, `Lab/master/names`];
 
-  for (const token of readTokenCandidates()) {
-    const headers = { "ngrok-skip-browser-warning": "true" };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), LAB_MASTER_TIMEOUT_MS);
+  for (const endpoint of endpoints) {
+    for (const token of readTokenCandidates()) {
+      const headers = { "ngrok-skip-browser-warning": "true" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), LAB_MASTER_TIMEOUT_MS);
 
-    try {
-      const response = await fetch(apiUrl(`Lab/master?${query}`), { headers, signal: controller.signal });
-      const data = await response.json().catch(() => []);
-      if (!response.ok) {
-        lastError = new Error(data?.message || data?.title || `Unable to load lab test master (${response.status}).`);
-        if ((response.status === 401 || response.status === 403) && cached.length) return cached;
-        break;
+      try {
+        const response = await fetch(apiUrl(endpoint), { headers, signal: controller.signal });
+        const data = await response.json().catch(() => []);
+        if (!response.ok) {
+          lastError = new Error(data?.message || data?.title || `Unable to load lab test master (${response.status}).`);
+          if (response.status === 401 || response.status === 403) {
+            if (cached.length) return cached;
+            continue;
+          }
+          break;
+        }
+        const tests = normalizeLabTests([...parseLabMasterList(data), ...cached]);
+        if (tests.length) {
+          cacheLabMasterTests(tests);
+          return tests;
+        }
+      } catch (error) {
+        lastError = error;
+      } finally {
+        window.clearTimeout(timeoutId);
       }
-      const tests = normalizeLabTests([...parseLabMasterList(data), ...cached]);
-      if (tests.length) {
-        cacheLabMasterTests(tests);
-        return tests;
-      }
-    } catch (error) {
-      lastError = error;
-    } finally {
-      window.clearTimeout(timeoutId);
     }
   }
 

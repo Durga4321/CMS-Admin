@@ -1,5 +1,27 @@
 /* DOCTORS PAGE - DASHBOARD THEME WITH ECG HEART RATE EFFECT */
 
+.register-doctor-page { padding: 24px; color: var(--text-primary, #153c42); }
+.register-doctor-topbar { display: flex; justify-content: flex-end; margin-bottom: 16px; }
+.register-doctor-header { display: flex; align-items: center; gap: 16px; margin-bottom: 24px; }
+.register-doctor-header h2 { margin: 0 0 8px; }
+.register-doctor-header p { margin: 0; }
+.register-doctor-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); gap: 24px; }
+.register-doctor-panel, .register-doctor-summary { padding: 24px; border: 1px solid var(--border-color, #dce8e8); border-radius: 16px; background: var(--bg-card, #fff); }
+.register-doctor-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.register-doctor-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.register-doctor-field-full, .register-doctor-actions, .register-doctor-error, .register-doctor-success { grid-column: 1 / -1; }
+.register-doctor-field input, .register-doctor-field select { width: 100%; min-height: 44px; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--border-color, #cbdada); border-radius: 8px; background: var(--bg-card, #fff); color: inherit; font: inherit; }
+.register-doctor-field .is-invalid { border-color: #b42318; }
+.register-doctor-field-error, .register-doctor-error { color: #b42318; }
+.register-doctor-success { color: #08785a; }
+.register-doctor-refresh, .register-doctor-submit { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 10px 16px; border: 1px solid var(--primary, #087f83); border-radius: 8px; background: var(--primary, #087f83); color: #fff; font: inherit; cursor: pointer; }
+.register-doctor-page button:disabled { opacity: .6; cursor: not-allowed; }
+.register-doctor-summary-list > div { display: flex; flex-direction: column; gap: 6px; margin-top: 16px; overflow-wrap: anywhere; }
+@media (max-width: 768px) {
+  .register-doctor-page { padding: 16px; }
+  .register-doctor-layout, .register-doctor-form { grid-template-columns: minmax(0, 1fr); }
+}
+
 .doctors-page {
   position: relative;
   min-height: calc(100vh - 82px);

@@ -718,40 +718,6 @@
   background: #94a3b8;
 }
 
-/* Keep the add-staff form horizontally scrollable when its fields exceed the modal. */
-.receptionists-modal:not(.receptionists-view-modal) .receptionists-form {
-  min-width: 0;
-  overflow-x: hidden !important;
-  overflow-y: auto !important;
-  scrollbar-width: auto !important;
-  -ms-overflow-style: auto !important;
-  scrollbar-color: #8fcac8 #e7f3f3 !important;
-}
-
-.receptionists-modal:not(.receptionists-view-modal) .receptionists-form > * {
-  min-width: 0;
-  max-width: 100%;
-  box-sizing: border-box;
-}
-
-html body .receptionists-modal:not(.receptionists-view-modal) .receptionists-form::-webkit-scrollbar {
-  display: block !important;
-  width: 10px !important;
-  height: 0 !important;
-}
-
-html body .receptionists-modal:not(.receptionists-view-modal) .receptionists-form::-webkit-scrollbar-track {
-  display: block !important;
-  background: #e7f3f3 !important;
-}
-
-html body .receptionists-modal:not(.receptionists-view-modal) .receptionists-form::-webkit-scrollbar-thumb {
-  display: block !important;
-  background: #8fcac8 !important;
-  border: 2px solid #e7f3f3 !important;
-  border-radius: 999px;
-}
-
 /* Image Upload & Avatar Circle */
 .receptionists-image-upload {
   display: flex;

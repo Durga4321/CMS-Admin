@@ -83,14 +83,16 @@ public class DoctorController : ControllerBase
         var hospitalId = GetHospitalId();
         var today = DateTime.Today;
 
-        var appointments = await _context.Appointments
+        var appointments = (await _context.Appointments
+            .AsNoTracking()
             .Include(x => x.Patient)
             .Where(x =>
                 x.DoctorId == doctorId &&
                 x.HospitalId == hospitalId &&
                 x.Date.Date == today)
+            .ToListAsync())
             .OrderBy(x => x.StartTime)
-            .ToListAsync();
+            .ToList();
 
         var totalAppointments = appointments.Count;
 
@@ -229,11 +231,11 @@ public class DoctorController : ControllerBase
                         db.DoctorId == x.Id &&
                         db.HospitalId == x.HospitalId &&
                         db.IsActive)
-                    .OrderBy(db => db.Branch.Name)
+                    .OrderBy(db => db.Branch!.Name)
                     .Select(db => new
                     {
                         branchId = db.BranchId,
-                        branchName = db.Branch.Name
+                        branchName = db.Branch!.Name
                     })
                     .ToList(),
 
@@ -301,11 +303,11 @@ public class DoctorController : ControllerBase
                         db.DoctorId == x.Id &&
                         db.HospitalId == x.HospitalId &&
                         db.IsActive)
-                    .OrderBy(db => db.Branch.Name)
+                    .OrderBy(db => db.Branch!.Name)
                     .Select(db => new
                     {
                         branchId = db.BranchId,
-                        branchName = db.Branch.Name
+                        branchName = db.Branch!.Name
                     })
                     .ToList(),
 
@@ -1041,20 +1043,22 @@ public class DoctorController : ControllerBase
             .Where(db =>
                 db.BranchId == branchId &&
                 db.IsActive &&
+                db.Doctor != null &&
                 db.Doctor.IsActive);
 
         if (!User.IsInRole("SuperAdmin"))
         {
             branchQuery = branchQuery.Where(db =>
                 db.HospitalId == hospitalId &&
+                db.Doctor != null &&
                 db.Doctor.HospitalId == hospitalId);
         }
 
         var doctors = await branchQuery
-            .OrderBy(db => db.Doctor.Name)
+            .OrderBy(db => db.Doctor!.Name)
             .Select(db => new
             {
-                id = db.Doctor.Id,
+                id = db.Doctor!.Id,
                 name = db.Doctor.Name,
                 specialization = db.Doctor.Specialization,
                 qualification = db.Doctor.Qualification,
@@ -1068,7 +1072,7 @@ public class DoctorController : ControllerBase
 
                 // The branch requested by the caller.
                 branchId = db.BranchId,
-                branchName = db.Branch.Name,
+                branchName = db.Branch!.Name,
 
                 branchIds = _context.DoctorBranches
                     .Where(x =>
@@ -1084,11 +1088,11 @@ public class DoctorController : ControllerBase
                         x.DoctorId == db.DoctorId &&
                         x.HospitalId == db.Doctor.HospitalId &&
                         x.IsActive)
-                    .OrderBy(x => x.Branch.Name)
+                    .OrderBy(x => x.Branch!.Name)
                     .Select(x => new
                     {
                         branchId = x.BranchId,
-                        branchName = x.Branch.Name
+                        branchName = x.Branch!.Name
                     })
                     .ToList(),
 
@@ -1115,7 +1119,7 @@ public class DoctorController : ControllerBase
         if (ids.Count == 0)
             return BadRequest(new { message = "At least one valid branch must be selected" });
 
-        var validCount = await _context.Branches.CountAsync(x => ids.Contains((int)x.Id) && x.HospitalId == hospitalId && x.IsActive);
+        var validCount = await _context.Branches.CountAsync(x => x.Id.HasValue && ids.Contains(x.Id.Value) && x.HospitalId == hospitalId && x.IsActive);
         if (validCount != ids.Count) return BadRequest(new { message = "One or more branches are invalid" });
         var old = await _context.DoctorBranches.Where(x => x.DoctorId == doctorId).ToListAsync();
         _context.DoctorBranches.RemoveRange(old);
@@ -1133,7 +1137,7 @@ public class DoctorController : ControllerBase
         if (!int.TryParse(hospitalClaim, out var hospitalId)) return Unauthorized();
         var data = await _context.DoctorBranches.AsNoTracking().Include(x => x.Branch)
             .Where(x => x.DoctorId == doctorId && x.HospitalId == hospitalId && x.IsActive)
-            .Select(x => new { x.BranchId, branchName = x.Branch.Name }).ToListAsync();
+            .Select(x => new { x.BranchId, branchName = x.Branch!.Name }).ToListAsync();
         return Ok(data);
     }
 

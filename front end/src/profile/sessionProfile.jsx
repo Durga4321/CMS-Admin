@@ -1,5 +1,5 @@
 import { recordAuditLog } from "../pages/SUPERADMIN/superAdminApi";
-import { API_ENDPOINTS, apiUrl } from "../config/api";
+import { apiUrl } from "../config/api";
 
 const getSessionValue = (key) =>
   sessionStorage.getItem(key) || localStorage.getItem(key) || "";
@@ -7,6 +7,12 @@ const getSessionValue = (key) =>
 export const clearAllSessions = () => {
   [
     "token",
+    "superAdminToken",
+    "superAdminName",
+    "superAdminEmail",
+    "superAdminRole",
+    "pharmacyToken",
+    "receptionToken",
     "adminToken",
     "doctorToken",
     "receptionistToken",
@@ -15,6 +21,9 @@ export const clearAllSessions = () => {
     "pharmacistToken",
     "adminEmail",
     "adminName",
+    "adminMobileNumber",
+    "cmsAdminRegistration",
+    "cmsSubscriptionReturnPath",
     "doctorEmail",
     "receptionistEmail",
     "nurseEmail",
@@ -77,6 +86,12 @@ export const logoutAndClearSessions = async (roleType = "admin") => {
       "User"
   ).trim();
   const ipAddress = String(getSessionValue("loginIpAddress") || "").trim();
+  const normalizedAuditRole = String(role || roleType || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+  const canPostRemoteAudit =
+    normalizedAuditRole === "admin" || normalizedAuditRole === "superadmin";
   const payload = {
       userName: name,
       action: `${name} logged out`,
@@ -86,19 +101,15 @@ export const logoutAndClearSessions = async (roleType = "admin") => {
       timestamp: new Date().toISOString(),
   };
 
-  const token = getSessionValue("adminToken") || getSessionValue("superAdminToken") || getSessionValue("doctorToken") || getSessionValue("receptionistToken") || getSessionValue("nurseToken") || getSessionValue("labToken") || getSessionValue("pharmacistToken") || getSessionValue("patientToken") || getSessionValue("token");
-  if (token) {
-    await fetch(apiUrl(API_ENDPOINTS.auth.logout), {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "ngrok-skip-browser-warning": "true" },
-      credentials: "include",
-    }).catch(() => {});
+  try {
+    // Start both requests while the current session is still available.
+    await Promise.allSettled([
+      canPostRemoteAudit ? Promise.resolve().then(() => recordAuditLog(payload)) : Promise.resolve(),
+      Promise.resolve().then(() => fetch(apiUrl("Auth/logout"), { method: "POST" })),
+    ]);
+  } finally {
+    clearAllSessions();
   }
-
-  clearAllSessions();
-  window.setTimeout(() => {
-    recordAuditLog(payload).catch(() => {});
-  }, 0);
 };
 
 const decodeJwtPayload = (token) => {

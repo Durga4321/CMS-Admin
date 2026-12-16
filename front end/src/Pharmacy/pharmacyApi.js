@@ -183,8 +183,8 @@ async function requestBackend(
         ? { body: JSON.stringify(body) }
         : {}),
       signal: signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(15000)])
-        : AbortSignal.timeout(15000)
+        ? AbortSignal.any([signal, AbortSignal.timeout(30000)])
+        : AbortSignal.timeout(30000)
     });
   } catch (error) {
     if (error?.name === "AbortError") {

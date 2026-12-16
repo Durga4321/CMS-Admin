@@ -1,4 +1,3 @@
-
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -115,16 +114,29 @@ public class SubscriptionPurchase : IValidatableObject
     [MaxLength(150)]
     public string? GatewayPaymentId { get; set; }
 
-    // Credential used to create this CMS Razorpay order.
-    // Nullable for purchases created before credential-version tracking.
+    // Legacy credential reference retained until dependent code and schema are migrated.
     public int? RazorpayCredentialId { get; set; }
 
+    // Original CMS owner credential version, persisted before the gateway call.
+    public int? CashfreeCredentialId { get; set; }
+
+    // Cashfree-generated order identifier; GatewayOrderId is our stable order ID.
+    [MaxLength(150)]
+    public string? CfOrderId { get; set; }
+
+    [MaxLength(2048)]
+    public string? PaymentSessionId { get; set; }
+
+    // Persist once before creating the order; reuse on uncertain retries.
+    public Guid? PaymentIdempotencyKey { get; set; }
+
+
     // ============================================
-    // PAYMENTS - PHASE 4C RAZORPAY VERIFICATION
+    // PAYMENTS - GATEWAY VERIFICATION
     // ============================================
 
     // Test or Live mode used when the original
-    // Razorpay order was created.
+    // gateway order was created.
     //
     // Must be set by the backend during order creation.
     // Do not change it when merchant settings change.
@@ -132,7 +144,7 @@ public class SubscriptionPurchase : IValidatableObject
     public string? GatewayMode { get; set; }
 
     // Set to true only after the backend independently
-    // verifies the captured Razorpay payment.
+    // verifies the successful gateway payment.
     //
     // Never set this directly from frontend input.
     public bool IsGatewayPaymentVerified { get; set; } = false;
@@ -178,6 +190,87 @@ public class SubscriptionPurchase : IValidatableObject
     public DateTime? PaidAt { get; set; }
 
     public DateTime? ActivatedAt { get; set; }
+
+    // Derived evidence only: no new database columns. These properties do not
+    // replace server-side merchant, database isolation or refund/dispute checks.
+    [NotMapped]
+    public bool HasPinnedCashfreeOrder =>
+        CashfreeCredentialId is > 0 && !RazorpayCredentialId.HasValue &&
+        PaymentIdempotencyKey.HasValue && PaymentIdempotencyKey.Value != Guid.Empty &&
+        GatewayMode is ("Test" or "Live") &&
+        !string.IsNullOrWhiteSpace(GatewayOrderId) &&
+        Amount > 0m && decimal.Round(Amount, 2) == Amount;
+
+    [NotMapped]
+    public bool HasVerifiedCashfreePayment => HasPinnedCashfreeOrder &&
+        PaymentStatus == "Paid" && PaidAt.HasValue &&
+        IsGatewayPaymentVerified && GatewayVerifiedAt.HasValue &&
+        !string.IsNullOrWhiteSpace(CfOrderId) &&
+        !string.IsNullOrWhiteSpace(GatewayPaymentId);
+
+    [NotMapped]
+    public bool HasVerifiedTestPayment => GatewayMode == "Test" && HasVerifiedCashfreePayment;
+
+    [NotMapped]
+    public bool HasVerifiedLivePayment => GatewayMode == "Live" && HasVerifiedCashfreePayment;
+
+    [NotMapped]
+    public bool HasConfirmedCashfreeActivation => HasVerifiedCashfreePayment &&
+        ActivatedAt.HasValue && AdminCreationStatus == "Created" &&
+        AdminUserId is > 0 && HospitalId is > 0 && SubscriptionPlanId > 0 &&
+        PurchasedIncludesCms && PurchasedDurationMonths is (1 or 3 or 6 or 12) &&
+        PurchasedMaxBranches is >= 1 and <= 10000 &&
+        PurchasedDailyAppointmentLimit is >= 1 and <= 1000000;
+
+    [NotMapped]
+    public bool HasConfirmedTestActivation => GatewayMode == "Test" && HasConfirmedCashfreeActivation;
+
+    [NotMapped]
+    public bool HasConfirmedLiveActivation => GatewayMode == "Live" && HasConfirmedCashfreeActivation;
+
+    // ============================================
+    // DERIVED PURCHASE LIFECYCLE (NO SCHEMA CHANGE)
+    // ============================================
+
+    // An unresolved purchase must be reviewed before another checkout is
+    // created. Failed or unknown statuses are not proof of gateway closure.
+    [NotMapped]
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool RequiresCheckoutResolution => !ActivatedAt.HasValue;
+
+    // A display hint only. The payment endpoint must reconcile the original
+    // Cashfree order before allowing payment to resume or be retried.
+    [NotMapped]
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CanRequestPaymentResume => RequiresCheckoutResolution &&
+        (PaymentStatus == "Pending" || PaymentStatus == "Failed") &&
+        Amount > 0m && !IsGatewayPaymentVerified && !PaidAt.HasValue &&
+        string.IsNullOrWhiteSpace(GatewayPaymentId);
+
+    // Local evidence only; activation still requires server-side checks
+    // for merchant mode, refunds, disputes and clinic entitlement eligibility.
+    [NotMapped]
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string PurchaseLifecycleStatus => ActivatedAt.HasValue ? "Activated" :
+        HasVerifiedCashfreePayment ? "AwaitingActivation" :
+        PaymentStatus == "Paid" || IsGatewayPaymentVerified || PaidAt.HasValue ||
+            !string.IsNullOrWhiteSpace(GatewayPaymentId) ? "PaymentReviewRequired" :
+        Amount <= 0m ? "AuthorizationRequired" :
+        PaymentStatus == "Pending" ? "PendingPayment" :
+        PaymentStatus == "Failed" ? "PaymentFailed" : "ReviewRequired";
+
+    // This describes a pending purchase, not the clinic's subscription status.
+    // A pending renewal or upgrade must not deactivate an existing entitlement.
+    [NotMapped]
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? PendingPurchaseType => !RequiresCheckoutResolution ? null :
+        PurchaseType switch
+        {
+            "Initial" => "PendingPurchase",
+            "Renewal" => "PendingRenewal",
+            "Upgrade" => "PendingUpgrade",
+            _ => "PendingReview"
+        };
 
     // ============================================
     // VALIDATION
@@ -373,7 +466,7 @@ public class SubscriptionPurchase : IValidatableObject
         }
 
         // ========================================
-        // PAYMENTS - PHASE 4C VERIFICATION VALIDATION
+        // GATEWAY VERIFICATION VALIDATION
         // ========================================
 
         // A verified payment must reference a real
@@ -385,7 +478,7 @@ public class SubscriptionPurchase : IValidatableObject
              !GatewayVerifiedAt.HasValue))
         {
             yield return new ValidationResult(
-                "A verified Razorpay payment requires an order ID, " +
+                "A verified gateway payment requires an order ID, " +
                 "payment ID, gateway mode and verification timestamp.",
                 new[]
                 {
@@ -395,6 +488,38 @@ public class SubscriptionPurchase : IValidatableObject
                     nameof(GatewayMode),
                     nameof(GatewayVerifiedAt)
                 });
+        }
+
+        // Cashfree-specific checks do not invalidate legacy purchases or
+        // zero-payable upgrades that do not require a gateway order.
+        var hasCashfreeData = CashfreeCredentialId.HasValue ||
+            PaymentIdempotencyKey.HasValue ||
+            !string.IsNullOrWhiteSpace(CfOrderId) ||
+            !string.IsNullOrWhiteSpace(PaymentSessionId);
+
+        if (hasCashfreeData &&
+            !HasPinnedCashfreeOrder)
+        {
+            yield return new ValidationResult(
+                "Cashfree orders require a positive amount in rupees, a stable order ID, " +
+                "a valid CMS credential version, mode and idempotency key, without a legacy credential.",
+                new[] { nameof(CashfreeCredentialId), nameof(GatewayOrderId),
+                    nameof(GatewayMode), nameof(PaymentIdempotencyKey), nameof(Amount) });
+        }
+
+        if (hasCashfreeData && IsGatewayPaymentVerified &&
+            !HasVerifiedCashfreePayment)
+        {
+            yield return new ValidationResult(
+                "Verified Cashfree purchases require pinned credentials, order and payment IDs, paid status and verification timestamps.",
+                new[] { nameof(CfOrderId), nameof(PaymentStatus), nameof(IsGatewayPaymentVerified) });
+        }
+
+        if (hasCashfreeData && ActivatedAt.HasValue && !HasConfirmedCashfreeActivation)
+        {
+            yield return new ValidationResult(
+                "Cashfree activation requires verified payment and valid purchased entitlements linked to an Admin and clinic.",
+                new[] { nameof(ActivatedAt), nameof(IsGatewayPaymentVerified), nameof(AdminUserId), nameof(HospitalId) });
         }
 
         // A verification timestamp must not exist

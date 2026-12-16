@@ -39,6 +39,14 @@ public sealed class HospitalPaymentOrder
     // Null supports older orders and legacy configuration.
     public int? RazorpayCredentialId { get; set; }
 
+    public int? CashfreeCredentialId { get; set; }
+
+    [MaxLength(150)]
+    public string? CfOrderId { get; set; }
+
+    [MaxLength(2048)]
+    public string? PaymentSessionId { get; set; }
+
     [Required, MaxLength(30)]
     public string Status { get; set; } = "Pending";
 

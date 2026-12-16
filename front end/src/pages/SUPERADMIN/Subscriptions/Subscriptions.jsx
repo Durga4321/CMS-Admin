@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Building2, Eye, IndianRupee, RefreshCw, ShieldCheck, X } from "lucide-react";
 import Header from "../../../components/superadmin/Header";
 import DataTable from "../../../components/superadmin/DataTable";
 import SearchFilter from "../../../components/superadmin/SearchFilter";
+import PaymentAdministration from "../../../components/payments/PaymentAdministration";
 import { useToast } from "../../../components/ToastProvider";
 import { formatIndianCurrency } from "../../../utils/format";
-import { fetchAdmins, fetchUsers } from "../superAdminApi";
+import { fetchAdmins } from "../superAdminApi";
 import {
   formatPurchasedModules,
   createAdminSubscriptionPlan,
@@ -48,6 +50,14 @@ const getAdminRows = (admins = [], users = []) => {
 };
 
 function Subscriptions() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const showPayments = searchParams.get("tab") === "payments";
+  const changeSection = (payments) => setSearchParams((current) => {
+    const next = new URLSearchParams(current);
+    if (payments) next.set("tab", "payments");
+    else next.delete("tab");
+    return next;
+  });
   const toast = useToast();
   const [admins, setAdmins] = useState([]);
   const [plans, setPlans] = useState([]);
@@ -148,14 +158,17 @@ function Subscriptions() {
     }
   };
   useEffect(() => {
+    if (showPayments) return;
     loadSubscriptionRequests();
-  }, [loadSubscriptionRequests]);
+  }, [showPayments, loadSubscriptionRequests]);
   useEffect(() => {
+    if (showPayments) return;
     loadPendingPayments();
-  }, [loadPendingPayments]);
+  }, [showPayments, loadPendingPayments]);
   useEffect(() => {
+    if (showPayments) return;
     loadDemoPurchases();
-  }, [loadDemoPurchases]);
+  }, [showPayments, loadDemoPurchases]);
   useEffect(() => {
     setTypeLimits(Object.fromEntries(SUBSCRIPTION_PLAN_TYPES.map(type => {
       const values = [...new Set(plans.filter(plan => plan.planType === type).map(plan => plan.dailyAppointmentLimit))];
@@ -193,19 +206,19 @@ function Subscriptions() {
   }, [pricingPlan, pricing.planType, pricing.includesLab, pricing.includesPharmacy, pricing.months]);
 
   useEffect(() => {
+    if (showPayments) return;
     let active = true;
     const load = async () => {
       setLoading(true);
       setError("");
-      const [adminsResult, usersResult, plansResult, subscriptionsResult] = await Promise.allSettled([
+      const [adminsResult, plansResult, subscriptionsResult] = await Promise.allSettled([
         fetchAdmins(),
-        fetchUsers(),
         fetchAdminSubscriptionPlans(),
         fetchAdminSubscriptions(),
       ]);
       if (!active) return;
 
-      const nextAdmins = getAdminRows(adminsResult.value || [], usersResult.value || []);
+      const nextAdmins = getAdminRows(adminsResult.value || []);
       const nextPlans = plansResult.status === "fulfilled" && plansResult.value?.length ? plansResult.value : [];
       const nextSubscriptions = subscriptionsResult.status === "fulfilled" ? subscriptionsResult.value : [];
       setAdmins(nextAdmins);
@@ -228,7 +241,7 @@ function Subscriptions() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [showPayments]);
 
   const selectedAdmin = admins.find((admin) => admin.email === selectedEmail) || admins[0] || {};
   const selectedPlan = plans.find((plan) => plan.isActive && String(plan.id) === String(form.planId)) || {};
@@ -347,6 +360,11 @@ function Subscriptions() {
   return (
     <div className="sa-subscriptions-page">
       <Header title="Subscriptions & Renewals" />
+      <nav className="payment-workspace-tabs" aria-label="Subscription sections">
+        <button type="button" aria-pressed={!showPayments} onClick={() => changeSection(false)}>Plans &amp; subscriptions</button>
+        <button type="button" aria-pressed={showPayments} onClick={() => changeSection(true)}>CMS subscription payments</button>
+      </nav>
+      {showPayments ? <PaymentAdministration scope="cms" canEdit /> : <>
       {error ? <div className="sa-state sa-state--error" role="alert">{error}</div> : null}
       <div className="sa-subscription-kpis">
         <div className="sa-subscription-kpi is-green"><IndianRupee size={20} /><div><b>{formatIndianCurrency(totalRevenue)}</b><span>Subscription value</span></div></div>
@@ -409,7 +427,8 @@ function Subscriptions() {
             <div className="sa-form-field"><label htmlFor="assignment-payment-date">Payment date</label><input id="assignment-payment-date" type="date" max={new Date().toISOString().slice(0, 10)} disabled={saving || !Number(form.paidAmount)} value={form.paymentDate ?? ""} onChange={(event) => setForm({ ...form, paymentDate: event.target.value })} /></div>
           </div>
 
-          <div className="sa-subscription-actions"><button className="sa-btn sa-btn-primary" disabled={loading || saving || savingPlan}>{saving ? "Assigning..." : "Assign / Renew Plan"}</button></div>
+          <p>Manual assignment is unavailable. Admins can purchase or renew a plan from their account.</p>
+          <div className="sa-subscription-actions"><button className="sa-btn sa-btn-primary" disabled>Assign / Renew Plan</button></div>
         </section>
 
         <aside className="sa-subscription-summary">
@@ -424,6 +443,7 @@ function Subscriptions() {
         </aside>
       </form>
 
+      </>}
     </div>
   );
 }

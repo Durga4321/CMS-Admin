@@ -5,6 +5,7 @@ import {
   SUBSCRIPTION_PLAN_TYPES,
   fetchSubscriptionPlans,
   readSubscriptionPlans,
+  rememberSubscriptionPlan,
 } from "../utils/subscriptionFlow";
 import { formatIndianCurrency } from "../utils/format";
 
@@ -52,7 +53,7 @@ export default function SubscriptionPlans() {
   const selectedGroup = grouped.find(({ type }) => type === selectedType);
 
   const choosePlan = (plan) => {
-    sessionStorage.setItem("cmsSelectedSubscriptionPlan", JSON.stringify(plan));
+    rememberSubscriptionPlan(plan);
     navigate("/subscribe/" + encodeURIComponent(plan.id));
   };
 

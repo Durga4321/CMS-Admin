@@ -1,4 +1,4 @@
-using AuthDemo.Data;
+﻿using AuthDemo.Data;
 using AuthDemo.DTOs;
 using AuthDemo.Helpers;
 using AuthDemo.Models;
@@ -71,15 +71,19 @@ public class AppointmentService : IAppointmentService
     // CREATE APPOINTMENT
     // =====================================================
 
-    public async Task CreateAsync(
+    public async Task<AppointmentBookingResult> CreateAsync(
         BookSlotDto dto,
         int hospitalId)
     {
+        if (hospitalId <= 0 || dto == null || dto.BranchId is null or <= 0 ||
+            dto.DoctorId <= 0 || dto.PatientId <= 0 || dto.Date == default)
+            throw new ArgumentException("Valid hospital, branch, doctor, patient and date are required.");
+
         if (!TryParse12HourTime(
                 dto.StartTime,
                 out var appointmentStartTime))
         {
-            throw new Exception(
+            throw new ArgumentException(
                 "Invalid StartTime. Use 12-hour format like 09:00 AM or 08:00 PM.");
         }
 
@@ -91,12 +95,12 @@ public class AppointmentService : IAppointmentService
 
         if (doctor == null)
         {
-            throw new Exception("Doctor not found");
+            throw new ArgumentException("Doctor not found");
         }
 
         if (!doctor.IsActive)
         {
-            throw new Exception("Doctor is inactive");
+            throw new InvalidOperationException("Doctor is inactive");
         }
 
         // A doctor may have one primary branch in Doctors.BranchId and
@@ -111,7 +115,7 @@ public class AppointmentService : IAppointmentService
 
         if (!doctorAssignedToBranch)
         {
-            throw new Exception(
+            throw new InvalidOperationException(
                 "Doctor is not assigned to the selected branch");
         }
 
@@ -121,19 +125,35 @@ public class AppointmentService : IAppointmentService
         // PAYMENT VALIDATION
         // =========================================
 
-        if (dto.PaymentStatus != "Paid")
+        var paymentMode = dto.PaymentMode?.Trim();
+        var isCashfree = string.Equals(paymentMode, "Cashfree", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(paymentMode, "Online", StringComparison.OrdinalIgnoreCase);
+        decimal opAmount;
+        if (isCashfree)
         {
-            throw new Exception("Consultation fee must be paid before booking appointment.");
+            if (!string.Equals(dto.PaymentStatus, "Pending", StringComparison.OrdinalIgnoreCase) ||
+                !string.IsNullOrWhiteSpace(dto.TransactionId))
+                throw new ArgumentException("Cashfree appointments must start Pending without a transaction ID.");
+
+            // The consultation price is server-owned, not a client payment claim.
+            opAmount = doctor.Fees;
+            if (opAmount <= 0m || decimal.Round(opAmount, 2) != opAmount)
+                throw new InvalidOperationException("Doctor consultation fee is invalid.");
+            if (dto.PaidAmount != opAmount)
+                throw new ArgumentException("Consultation fee changed. Refresh the doctor's fee before booking.");
+            paymentMode = "Cashfree";
         }
-
-        // Transaction Id required only for Online payment
-
-        if (dto.PaymentMode == "Online" &&
-            string.IsNullOrWhiteSpace(dto.TransactionId))
+        else
         {
-            throw new Exception("Transaction Id is required for online payment.");
+            if (paymentMode is not ("Cash" or "Card" or "UPI"))
+                throw new ArgumentException("Supported payment modes: Cash, Card, UPI, Cashfree or Online.");
+            if (dto.PaymentStatus != "Paid")
+                throw new ArgumentException("Manual consultation payment must be recorded as Paid.");
+            // Preserve the existing manual payment amount behavior.
+            opAmount = dto.PaidAmount > 0m ? dto.PaidAmount : doctor.Fees;
+            if (opAmount <= 0m || decimal.Round(opAmount, 2) != opAmount)
+                throw new ArgumentException("Consultation amount must be positive with at most two decimals.");
         }
-
 
         var patient =
             await _context.Patients
@@ -144,7 +164,7 @@ public class AppointmentService : IAppointmentService
 
 
         if (patient == null)
-            throw new Exception("Patient not found");
+            throw new ArgumentException("Patient not found");
 
 
 
@@ -158,7 +178,7 @@ public class AppointmentService : IAppointmentService
 
 
         if (branch == null)
-            throw new Exception("Invalid branch");
+            throw new ArgumentException("Invalid branch");
 
         // Serialize bookings for the entire clinic, across all branches.
         // Every appointment-writing path must acquire this same Hospital row lock
@@ -167,12 +187,40 @@ public class AppointmentService : IAppointmentService
             IsolationLevel.Serializable);
 
         var lockedHospitalId = await _context.Hospitals
-            .FromSqlInterpolated($"SELECT * FROM Hospitals WHERE Id = {hospitalId} FOR UPDATE")
+            .FromSqlInterpolated($"SELECT * FROM [Hospitals] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {hospitalId}")
             .AsNoTracking()
             .Select(x => x.Id)
             .FirstOrDefaultAsync();
         if (lockedHospitalId == 0)
-            throw new Exception("Clinic not found.");
+            throw new InvalidOperationException("Clinic not found.");
+
+        // Resolve the merchant environment from persisted hospital settings.
+        // Booking is not payment confirmation: both Test and Live bookings
+        // remain unpaid until the shared allocator verifies the payment and
+        // enforces financial database isolation.
+        if (isCashfree)
+        {
+            var merchant = await _context.HospitalMerchantSettings.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.HospitalId == hospitalId);
+
+            if (merchant == null || merchant.Provider != "Cashfree" ||
+                !merchant.IsEnabled || !merchant.IsCredentialVerified ||
+                !PaymentModePolicy.IsValidMode(merchant.Mode))
+                throw new InvalidOperationException(
+                    "Hospital Cashfree merchant is not eligible for online payments.");
+
+            var credential = await _context.CashfreeMerchantCredentials.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.HospitalId == hospitalId &&
+                    x.MerchantType == CashfreeMerchantCredential.MerchantTypeHospital &&
+                    x.Mode == merchant.Mode && x.IsActive && x.IsVerified &&
+                    x.RetiredAt == null);
+
+            if (credential == null ||
+                !credential.CanUseForNewPayments(
+                    CashfreeMerchantCredential.MerchantTypeHospital, hospitalId, merchant.Mode))
+                throw new InvalidOperationException(
+                    "Verified hospital Cashfree credentials are required.");
+        }
 
         var nowUtc = DateTime.UtcNow;
         var subscription = await _context.ClinicSubscriptions
@@ -186,10 +234,10 @@ public class AppointmentService : IAppointmentService
             .FirstOrDefaultAsync();
 
         if (subscription == null)
-            throw new Exception("An active clinic subscription is required to book appointments.");
+            throw new InvalidOperationException("An active clinic subscription is required to book appointments.");
 
         if (subscription.PurchasedDailyAppointmentLimit <= 0)
-            throw new Exception("Clinic subscription has no valid daily appointment limit.");
+            throw new InvalidOperationException("Clinic subscription has no valid daily appointment limit.");
 
         // Appointment.Date is the scheduled date, not the date of booking.
         // Include all operational statuses (Waiting, Called, InProgress,
@@ -203,7 +251,7 @@ public class AppointmentService : IAppointmentService
             x.Status != "Cancelled");
 
         if (clinicDayCount >= subscription.PurchasedDailyAppointmentLimit)
-            throw new Exception(
+            throw new InvalidOperationException(
                 $"Clinic daily appointment limit reached for {targetDate:yyyy-MM-dd}. " +
                 $"Limit: {subscription.PurchasedDailyAppointmentLimit}, booked: {clinicDayCount}.");
 
@@ -232,7 +280,7 @@ public class AppointmentService : IAppointmentService
             slotDuration);
 
         if (!availability.ok)
-            throw new Exception(availability.message);
+            throw new InvalidOperationException(availability.message);
 
 
         var alreadyBooked =
@@ -247,7 +295,7 @@ public class AppointmentService : IAppointmentService
 
 
         if (alreadyBooked)
-            throw new Exception("Slot already booked");
+            throw new InvalidOperationException("Slot already booked");
 
 
 
@@ -283,19 +331,11 @@ public class AppointmentService : IAppointmentService
             TokenNumber = tokenNumber,
             BookingType = "Offline",
 
-            ConsultationFee = dto.PaidAmount,
-
-            PaymentMode = dto.PaymentMode,
-
-            PaymentStatus = dto.PaymentStatus,
-
-            PaymentDate = DateTime.UtcNow,
-
-            TransactionId =
-    dto.PaymentMode == "Cash"
-        ? null
-        : dto.TransactionId,
-
+            ConsultationFee = opAmount,
+            PaymentMode = paymentMode,
+            PaymentStatus = isCashfree ? "Pending" : "Paid",
+            PaymentDate = isCashfree ? (DateTime?)null : DateTime.UtcNow,
+            TransactionId = isCashfree || paymentMode == "Cash" ? null : dto.TransactionId,
 
             ChiefComplaints = dto.ChiefComplaints,
 
@@ -318,25 +358,16 @@ public class AppointmentService : IAppointmentService
 
         // Appointment, OP billing and quota check share one transaction.
         // Billings remain the source of truth for OP revenue.
+        Billing opBill;
 
         try
         {
             _context.Appointments.Add(appointment);
             await _context.SaveChangesAsync();
 
-            // Offline booking already requires the consultation fee to be paid.
-            // Persist that payment as a real OP bill instead of only storing it
-            // on the Appointment row.
-            var opAmount = dto.PaidAmount > 0
-                ? dto.PaidAmount
-                : doctor.Fees;
-
-            if (opAmount <= 0)
-            {
-                throw new Exception("Consultation fee must be greater than zero.");
-            }
-
-            var opBill = new Billing
+            // Create exactly one OP invoice in the same booking transaction.
+            // Cashfree payment allocation will mark this bill paid after verification.
+            opBill = new Billing
             {
                 AppointmentId = appointment.Id,
                 PatientId = appointment.PatientId,
@@ -349,13 +380,13 @@ public class AppointmentService : IAppointmentService
                 MedicineCharge = 0,
                 SubTotal = opAmount,
                 Discount = 0,
+                TaxableAmount = opAmount,
                 GstPercentage = 0,
                 GstAmount = 0,
+                TaxType = "None",
                 TotalAmount = opAmount,
-                PaymentMode = string.IsNullOrWhiteSpace(dto.PaymentMode)
-                    ? "Cash"
-                    : dto.PaymentMode.Trim(),
-                Status = "Paid",
+                PaymentMode = paymentMode!,
+                Status = isCashfree ? "Pending" : "Paid",
                 CreatedAt = DateTime.UtcNow
             };
 
@@ -374,7 +405,10 @@ public class AppointmentService : IAppointmentService
         // The appointment and OP bill have already been committed.
         // Email is a best-effort notification: an SMTP failure must not
         // report a failed booking or encourage a duplicate retry.
-        if (!string.IsNullOrWhiteSpace(patient.Email))
+        // Do not send a paid-booking confirmation for an unpaid Cashfree booking.
+        // Verified online payment emails belong to the post-allocation delivery flow.
+        if (!isCashfree && appointment.PaymentStatus == "Paid" &&
+            !string.IsNullOrWhiteSpace(patient.Email))
         {
             try
             {
@@ -386,7 +420,7 @@ public class AppointmentService : IAppointmentService
                     patient.Email,
                     patient.Name,
                     hospital?.Name ?? "Clinic",
-                    doctor.Name,
+                    string.IsNullOrWhiteSpace(doctor.Name) ? "Not specified" : doctor.Name,
                     appointment.TokenNumber,
                     appointment.Date,
                     appointment.StartTime);
@@ -399,6 +433,15 @@ public class AppointmentService : IAppointmentService
             }
         }
 
+        return new AppointmentBookingResult(
+            appointment.Id,
+            opBill.Id,
+            appointment.BranchId,
+            appointment.TokenNumber,
+            appointment.ConsultationFee,
+            appointment.PaymentMode ?? paymentMode!,
+            appointment.PaymentStatus);
+
     }
 
 
@@ -409,16 +452,17 @@ public class AppointmentService : IAppointmentService
     // =====================================================
 
     public async Task<List<AppointmentResponseDto>>
-        GetAllAsync(int hospitalId)
+        GetAllAsync(int hospitalId, int? doctorId = null)
     {
 
         return await _context.Appointments
-
+        .AsNoTracking()
         .Where(x =>
-            x.HospitalId == hospitalId)
+            x.HospitalId == hospitalId &&
+            (!doctorId.HasValue || x.DoctorId == doctorId.Value))
 
         .OrderByDescending(x =>
-            x.CreatedAt)
+            x.Id)
 
 
         .Select(x => new AppointmentResponseDto
@@ -555,15 +599,15 @@ public class AppointmentService : IAppointmentService
 
     public async Task<List<AppointmentResponseDto>>
         GetByBranchAsync(
-            int branchId,
-            int doctorId)
+            int hospitalId,
+            int branchId)
     {
 
         return await _context.Appointments
 
             .Where(x =>
-                x.BranchId == branchId &&
-                x.DoctorId == doctorId)
+                x.HospitalId == hospitalId &&
+                x.BranchId == branchId)
 
             .OrderBy(x =>
                 x.Date)
@@ -656,27 +700,35 @@ public class AppointmentService : IAppointmentService
 
 
 
-        var allowedStatus =
-            new[]
-            {
-                "Waiting",
-                "Called",
-                "InProgress",
-                "InConsultation",
-                "PrescriptionAdded",
-                "Completed",
-                "Cancelled",
-                "NoShow"
-            };
+        var canonicalStatus = (status ?? string.Empty).Trim().ToLowerInvariant().Replace(" ", "") switch
+        {
+            "waiting" => "Waiting",
+            "called" => "Called",
+            "inprogress" => "InProgress",
+            "inconsultation" => "InConsultation",
+            "prescriptionadded" => "PrescriptionAdded",
+            "completed" => "Completed",
+            "cancelled" => "Cancelled",
+            "canceled" => "Cancelled",
+            "noshow" => "NoShow",
+            _ => null
+        };
 
+        if (canonicalStatus == null)
+            throw new InvalidOperationException("Invalid appointment status");
 
+        // Unpaid gateway bookings cannot advance into clinical treatment.
+        // Do not release invoice reservations or change payment status here.
+        var requiresGatewayPayment =
+            string.Equals(appointment.PaymentMode, "Cashfree", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(appointment.PaymentMode, "Online", StringComparison.OrdinalIgnoreCase);
 
-        if (!allowedStatus.Contains(status))
-            throw new Exception("Invalid appointment status");
+        if (requiresGatewayPayment &&
+            !string.Equals(appointment.PaymentStatus, "Paid", StringComparison.OrdinalIgnoreCase) &&
+            canonicalStatus is not ("Waiting" or "Cancelled" or "NoShow"))
+            throw new InvalidOperationException("Verify the consultation payment before advancing the appointment.");
 
-
-
-        appointment.Status = status;
+        appointment.Status = canonicalStatus;
 
 
         await _context.SaveChangesAsync();

@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import DatePickerField from "../../components/DatePickerField";
-import { Activity, ArrowLeft, CalendarDays, CheckCircle, CreditCard, Edit3, Eye, FileText, FlaskConical, History, Minus, Pill, Plus, Printer, Receipt, RefreshCw, ShieldCheck, Sparkles, Stethoscope, Thermometer, Trash2 } from "lucide-react";
+import { Activity, ArrowLeft, CalendarDays, CheckCircle, CreditCard, Edit3, Eye, FileText, FlaskConical, History, Minus, Pill, Plus, Printer, Receipt, RefreshCw, ShieldCheck, Sparkles, Stethoscope, Thermometer, Trash2, X } from "lucide-react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { PaymentStatusBadge, PaidStamp, formatPaidDateTime } from "../../components/PaymentStatus";
+import { PaymentStatusBadge, PaidStamp, formatPaidDateTime, formatPaymentStatusLabel } from "../../components/PaymentStatus";
+import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
 import { ActionsGroup } from "../../components/ActionsGroup";
 import {
+  InvoicePaymentCheckout,
+  ManualPaymentModal,
   OpBillingHeader,
   PatientDoctorBanner,
   BookedAppointmentField,
@@ -14,9 +17,8 @@ import {
   ThreeButtonActionBar,
 } from "../../components/OpBillingUi";
 import { parseList, requestJson } from "../receptionApi";
-import { unwrapBillingResponse, billingPaymentStatus } from "../../utils/billingPayment.mjs";
-import { createHospitalPaymentOrder, fetchHospitalPaymentOrder, verifyHospitalPayment } from '../../utils/paymentApi';
-import { readCheckoutOrder, runVerifiedCheckout } from '../../utils/razorpayCheckout.mjs';
+import { unwrapBillingResponse, billingPaymentStatus } from "../../utils/patientBills";
+import { createHospitalPaymentOrder, fetchHospitalPaymentGatewayStatus, fetchHospitalPaymentOrder, verifyHospitalPayment, loadInvoicePaymentSettings, readCheckoutOrder, runVerifiedCheckout, unwrapPaymentData } from '../../utils/paymentApi';
 import { getReceptionistProfile } from "../receptionSession";
 import { getNurseProfile } from "../../Nurse/nurseSession";
 import { canUseModulePermission, useRolePermissionsSync } from "../../utils/rolePermissions";
@@ -38,6 +40,14 @@ import { getCachedLabMasterTests, normalizeLabTests } from "../../utils/labMaste
 import { clearPendingDiagnosticRequest, getPendingDiagnosticRequest } from "../../utils/diagnosticRequests";
 import { RECEPTION_RECENT_SERVICE_BILLS_KEY as RECENT_SERVICE_BILLS_STORAGE_KEY } from "../../utils/billingRevenue";
 import { API_ENDPOINTS, BILLING_API_PATHS, getBillingApiPath } from "../../config/api";
+import {
+  getBillingTotals,
+  getDiscountAmount,
+  getServiceLineBreakdowns,
+  getTaxableFromGstTotal,
+  hydrateSavedServiceTotals,
+  normalizeDiscountPercent,
+} from "./serviceBillingTotals";
 
 const escapeHtml = (value) =>
   String(value ?? "")
@@ -46,6 +56,18 @@ const escapeHtml = (value) =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
+
+const paymentInstructionsHtml = instructions => {
+  if (!instructions) return '';
+  const rows = [
+    instructions.upiId ? 'UPI: ' + instructions.upiId : '',
+    instructions.netBankingEnabled ? instructions.netBankingInstructions : '',
+    instructions.bankName ? 'Receiving bank: ' + instructions.bankName + ' / ' + (instructions.accountHolderName || '') : '',
+    instructions.accountNumber ? 'Account: ' + instructions.accountNumber + ' / IFSC: ' + (instructions.ifscCode || '') + (instructions.branch ? ' / Branch: ' + instructions.branch : '') : '',
+    instructions.cardInstructions || ''
+  ].filter(Boolean);
+  return '<section style="margin-top:18px;padding:12px;border:1px solid #e5e7eb;border-radius:8px;font-size:12px;line-height:1.8;break-inside:avoid"><strong>Payment instructions</strong>' + rows.map(value => '<div>' + escapeHtml(value) + '</div>').join('') + (instructions.terms ? '<p style="white-space:pre-line">' + escapeHtml(instructions.terms) + '</p>' : '') + '</section>';
+};
 
 const firstValue = (...values) =>
   values.find((value) => value !== undefined && value !== null && value !== "" && value !== 0);
@@ -60,7 +82,6 @@ const formatAmountInput = (value, { emptyValue = "0.00" } = {}) => {
 const formatCurrency = (value) => formatIndianCurrency(value);
 const amountFormat = (value) => (Number(value) || 0).toFixed(2);
 const LAST_INVOICE_STORAGE_KEY = "receptionLatestInvoice";
-const HALF_GST_RATE = 0.09;
 
 const getTodayKey = () => {
   const today = new Date();
@@ -203,9 +224,6 @@ const getSavedBillAmount = (bill = {}, fallback = 0) =>
     ],
     fallback
   );
-
-const getTaxableFromGstTotal = (amount = 0) =>
-  Math.round((Math.max(0, Number(amount) || 0) / (1 + HALF_GST_RATE * 2)) * 100) / 100;
 
 const getItemLabel = (item = {}) =>
   String(
@@ -401,12 +419,32 @@ const normalizeServiceBillRows = (bill = {}, billType = "diagnostic") =>
       const unitAmount = readAmount(row, ["unitPrice", "UnitPrice", "price", "Price", "rate", "Rate", "mrp", "MRP"], 0);
       const lineAmount = readAmount(row, ["amount", "Amount", "total", "Total", "totalAmount", "TotalAmount", "netAmount", "NetAmount", "lineTotal", "LineTotal"], 0);
       const unitPrice = unitAmount || (lineAmount > 0 ? lineAmount / quantity : 0);
+      const hasExplicitTax =
+        row.taxableAmount !== undefined ||
+        row.TaxableAmount !== undefined ||
+        row.cgstAmount !== undefined ||
+        row.CgstAmount !== undefined ||
+        row.CGSTAmount !== undefined ||
+        row.gstPercentage !== undefined ||
+        row.GstPercentage !== undefined;
       return {
         id: firstValue(row.id, row.Id, row.testId, row.TestId, row.itemId, row.ItemId, `${billType}-${index}`),
         diagnosis: firstValue(row.diagnosis, row.Diagnosis, row.category, row.Category, row.department, row.Department, ""),
         item: getServiceLineItemName(row, billType),
         unitPrice,
         quantity: billType === "pharmacy" ? quantity : 1,
+        ...(hasExplicitTax
+          ? {
+              taxableAmount: readAmount(row, ["taxableAmount", "TaxableAmount"], unitPrice * (billType === "pharmacy" ? quantity : 1)),
+              cgstAmount: readAmount(row, ["cgstAmount", "CgstAmount", "CGSTAmount"], 0),
+              sgstAmount: readAmount(row, ["sgstAmount", "SgstAmount", "SGSTAmount"], 0),
+              igstAmount: readAmount(row, ["igstAmount", "IgstAmount", "IGSTAmount"], 0),
+              gstAmount: readAmount(row, ["gstAmount", "GstAmount", "GSTAmount"], 0),
+              gstPercentage: readAmount(row, ["gstPercentage", "GstPercentage"], 0),
+              taxInclusive: Boolean(row.taxInclusive ?? row.TaxInclusive),
+              lineTotal: readAmount(row, ["lineTotalWithTax", "LineTotalWithTax", "lineTotal", "LineTotal"], unitPrice * (billType === "pharmacy" ? quantity : 1)),
+            }
+          : {}),
       };
     })
     .filter((row) => String(row.item || "").trim() && Number(row.unitPrice || 0) > 0);
@@ -489,12 +527,6 @@ const getPriceListItemName = (item = {}) =>
 const getPriceListItemKey = (item = {}, index = 0) =>
   String(firstValue(item.id, item.testId, item.labTestId, item.testCode, item.TestCode, getPriceListItemName(item), index) || index);
 
-const normalizeDiscountPercent = (value) =>
-  Math.min(100, Math.max(0, Number(value) || 0));
-
-const getDiscountAmount = (amount, discountPercent) =>
-  Math.round(((Math.max(0, Number(amount) || 0) * normalizeDiscountPercent(discountPercent)) / 100) * 100) / 100;
-
 const readDiscountPercent = (bill = {}, baseAmount = 0) => {
   for (const key of ["discountPercentage", "DiscountPercentage", "discountPercent", "DiscountPercent"]) {
     if (bill?.[key] !== undefined && bill?.[key] !== null && bill?.[key] !== "") {
@@ -515,6 +547,15 @@ const buildServiceLineItems = (rows = [], type = "diagnostic") =>
     const quantity = type === "pharmacy" ? Math.max(1, Number(row.quantity) || 1) : 1;
     const unitPrice = Number(row.unitPrice ?? row.price ?? row.Price ?? 0) || 0;
     const amount = unitPrice * quantity;
+    const explicitGstPct =
+      row.gstPercentage !== undefined || row.GstPercentage !== undefined || row.gst !== undefined
+        ? Number(row.gstPercentage ?? row.GstPercentage ?? row.gst ?? 0) || 0
+        : undefined;
+    const hasExplicitTax =
+      row.taxableAmount !== undefined ||
+      row.cgstAmount !== undefined ||
+      row.sgstAmount !== undefined ||
+      row.gstAmount !== undefined;
     return {
       id: firstValue(row.id, row.Id, row.testId, row.TestId, row.labTestId, row.LabTestId, row.itemId, row.ItemId, `${type}-${index}`),
       item: itemName,
@@ -543,6 +584,23 @@ const buildServiceLineItems = (rows = [], type = "diagnostic") =>
       Total: amount,
       totalAmount: amount,
       TotalAmount: amount,
+      ...(explicitGstPct !== undefined
+        ? { gstPercentage: explicitGstPct, GstPercentage: explicitGstPct }
+        : {}),
+      ...(hasExplicitTax
+        ? {
+            taxableAmount: Number(row.taxableAmount ?? amount),
+            TaxableAmount: Number(row.taxableAmount ?? amount),
+            cgstAmount: Number(row.cgstAmount ?? 0),
+            CgstAmount: Number(row.cgstAmount ?? 0),
+            sgstAmount: Number(row.sgstAmount ?? 0),
+            SgstAmount: Number(row.sgstAmount ?? 0),
+            gstAmount: Number(row.gstAmount ?? 0),
+            GstAmount: Number(row.gstAmount ?? 0),
+            lineTotal: Number(row.lineTotal ?? amount),
+            LineTotal: Number(row.lineTotal ?? amount),
+          }
+        : {}),
     };
   });
 
@@ -570,28 +628,6 @@ const readServiceBillTestNames = (bill = {}, billType = "diagnostic") => {
     .filter((name) => !/^(diagnostic|pharmacy) charges$/i.test(name));
   return Array.from(new Set([...directNames, ...itemNames])).filter(Boolean);
 };
-const getBillingTotals = (rows = [], discountPercent = 0) => {
-  const subtotal = rows.reduce(
-    (sum, row) => sum + (Number(row.unitPrice) || 0) * (Number(row.quantity) || 0),
-    0
-  );
-  const cgst = subtotal * HALF_GST_RATE;
-  const sgst = subtotal * HALF_GST_RATE;
-  const grossTotal = subtotal + cgst + sgst;
-  const discountPercentage = normalizeDiscountPercent(discountPercent);
-  const discountAmount = getDiscountAmount(grossTotal, discountPercentage);
-  return {
-    subtotal,
-    cgst,
-    sgst,
-    gst: cgst + sgst,
-    grossTotal,
-    discountPercentage,
-    discountAmount,
-    total: Math.max(0, grossTotal - discountAmount),
-  };
-};
-
 const printServiceInvoice = ({
   type,
   invoiceNo: providedInvoiceNo,
@@ -614,34 +650,20 @@ const printServiceInvoice = ({
   clinicEmail,
   receptionistName,
   autoPrint = true,
+  paymentInstructions = null,
 }) => {
   const invoiceNo = providedInvoiceNo || createInvoiceNo(type === "pharmacy" ? "PH" : "DT");
-  const createdDate = createdAt ? new Date(createdAt) : new Date();
-  const invoiceDate = createdDate.toLocaleString("en-IN", {
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true,
-  });
-  const printDate = new Date().toLocaleString("en-IN", {
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true,
-  });
-  const invoicePaymentStatus = String(paymentStatus || "Draft").trim();
-  const isInvoicePaid = invoicePaymentStatus.toLowerCase() === "paid";
+  const invoiceDate = formatUtcDateTimeIST(createdAt || new Date());
+  const printDate = formatUtcDateTimeIST(new Date());
+  const invoicePaymentStatus = formatPaymentStatusLabel(paymentStatus || "Draft");
+  const isInvoicePaid = invoicePaymentStatus === "PAID";
   const title = type === "pharmacy" ? "Pharmacy GST Invoice" : "Diagnostic Test GST Invoice";
   const itemHeader = type === "pharmacy" ? "Product / Medicine" : "Diagnostic Test";
   const branding = getClinicInvoiceBranding({ clinicId, clinicName });
   const logoUrl = branding.logoUrl;
   const headerTitle = branding.headerTitle || clinicName;
   const headerSubtitle = branding.headerSubtitle || "Clinic Billing";
-  const footerNote = branding.footerNote;
+  const footerNote = paymentInstructions?.footerText || branding.footerNote;
   const brandingClinicAddress = branding.clinicAddress || "";
   const brandingClinicPhone = branding.clinicPhone || clinicPhone || "";
   const brandingClinicEmail = branding.clinicEmail || clinicEmail || "";
@@ -746,7 +768,13 @@ const printServiceInvoice = ({
                 <span>Mode</span><b>${escapeHtml(paymentMode || "-")}</b>
                 <span>Generated By</span><b>${escapeHtml(receptionistName || "-")}</b>
                 <span>Created Date</span><b>${escapeHtml(invoiceDate)}</b>
-                <span>GST</span><b>CGST 9% + SGST 9%</b>
+                <span>GST</span><b>${escapeHtml(
+                  totals?.hasMixedGstRates
+                    ? "Item-wise GST"
+                    : Number(totals?.gstPercentage) === 0 && Number(totals?.gst || 0) === 0
+                      ? "Exempt / 0%"
+                      : `CGST ${Number(totals?.cgstPercentage ?? 9)}% + SGST ${Number(totals?.sgstPercentage ?? 9)}%`
+                )}</b>
               </div>
             </div>
           </section>
@@ -763,32 +791,77 @@ const printServiceInvoice = ({
               </tr>
             </thead>
             <tbody>
-              ${rows
-                .map((row, index) => {
-                  const amount = (Number(row.unitPrice) || 0) * (Number(row.quantity) || 0);
-                  const cgst = amount * HALF_GST_RATE;
-                  const sgst = amount * HALF_GST_RATE;
-                  const detail = row.diagnosis && type !== "pharmacy" ? `<small>Diagnosis: ${escapeHtml(row.diagnosis)}</small>` : "";
-                  return `
-                    <tr>
-                      <td class="num">${index + 1}</td>
-                      <td><span class="item-detail"><strong>${escapeHtml(row.item)}</strong>${detail}</span></td>
-                      ${type === "pharmacy" ? `<td class="num">${Number(row.quantity) || 1}</td>` : ""}
-                      <td class="money">${amountFormat(amount)}</td>
-                      <td class="money">${amountFormat(cgst)}</td>
-                      <td class="money">${amountFormat(sgst)}</td>
-                      <td class="money">${amountFormat(amount + cgst + sgst)}</td>
-                    </tr>
-                  `;
-                })
-                .join("")}
+              ${(() => {
+                const defaultPct = type === "pharmacy" ? 0 : 18;
+                const gstPercentValue = Number(totals?.gstPercentage ?? defaultPct);
+                const hasExplicitRowTaxes =
+                  rows.length > 0 &&
+                  rows.every(
+                    (row) =>
+                      row.taxableAmount !== undefined &&
+                      row.cgstAmount !== undefined &&
+                      row.sgstAmount !== undefined
+                  );
+                const useItemGst =
+                  type === "pharmacy" &&
+                  !hasExplicitRowTaxes &&
+                  rows.some(
+                    (row) =>
+                      row.gstPercentage !== undefined ||
+                      row.GstPercentage !== undefined ||
+                      row.gst !== undefined
+                  );
+                const lineBreakdowns = hasExplicitRowTaxes
+                  ? rows.map((row) => ({
+                      taxableAmount: Number(row.taxableAmount || 0),
+                      cgst: Number(row.cgstAmount || 0),
+                      sgst: Number(row.sgstAmount || 0),
+                      netAmount: Number(
+                        row.lineTotal ??
+                          Number(row.taxableAmount || 0) +
+                            Number(row.cgstAmount || 0) +
+                            Number(row.sgstAmount || 0)
+                      ),
+                    }))
+                  : getServiceLineBreakdowns(rows, {
+                      taxInclusive: Boolean(totals?.taxInclusive ?? type === "diagnostic"),
+                      gstRate: (Number.isFinite(gstPercentValue) ? gstPercentValue : defaultPct) / 100,
+                      useItemGst,
+                      discountPercent: Number(totals?.discountPercentage || 0),
+                    });
+                return rows
+                  .map((row, index) => {
+                    const breakdown = lineBreakdowns[index] || {
+                      taxableAmount: 0,
+                      cgst: 0,
+                      sgst: 0,
+                      netAmount: 0,
+                    };
+                    const detail =
+                      row.diagnosis && type !== "pharmacy"
+                        ? `<small>Diagnosis: ${escapeHtml(row.diagnosis)}</small>`
+                        : "";
+                    return `
+                      <tr>
+                        <td class="num">${index + 1}</td>
+                        <td><span class="item-detail"><strong>${escapeHtml(row.item)}</strong>${detail}</span></td>
+                        ${type === "pharmacy" ? `<td class="num">${Number(row.quantity) || 1}</td>` : ""}
+                        <td class="money">${amountFormat(breakdown.taxableAmount)}</td>
+                        <td class="money">${amountFormat(breakdown.cgst)}</td>
+                        <td class="money">${amountFormat(breakdown.sgst)}</td>
+                        <td class="money">${amountFormat(breakdown.netAmount)}</td>
+                      </tr>
+                    `;
+                  })
+                  .join("");
+              })()}
             </tbody>
             <tfoot>
               <tr>
                 <td colspan="${type === "pharmacy" ? 3 : 2}">Sub Total</td>
                 <td class="money">${amountFormat(totals.subtotal)}</td>
-                <td class="money">${amountFormat(totals.cgst)}</td>
-                <td class="money">${amountFormat(totals.sgst)}</td>
+                <td class="money">${amountFormat(totals.grossCgst ?? totals.cgst)}</td>
+                <td class="money">${amountFormat(totals.grossSgst ?? totals.sgst)}</td>
                 <td class="money">${amountFormat(totals.grossTotal ?? totals.total)}</td>
               </tr>
               <tr>
@@ -802,6 +875,7 @@ const printServiceInvoice = ({
             </tfoot>
           </table>
           ${isInvoicePaid ? `<div style="display: inline-block; margin: 16px 0; break-inside: avoid; border: 3px double #10b981; border-radius: 6px; padding: 4px 14px; color: #059669; font-size: 20px; font-weight: 900; letter-spacing: 2.5px; transform: rotate(-6deg); background: rgba(16,185,129,0.08); text-transform: uppercase; z-index: 10; pointer-events: none;">PAID</div>` : `<div style="display: inline-block; margin: 16px 0; break-inside: avoid; border: 3px double #f59e0b; border-radius: 6px; padding: 4px 14px; color: #b45309; font-size: 18px; font-weight: 900; letter-spacing: 2px; transform: rotate(-6deg); background: rgba(245,158,11,0.08); text-transform: uppercase; z-index: 10; pointer-events: none;">${escapeHtml(invoicePaymentStatus)}</div>`}
+          ${paymentInstructionsHtml(paymentInstructions)}
           <section class="foot">
             <p>${escapeHtml(footerNote)}<br />Print on: ${escapeHtml(invoiceDate)}</p>
             <div class="sign">Authorized Signature</div>
@@ -891,11 +965,11 @@ const getBillingPaymentStatus = async (bill) => {
 const hospitalPaymentAttempts = new Map();
 const hospitalPaymentsInFlight = new Map();
 
-const startBillingPayment = async (bill, paymentMode) => {
+const startBillingPayment = async (bill, paymentMode, options = {}) => {
   const billId = getBillingPaymentBillId(bill);
   if (!billId) throw new Error("Bill id is not available for payment.");
 
-  if (String(paymentMode || 'Cash').trim().toLowerCase() !== 'cash') {
+  if (!options.manual && String(paymentMode || 'Cash').trim().toLowerCase() !== 'cash') {
     if (hospitalPaymentsInFlight.has(String(billId))) return hospitalPaymentsInFlight.get(String(billId));
     const payment = (async () => {
       let attempt = hospitalPaymentAttempts.get(String(billId));
@@ -913,22 +987,37 @@ const startBillingPayment = async (bill, paymentMode) => {
         }
       }
       if (!attempt.order) {
-        attempt.order = await createHospitalPaymentOrder({ billingId: Number(billId), idempotencyKey: attempt.idempotencyKey });
+        const outstanding = firstValue(bill?.outstandingAmount, bill?.balanceAmount, bill?.dueAmount, bill?.remainingAmount);
+        const total = Number(firstValue(bill?.totalAmount, bill?.grandTotal, bill?.netAmount, bill?.totals?.total));
+        const paid = Number(firstValue(bill?.paidAmount, bill?.amountPaid, 0));
+        const amount = outstanding !== undefined && outstanding !== null && outstanding !== '' ? Number(outstanding) : total - paid;
+        if (!Number.isFinite(amount) || amount <= 0) throw new Error('Refresh the invoice to confirm its outstanding amount before payment.');
+        attempt.order = await createHospitalPaymentOrder({ billingId: Number(billId), amount: Math.round(amount * 100) / 100, idempotencyKey: attempt.idempotencyKey });
       }
       const { localOrderId } = readCheckoutOrder(attempt.order);
       if (!localOrderId) throw new Error('The payment response is missing its local order ID. Check payment status before retrying.');
       attempt.localOrderId = localOrderId;
-      const result = await runVerifiedCheckout({ response: attempt.order, verify: body => verifyHospitalPayment({ localOrderId, ...body }) });
+      await runVerifiedCheckout({ response: attempt.order, verify: body => verifyHospitalPayment({ localOrderId, ...body }) });
+      const verifiedInvoice = await getBillingPaymentStatus(bill);
+      if (billingPaymentStatus(verifiedInvoice).toLowerCase() !== 'paid') {
+        throw new Error('Payment confirmation or invoice allocation is pending. Check payment status before retrying.');
+      }
       hospitalPaymentAttempts.delete(String(billId));
-      return result;
+      return verifiedInvoice;
     })();
     hospitalPaymentsInFlight.set(String(billId), payment);
     try { return await payment; } finally { hospitalPaymentsInFlight.delete(String(billId)); }
   }
 
+  const payload = {
+    paymentMode: String(paymentMode || "Cash").trim(),
+    ...(options.amount != null ? { amount: Number(options.amount) } : {}),
+    ...(options.referenceNumber ? { referenceNumber: String(options.referenceNumber).trim() } : {}),
+  };
+
   return requestJson(API_ENDPOINTS.billing.payment.replace("{billId}", encodeURIComponent(String(billId))), {
     method: "PATCH",
-    body: JSON.stringify({ paymentMode: String(paymentMode || "Cash").trim() }),
+    body: JSON.stringify(payload),
   });
 };
 
@@ -1455,6 +1544,12 @@ const normalizeServiceBill = (bill = {}) => {
   const cgstAmount = readAmount(bill, ["cgstAmount", "CGSTAmount", "cgst", "CGST"], 0);
   const sgstAmount = readAmount(bill, ["sgstAmount", "SGSTAmount", "sgst", "SGST"], 0);
   const gstAmount = readAmount(bill, ["gstAmount", "GSTAmount", "gst", "GST", "taxAmount", "TaxAmount"], cgstAmount + sgstAmount);
+  const rawStatus = String(bill.paymentStatus || bill.PaymentStatus || bill.status || bill.Status || "").trim().toLowerCase();
+  const paidAmount = readAmount(bill, ["paidAmount", "PaidAmount"], rawStatus === "paid" ? totalAmount : 0);
+  const outstandingAmount = Math.max(
+    0,
+    readAmount(bill, ["outstandingAmount", "OutstandingAmount", "balanceDue", "BalanceDue"], totalAmount - paidAmount)
+  );
   return {
     ...bill,
     type,
@@ -1495,7 +1590,10 @@ const normalizeServiceBill = (bill = {}) => {
     netAmount: readAmount(bill, ["netAmount", "NetAmount"], totalAmount),
     payableAmount: readAmount(bill, ["payableAmount", "PayableAmount"], totalAmount),
     paymentAmount: readAmount(bill, ["paymentAmount", "PaymentAmount"], totalAmount),
-    paidAmount: readAmount(bill, ["paidAmount", "PaidAmount"], totalAmount),
+    paidAmount,
+    PaidAmount: paidAmount,
+    outstandingAmount,
+    OutstandingAmount: outstandingAmount,
     amount: readAmount(bill, ["amount", "Amount"], totalAmount),
     revenue: readAmount(bill, ["revenue", "Revenue"], totalAmount),
   };
@@ -1685,6 +1783,24 @@ function ReceptionBilling() {
   const [messageType, setMessageType] = useState("");
   const [fieldErrors, setFieldErrors] = useState({});
   const [invoice, setInvoice] = useState(null);
+  const [paymentCheckoutInvoice, setPaymentCheckoutInvoice] = useState(null);
+  const [manualPaymentInvoice, setManualPaymentInvoice] = useState(null);
+  const [invoicePaymentInstructions, setInvoicePaymentInstructions] = useState(null);
+  const [gatewayStatus, setGatewayStatus] = useState(null);
+  useEffect(() => {
+    let active = true;
+    loadInvoicePaymentSettings({ activeOnly: true }).then(settings => { if (active) setInvoicePaymentInstructions(settings.active); }).catch(() => {});
+    fetchHospitalPaymentGatewayStatus()
+      .then((response) => {
+        if (!active) return;
+        const status = unwrapPaymentData(response);
+        if (status && typeof status === "object" && "enabled" in status) {
+          setGatewayStatus(status);
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
   const getInitialBillingMode = () => {
     try {
       const qp = new URLSearchParams(location?.search || window.location.search || "");
@@ -1699,9 +1815,14 @@ function ReceptionBilling() {
 
   const [billingMode, setBillingMode] = useState(getInitialBillingMode);
   const [diagnosticRows, setDiagnosticRows] = useState([]);
+  const [diagnosticTaxConfig, setDiagnosticTaxConfig] = useState({
+    taxInclusive: true,
+    gstPercentage: 18,
+  });
   const [labMasterPriceList, setLabMasterPriceList] = useState([]);
   const [labMasterLoading, setLabMasterLoading] = useState(false);
   const [pharmacyRows, setPharmacyRows] = useState([]);
+  const [pharmacyTaxInclusive, setPharmacyTaxInclusive] = useState(false);
   const [pharmacyPrescriptionLoading, setPharmacyPrescriptionLoading] = useState(false);
   const [recentServiceBills, setRecentServiceBills] = useState(() => readScopedRecentServiceBills(receptionistScope));
   const paymentInFlight = useRef(false);
@@ -2001,6 +2122,7 @@ function ReceptionBilling() {
     const appointmentId = getAppointmentId(selectedAppointment);
     if (!appointmentId) {
       setDiagnosticRows([]);
+      setDiagnosticTaxConfig({ taxInclusive: true, gstPercentage: 18 });
       return;
     }
 
@@ -2008,7 +2130,35 @@ function ReceptionBilling() {
 
     const loadPrescribedTests = async () => {
       try {
-        const data = await requestJson(`Lab/orders?appointmentId=${encodeURIComponent(appointmentId)}`);
+        const [ordersResult, labTestsResult] = await Promise.allSettled([
+          requestJson(`Lab/orders?appointmentId=${encodeURIComponent(appointmentId)}`),
+          requestJson(`Billing/appointments/${encodeURIComponent(appointmentId)}/lab-tests`),
+        ]);
+        if (cancelled) return;
+
+        if (labTestsResult.status === "fulfilled") {
+          const labTaxData = unwrapBillingResponse(labTestsResult.value);
+          const nextInclusive =
+            labTaxData?.taxInclusive !== undefined
+              ? Boolean(labTaxData.taxInclusive)
+              : labTaxData?.TaxInclusive !== undefined
+              ? Boolean(labTaxData.TaxInclusive)
+              : true;
+          const nextGstPct = Number(
+            labTaxData?.gstPercentage ?? labTaxData?.GstPercentage ?? 18
+          );
+          setDiagnosticTaxConfig({
+            taxInclusive: nextInclusive,
+            gstPercentage: Number.isFinite(nextGstPct) ? nextGstPct : 18,
+          });
+        } else {
+          setDiagnosticTaxConfig({ taxInclusive: true, gstPercentage: 18 });
+        }
+
+        if (ordersResult.status !== "fulfilled") {
+          throw ordersResult.reason;
+        }
+        const data = ordersResult.value;
         const orders = parseList(data).filter(
           (order) =>
             String(order.appointmentId ?? order.AppointmentId ?? "") === String(appointmentId) &&
@@ -2073,42 +2223,138 @@ function ReceptionBilling() {
     if (billingMode !== "pharmacy") {
       setPharmacyPrescriptionLoading(false);
       setPharmacyRows([]);
+      setPharmacyTaxInclusive(false);
       return;
     }
 
     const appointmentId = getAppointmentId(selectedAppointment);
     if (!appointmentId) {
       setPharmacyRows([]);
+      setPharmacyTaxInclusive(false);
       return;
     }
 
     let cancelled = false;
     setPharmacyPrescriptionLoading(true);
 
-    requestJson(`Billing/appointments/${encodeURIComponent(appointmentId)}/prescription`)
-      .then((data) => {
+    Promise.allSettled([
+      requestJson(`Billing/appointments/${encodeURIComponent(appointmentId)}/dispensed-medicines`),
+      requestJson(`Billing/appointments/${encodeURIComponent(appointmentId)}/prescription`),
+    ])
+      .then(([dispensedResult, prescriptionResult]) => {
         if (cancelled) return;
-        const medicines = parseList(data?.medicines ?? data?.Medicines ?? []);
+        if (dispensedResult.status === "rejected" && prescriptionResult.status === "rejected") {
+          throw prescriptionResult.reason || dispensedResult.reason;
+        }
+        const dispensedData = dispensedResult.status === "fulfilled" ? unwrapBillingResponse(dispensedResult.value) : null;
+        const prescriptionData = prescriptionResult.status === "fulfilled" ? unwrapBillingResponse(prescriptionResult.value) : null;
+        setPharmacyTaxInclusive(
+          Boolean(dispensedData?.taxInclusive ?? dispensedData?.TaxInclusive ?? false)
+        );
+        const dispensedItems = parseList(
+          dispensedData?.dispensedMedicines ??
+          dispensedData?.DispensedMedicines ??
+          dispensedData?.dispensingItems ??
+          dispensedData?.medicines ??
+          dispensedData?.Medicines ??
+          dispensedData?.items ??
+          []
+        );
+        const prescribedItems = parseList(
+          prescriptionData?.medicines ??
+          prescriptionData?.Medicines ??
+          prescriptionData?.items ??
+          []
+        );
+
+        const prescribedByKey = new Map();
+        prescribedItems.forEach((item) => {
+          const itemId = item?.prescriptionItemId ?? item?.PrescriptionItemId ?? item?.id ?? item?.Id;
+          if (itemId != null && itemId !== "") prescribedByKey.set(`id:${itemId}`, item);
+          const nameKey = String(item?.medicineName ?? item?.MedicineName ?? "").trim().toLowerCase();
+          if (nameKey) prescribedByKey.set(`name:${nameKey}`, item);
+        });
+
+        const sourceItems = dispensedItems.length ? dispensedItems : prescribedItems;
+        const diagnosisLabel =
+          dispensedData?.diagnosis ??
+          dispensedData?.Diagnosis ??
+          prescriptionData?.diagnosis ??
+          prescriptionData?.Diagnosis ??
+          "Prescription";
 
         setPharmacyRows(
-          medicines
+          sourceItems
             .filter((medicine) =>
               String(medicine?.medicineName ?? medicine?.MedicineName ?? "").trim()
             )
-            .map((medicine, index) => ({
-              id: medicine.id ?? medicine.Id ?? `rx-${appointmentId}-${index}`,
-              prescriptionItemId: medicine.id ?? medicine.Id ?? null,
-              diagnosis: data?.diagnosis ?? data?.Diagnosis ?? "Prescription",
-              item: medicine.medicineName ?? medicine.MedicineName,
-              dosage: medicine.dosage ?? medicine.Dosage ?? "",
-              frequency: medicine.frequency ?? medicine.Frequency ?? "",
-              duration: medicine.duration ?? medicine.Duration ?? "",
-              notes: medicine.notes ?? medicine.Notes ?? "",
-              quantity: Math.max(1, Number(medicine.dispensedQuantity ?? medicine.DispensedQuantity ?? medicine.quantity ?? medicine.Quantity ?? medicine.prescribedQuantity ?? medicine.PrescribedQuantity ?? medicine.qty ?? medicine.Qty ?? 1) || 1),
-              unitPrice: Number(medicine.sellingPrice ?? medicine.SellingPrice ?? medicine.unitPrice ?? medicine.UnitPrice ?? 0),
-              price: Number(medicine.sellingPrice ?? medicine.SellingPrice ?? medicine.unitPrice ?? medicine.UnitPrice ?? 0),
-              source: "Prescription"
-            }))
+            .map((medicine, index) => {
+              const rxItemId = medicine.prescriptionItemId ?? medicine.PrescriptionItemId ?? medicine.id ?? medicine.Id ?? null;
+              const nameKey = String(medicine?.medicineName ?? medicine?.MedicineName ?? "").trim().toLowerCase();
+              const rxFallback =
+                (rxItemId != null ? prescribedByKey.get(`id:${rxItemId}`) : null) ||
+                prescribedByKey.get(`name:${nameKey}`) ||
+                {};
+              const quantity = Math.max(
+                1,
+                Number(
+                  medicine.dispensedQuantity ??
+                  medicine.DispensedQuantity ??
+                  medicine.quantity ??
+                  medicine.Quantity ??
+                  rxFallback.prescribedQuantity ??
+                  rxFallback.PrescribedQuantity ??
+                  medicine.prescribedQuantity ??
+                  medicine.PrescribedQuantity ??
+                  medicine.qty ??
+                  medicine.Qty ??
+                  1
+                ) || 1
+              );
+              const unitPrice = Number(
+                medicine.sellingPrice ??
+                medicine.SellingPrice ??
+                medicine.unitPrice ??
+                medicine.UnitPrice ??
+                medicine.price ??
+                medicine.Price ??
+                rxFallback.sellingPrice ??
+                rxFallback.SellingPrice ??
+                rxFallback.unitPrice ??
+                rxFallback.UnitPrice ??
+                0
+              );
+              const gstPercentage =
+                Number(
+                  medicine.gstPercentage ??
+                  medicine.GstPercentage ??
+                  medicine.gst ??
+                  medicine.Gst ??
+                  medicine.GST ??
+                  rxFallback.gstPercentage ??
+                  rxFallback.GstPercentage ??
+                  rxFallback.gst ??
+                  rxFallback.Gst ??
+                  rxFallback.GST ??
+                  0
+                ) || 0;
+              return {
+                id: rxItemId ?? `rx-${appointmentId}-${index}`,
+                prescriptionItemId: rxItemId,
+                stockBatchId: medicine.stockBatchId ?? medicine.StockBatchId ?? medicine.batchId ?? medicine.BatchId ?? null,
+                diagnosis: diagnosisLabel,
+                item: medicine.medicineName ?? medicine.MedicineName,
+                dosage: medicine.dosage ?? medicine.Dosage ?? rxFallback.dosage ?? rxFallback.Dosage ?? "",
+                frequency: medicine.frequency ?? medicine.Frequency ?? rxFallback.frequency ?? rxFallback.Frequency ?? "",
+                duration: medicine.duration ?? medicine.Duration ?? rxFallback.duration ?? rxFallback.Duration ?? "",
+                notes: medicine.notes ?? medicine.Notes ?? rxFallback.notes ?? rxFallback.Notes ?? "",
+                quantity,
+                unitPrice,
+                price: unitPrice,
+                gstPercentage,
+                source: dispensedItems.length ? "Dispensed" : "Prescription",
+              };
+            })
         );
       })
       .catch((error) => {
@@ -2136,7 +2382,20 @@ function ReceptionBilling() {
     ...row,
     quantity: billingMode === "pharmacy" ? Number(row.quantity) || 1 : 1,
   }));
-  const serviceDisplayTotals = getBillingTotals(serviceDisplayRows, form.discount);
+  const serviceTaxOptions =
+    billingMode === "pharmacy"
+      ? {
+          taxInclusive: pharmacyTaxInclusive,
+          useItemGst: true,
+          discountPercent: normalizeDiscountPercent(form.discount),
+        }
+      : {
+          taxInclusive: diagnosticTaxConfig.taxInclusive,
+          gstRate: (Number(diagnosticTaxConfig.gstPercentage) || 0) / 100,
+          discountPercent: normalizeDiscountPercent(form.discount),
+        };
+  const serviceDisplayTotals = getBillingTotals(serviceDisplayRows, form.discount, serviceTaxOptions);
+  const serviceDisplayBreakdowns = getServiceLineBreakdowns(serviceDisplayRows, serviceTaxOptions);
   const visibleRecentServiceBills = useMemo(
     () => {
       const patientQuery = billPatientSearch.trim().toLowerCase();
@@ -2175,7 +2434,7 @@ function ReceptionBilling() {
 
   const buildServiceInvoiceDetails = () => {
     const rows = getValidServiceRows();
-    const totals = getBillingTotals(rows, form.discount);
+    const totals = getBillingTotals(rows, form.discount, serviceTaxOptions);
     const hasAppointment = Boolean(selectedAppointment);
     const invoiceNo = `${billingMode === "pharmacy" ? "PH" : "DT"}-${String(Date.now()).slice(-8)}`;
     const createdAt = new Date().toISOString();
@@ -2230,15 +2489,80 @@ function ReceptionBilling() {
     const normalizedStatus = String(rawStatus || "Pending").trim();
     const isPaid = normalizedStatus.toLowerCase() === "paid";
     const paidDate = firstValue(payment.paidDate, payment.PaidDate, payment.completedAt, billData.paidDate, billData.PaidDate, isPaid ? new Date().toISOString() : "");
-    const billType = getServiceBillType(bill) === "pharmacy" || getServiceBillType(billData) === "pharmacy" ? "pharmacy" : "diagnostic";
-    const responseRows = normalizeServiceBillRows(billData, billType);
-    const originalRows = normalizeServiceBillRows(bill, billType);
-    const serviceLineItemAliases = buildServiceLineItemAliases(responseRows.length ? responseRows : originalRows, billType);
+    const resolvedTotalAmount = firstValue(
+      billData.totalAmount,
+      billData.TotalAmount,
+      billData.grandTotal,
+      billData.GrandTotal,
+      billData.netAmount,
+      billData.NetAmount,
+      bill.totalAmount,
+      bill.TotalAmount,
+      bill.grandTotal,
+      bill.GrandTotal,
+      bill.netAmount,
+      bill.NetAmount,
+      bill.amount,
+      bill.Amount,
+      billData.amount,
+      billData.Amount
+    );
+    const rawPaidAmount = firstValue(
+      billData.paidAmount,
+      billData.PaidAmount,
+      billData.totalPaid,
+      billData.TotalPaid,
+      billData.amountPaid,
+      billData.AmountPaid
+    );
+    const rawOutstandingAmount = firstValue(
+      billData.outstandingAmount,
+      billData.OutstandingAmount,
+      billData.balanceDue,
+      billData.BalanceDue,
+      billData.balanceAmount,
+      billData.BalanceAmount,
+      billData.dueAmount,
+      billData.DueAmount
+    );
+    const numericTotal = resolvedTotalAmount !== undefined ? Number(resolvedTotalAmount) : undefined;
+    const numericPaid =
+      rawPaidAmount !== undefined
+        ? Math.max(0, Number(rawPaidAmount))
+        : isPaid && numericTotal !== undefined
+          ? numericTotal
+          : undefined;
+    const numericOutstanding =
+      rawOutstandingAmount !== undefined
+        ? Math.max(0, Number(rawOutstandingAmount))
+        : numericTotal !== undefined && numericPaid !== undefined
+          ? Math.max(0, numericTotal - numericPaid)
+          : undefined;
+    const resolvedType = getServiceBillType(billData) !== "consultation" ? getServiceBillType(billData) : getServiceBillType(bill);
+    const serviceLineItemAliases = resolvedType === "consultation"
+      ? {}
+      : buildServiceLineItemAliases(
+          normalizeServiceBillRows(billData, resolvedType).length
+            ? normalizeServiceBillRows(billData, resolvedType)
+            : normalizeServiceBillRows(bill, resolvedType),
+          resolvedType
+        );
 
     return {
       ...bill,
       ...billData,
       ...serviceLineItemAliases,
+      ...(numericTotal !== undefined ? { totalAmount: numericTotal, TotalAmount: numericTotal, amount: numericTotal, Amount: numericTotal } : {}),
+      ...(numericPaid !== undefined ? { paidAmount: numericPaid, PaidAmount: numericPaid } : {}),
+      ...(numericOutstanding !== undefined ? { outstandingAmount: numericOutstanding, OutstandingAmount: numericOutstanding } : {}),
+      __sourcePath: bill.__sourcePath || billData.__sourcePath || (
+        resolvedType === "pharmacy"
+          ? "Billing/pharmacy"
+          : resolvedType === "diagnostic"
+            ? "Billing/lab"
+            : "Billing/op"
+      ),
+      backendSynced: true,
       payment,
       paymentMode,
       PaymentMode: paymentMode,
@@ -2249,12 +2573,29 @@ function ReceptionBilling() {
       Status: normalizedStatus,
       paidDate,
       PaidDate: paidDate,
-      transactionId: firstValue(payment.transactionId, payment.TransactionId, payment.providerReference, billData.transactionId, billData.TransactionId, bill.transactionId),
+      transactionId: firstValue(
+        payment.transactionId,
+        payment.TransactionId,
+        payment.providerReference,
+        payment.referenceNumber,
+        payment.ReferenceNumber,
+        billData.transactionId,
+        billData.TransactionId,
+        billData.referenceNumber,
+        billData.ReferenceNumber,
+        bill.transactionId
+      ),
       latestPaymentStatusCheckedAt: new Date().toISOString(),
     };
   };
 
   const applyBillPayment = async (bill, paymentMode) => {
+    if (String(paymentMode || 'Cash').toLowerCase() !== 'cash') {
+      const stored = storeRecentServiceBill(bill);
+      setRecentServiceBills(current => mergeRecentServiceBills(current, stored, [bill]));
+      setPaymentCheckoutInvoice(bill);
+      return bill;
+    }
     try {
       const paymentResponse = await startBillingPayment(bill, paymentMode);
       // Cash is recorded directly; online payments require gateway verification.
@@ -2289,34 +2630,59 @@ function ReceptionBilling() {
     }
   };
 
-  const recordExistingBillPayment = async (bill) => {
+  const openManualPaymentModal = (bill) => {
     if (paymentInFlight.current || !canCreateBill) return;
     const billId = getBillingPaymentBillId(bill);
     if (!billId) return;
-    const mode = bill.paymentMode || bill.PaymentMode || bill.paymentMethod || "Cash";
-    if (!window.confirm(`Confirm you have received ${formatCurrency(getSavedBillAmount(bill, 0))} via ${mode} for ${bill.billNumber || bill.invoiceNo || billId}?`)) return;
+    setManualPaymentInvoice(bill);
+  };
+
+  const submitManualBillPayment = async ({ bill, paymentMode, amount, referenceNumber }) => {
+    if (paymentInFlight.current || !canCreateBill) return null;
+    const sourceBill = manualPaymentInvoice ? { ...manualPaymentInvoice, ...bill } : bill;
+    const billId = getBillingPaymentBillId(sourceBill);
+    if (!billId) throw new Error("Bill id is not available for payment.");
+
     paymentInFlight.current = true;
     setRecordingPaymentId(String(billId));
     try {
-      const response = await getBillingPaymentStatus(bill);
-      const freshBill = mergePaymentResponse(bill, response, mode);
-      const paidBill = billingPaymentStatus(response).toLowerCase() === "paid"
-        ? freshBill : await applyBillPayment(freshBill, mode);
-      if (!paidBill) return;
-      const storedBills = storeRecentServiceBill(paidBill);
-      setRecentServiceBills((prev) => mergeRecentServiceBills(prev, storedBills, [paidBill]));
-      setInvoice(paidBill);
-      storeLatestInvoice(paidBill);
+      const paymentResponse = await startBillingPayment(sourceBill, paymentMode, {
+        manual: true,
+        amount,
+        referenceNumber,
+      });
+      const confirmedResponse = await getBillingPaymentStatus(sourceBill).catch(() => paymentResponse);
+      const nextBill = mergePaymentResponse(
+        mergePaymentResponse(sourceBill, paymentResponse, paymentMode),
+        confirmedResponse,
+        paymentMode
+      );
+      const latestStatus = billingPaymentStatus(nextBill).toLowerCase();
+      if (!["paid", "partiallypaid", "partially paid"].includes(latestStatus)) {
+        throw new Error("The backend did not confirm payment status. Refresh the bill and check payment history.");
+      }
+
+      const storedBills = storeRecentServiceBill(nextBill);
+      setRecentServiceBills((prev) => mergeRecentServiceBills(prev, storedBills, [nextBill]));
+      setInvoice(nextBill);
+      storeLatestInvoice(nextBill);
       setPaymentHistoryByBill((current) => {
         const next = { ...current };
         delete next[String(billId)];
         return next;
       });
-      showMessage("Payment recorded. The bill is Paid.", "success", { autoHide: true });
-      toast.success("Payment recorded. The bill is Paid.");
-    } catch (error) {
-      showMessage(error.message || "Unable to record payment.", "error");
-      toast.error(error.message || "Unable to record payment.");
+
+      const remaining = readAmount(
+        nextBill,
+        ["outstandingAmount", "OutstandingAmount", "balanceDue", "BalanceDue"],
+        0
+      );
+      const feedback = latestStatus === "paid" || remaining <= 0
+        ? "Payment recorded. The bill is Paid."
+        : `Partial payment of ${formatCurrency(amount)} recorded. Remaining balance: ${formatCurrency(remaining)}.`;
+      showMessage(feedback, "success", { autoHide: true });
+      toast.success(feedback);
+      return nextBill;
     } finally {
       paymentInFlight.current = false;
       setRecordingPaymentId("");
@@ -2333,8 +2699,11 @@ function ReceptionBilling() {
         setInvoice(nextBill);
         storeLatestInvoice(nextBill);
       }
-      showMessage(`Payment status: ${nextBill.paymentStatus || nextBill.status || "Pending"}`, "success", { autoHide: true });
-      toast.success(`Payment status: ${nextBill.paymentStatus || nextBill.status || "Pending"}`);
+      const statusText = formatPaymentStatusLabel(nextBill.paymentStatus || nextBill.status || "Pending") === "PARTIALLY PAID"
+        ? "Partially Paid"
+        : (nextBill.paymentStatus || nextBill.status || "Pending");
+      showMessage(`Payment status: ${statusText}`, "success", { autoHide: true });
+      toast.success(`Payment status: ${statusText}`);
       return nextBill;
     } catch (error) {
       showMessage(error.message || "Unable to check payment status.", "error");
@@ -2377,20 +2746,40 @@ function ReceptionBilling() {
   const buildServiceBillingPayload = (details) => {
     const isPharmacy = details.type === "pharmacy";
     const subtotal = Number(details.totals.subtotal || 0);
+    const grossTotal = Number(details.totals.grossTotal ?? details.totals.total ?? subtotal);
     const discountPercentage = normalizeDiscountPercent(form.discount);
-    const discount = getDiscountAmount(Number(details.totals.grossTotal ?? details.totals.total ?? subtotal), discountPercentage);
+    const discountAmount = Number(
+      details.totals.discountAmount ?? getDiscountAmount(grossTotal, discountPercentage)
+    );
     const appointmentId = Number(details.appointmentId || 0);
     const patientId = Number(details.patientId || selectedAppointment?.patientId || selectedAppointment?.PatientId || 0);
     const branchId = Number(details.branchId || receptionistScope.branchId || 0);
     const totalAmount = Number(details.totals.total || 0);
     const paymentMode = String(details.paymentMode || "Cash");
     const initialPaymentStatus = "Pending";
-    const labCharge = isPharmacy ? 0 : subtotal;
+    const labCharge = isPharmacy ? 0 : grossTotal;
     const medicineCharge = isPharmacy ? subtotal : 0;
     const lineItems = buildServiceLineItems(details.rows, details.type);
     const testNames = lineItems.map((item) => item.item).filter(Boolean).join(", ");
 
-    if (isPharmacy) return { appointmentId, patientId, branchId, discount, paymentMethod: paymentMode };
+    if (isPharmacy) {
+      return {
+        appointmentId,
+        patientId,
+        branchId,
+        discount: discountPercentage,
+        Discount: discountPercentage,
+        discountPercentage,
+        DiscountPercentage: discountPercentage,
+        discountAmount,
+        DiscountAmount: discountAmount,
+        paymentMode,
+        PaymentMode: paymentMode,
+        paymentMethod: paymentMode,
+        billingType: "Pharmacy",
+        BillingType: "Pharmacy",
+      };
+    }
 
     return {
       appointmentId,
@@ -2407,6 +2796,10 @@ function ReceptionBilling() {
       LabCharge: labCharge,
       medicineCharge,
       MedicineCharge: medicineCharge,
+      subTotal: subtotal,
+      SubTotal: subtotal,
+      taxableAmount: Number(details.totals.taxableAmount ?? subtotal),
+      TaxableAmount: Number(details.totals.taxableAmount ?? subtotal),
       lineItems,
       LineItems: lineItems,
       serviceItems: lineItems,
@@ -2427,12 +2820,22 @@ function ReceptionBilling() {
       TestName: isPharmacy ? "" : testNames,
       testNames: isPharmacy ? "" : testNames,
       TestNames: isPharmacy ? "" : testNames,
-      discount,
-      Discount: discount,
+      discount: discountPercentage,
+      Discount: discountPercentage,
+      discountAmount,
+      DiscountAmount: discountAmount,
       discountPercentage,
       DiscountPercentage: discountPercentage,
-      gstPercentage: 18,
-      GstPercentage: 18,
+      gstPercentage: Number(details.totals.gstPercentage ?? 18),
+      GstPercentage: Number(details.totals.gstPercentage ?? 18),
+      gstAmount: Number(details.totals.gst || 0),
+      GstAmount: Number(details.totals.gst || 0),
+      cgstAmount: Number(details.totals.cgst || 0),
+      CgstAmount: Number(details.totals.cgst || 0),
+      sgstAmount: Number(details.totals.sgst || 0),
+      SgstAmount: Number(details.totals.sgst || 0),
+      taxInclusive: Boolean(details.totals.taxInclusive),
+      TaxInclusive: Boolean(details.totals.taxInclusive),
       totalAmount,
       TotalAmount: totalAmount,
       paymentMode,
@@ -2507,12 +2910,11 @@ function ReceptionBilling() {
         if (backendRows.length) details.rows = backendRows;
         const backendTotal = readAmount(savedInvoice, AMOUNT_KEYS.total, NaN);
         if (!Number.isFinite(backendTotal)) throw new Error("The pharmacy bill was saved, but the response did not include its total. Refresh the bill list to view it before recording payment.");
-        details.totals = {
-          ...details.totals,
-          subtotal: readAmount(savedInvoice, ["subtotal", "Subtotal", "medicineCharge", "MedicineCharge"], backendTotal),
-          total: backendTotal,
-          grossTotal: readAmount(savedInvoice, ["grossTotal", "GrossTotal"], backendTotal),
-        };
+        details.totals = hydrateSavedServiceTotals(savedInvoice, details.totals);
+      } else if (details.type === "diagnostic") {
+        const backendRows = normalizeServiceBillRows(savedInvoice, "diagnostic");
+        if (backendRows.length) details.rows = backendRows;
+        details.totals = hydrateSavedServiceTotals(savedInvoice, details.totals);
       }
 
       const invoiceShape = {
@@ -2558,9 +2960,15 @@ function ReceptionBilling() {
         discountAmount: details.totals.discountAmount,
         grossTotal: details.totals.grossTotal,
         totalAmount: details.totals.total,
-        paidAmount: details.totals.total,
-        paymentStatus: payload.paymentStatus,
-        PaymentStatus: payload.PaymentStatus,
+        paidAmount: readAmount(
+          savedInvoice,
+          ["paidAmount", "PaidAmount"],
+          String(savedInvoice.status || savedInvoice.Status || "").toLowerCase() === "paid"
+            ? details.totals.total
+            : 0
+        ),
+        paymentStatus: savedInvoice.paymentStatus || savedInvoice.PaymentStatus || savedInvoice.status || savedInvoice.Status || payload.paymentStatus,
+        PaymentStatus: savedInvoice.paymentStatus || savedInvoice.PaymentStatus || savedInvoice.status || savedInvoice.Status || payload.PaymentStatus,
         paidDate: payload.paidDate,
         paymentMethod: details.paymentMode || "Cash",
         transactionId: savedInvoice.transactionId || savedInvoice.TransactionId || editingBill?.transactionId || `TXN-${Math.floor(100000 + Math.random() * 900000)}`,
@@ -2568,6 +2976,7 @@ function ReceptionBilling() {
       };
       const paymentInvoiceShape = await applyBillPayment(invoiceShape, details.paymentMode);
       if (!paymentInvoiceShape) return false;
+      const isCheckoutOpened = String(details.paymentMode || "Cash").trim().toLowerCase() !== "cash";
       setInvoice(paymentInvoiceShape);
       storeLatestInvoice(paymentInvoiceShape);
       if (details.type === "diagnostic") {
@@ -2578,7 +2987,13 @@ function ReceptionBilling() {
         });
       }
       setEditingBill(null);
-      showMessage(`${billingMode === "pharmacy" ? "Pharmacy" : "Diagnostic test"} bill ${canUpdate ? "updated" : "generated"} successfully`, "success", { autoHide: true });
+      showMessage(
+        isCheckoutOpened
+          ? `${billingMode === "pharmacy" ? "Pharmacy" : "Diagnostic test"} bill ${canUpdate ? "updated" : "generated"}. Complete Cashfree payment in the checkout dialog.`
+          : `${billingMode === "pharmacy" ? "Pharmacy" : "Diagnostic test"} bill ${canUpdate ? "updated" : "generated"} successfully`,
+        "success",
+        { autoHide: true }
+      );
       showTopNotification({
         message: `${billingMode === "pharmacy" ? "Pharmacy" : "Diagnostic"} bill of ${formatCurrency(details.totals.total)} is ${paymentInvoiceShape.paymentStatus || "Pending"} for ${details.patientName}.`,
         patientName: details.patientName,
@@ -2597,11 +3012,14 @@ function ReceptionBilling() {
       setDiagnosticRows([]);
       setPharmacyRows([]);
 
-      printServiceInvoice({ ...details, invoiceNo: paymentInvoiceShape.invoiceNo, paymentStatus: paymentInvoiceShape.paymentStatus || paymentInvoiceShape.status, autoPrint });
+      const latestStatus = String(paymentInvoiceShape.paymentStatus || paymentInvoiceShape.status || "").toLowerCase();
+      if (!isCheckoutOpened || latestStatus === "paid") {
+        printServiceInvoice({ ...details, paymentInstructions: invoicePaymentInstructions, invoiceNo: paymentInvoiceShape.invoiceNo, paymentStatus: paymentInvoiceShape.paymentStatus || paymentInvoiceShape.status, autoPrint });
+      }
       return true;
     }
 
-    printServiceInvoice({ ...details, autoPrint });
+    printServiceInvoice({ ...details, paymentInstructions: invoicePaymentInstructions, autoPrint });
     return true;
   };
 
@@ -2733,8 +3151,10 @@ function ReceptionBilling() {
       LabCharge: 0,
       medicineCharge: 0,
       MedicineCharge: 0,
-      discount,
-      Discount: discount,
+      discount: discountPercentage,
+      Discount: discountPercentage,
+      discountAmount: discount,
+      DiscountAmount: discount,
       discountPercentage,
       DiscountPercentage: discountPercentage,
       gstPercentage: 0,
@@ -2772,35 +3192,51 @@ function ReceptionBilling() {
         editingBill?.invoiceNumber ||
         editingBill?.billNumber ||
         fallbackOpInvoiceNo;
+      const opConsultationCharge = readAmount(invoiceData, ["consultationCharge", "ConsultationCharge"], consultationCharge);
+      const opSubTotal = readAmount(invoiceData, ["subTotal", "SubTotal", "subtotal"], subtotal);
+      const opDiscountPercentage = readAmount(invoiceData, ["discountPercentage", "DiscountPercentage"], discountPercentage);
+      const opDiscountAmount = readAmount(invoiceData, ["discountAmount", "DiscountAmount"], discount);
+      const opTaxableAmount = readAmount(invoiceData, ["taxableAmount", "TaxableAmount"], taxableAmount);
+      const opGstAmount = readAmount(invoiceData, ["gstAmount", "GSTAmount"], 0);
+      const opCgstAmount = readAmount(invoiceData, ["cgstAmount", "CGSTAmount"], 0);
+      const opSgstAmount = readAmount(invoiceData, ["sgstAmount", "SGSTAmount"], 0);
+      const opTotalAmount = readAmount(invoiceData, AMOUNT_KEYS.total, totalAmount);
+      const opPaidAmount = readAmount(invoiceData, ["paidAmount", "PaidAmount"], 0);
+      const opStatus =
+        invoiceData?.paymentStatus ||
+        invoiceData?.PaymentStatus ||
+        invoiceData?.status ||
+        invoiceData?.Status ||
+        body.paymentStatus;
       const nextInvoice = {
-        ...(invoiceData || {}),
-        ...(canUpdate ? editingBill : {}),
         ...body,
+        ...(canUpdate ? editingBill : {}),
+        ...(invoiceData || {}),
         invoiceNo: opInvoiceNo,
         invoiceNumber: opInvoiceNo,
         billNumber: opInvoiceNo,
-        consultationCharge,
-        consultationCharges: consultationCharge,
+        consultationCharge: opConsultationCharge,
+        consultationCharges: opConsultationCharge,
         medicineCharge: 0,
         medicineCharges: 0,
         labCharge: 0,
         labCharges: 0,
-        subtotal,
-        discountPercentage,
-        discountPercent: discountPercentage,
-        discountAmount: discount,
-        taxableAmount,
-        cgstAmount: 0,
-        sgstAmount: 0,
-        gstAmount: 0,
-        totalAmount,
-        grandTotal: totalAmount,
-        netAmount: totalAmount,
-        payableAmount: totalAmount,
-        paymentAmount: totalAmount,
-        paidAmount: totalAmount,
-        amount: totalAmount,
-        revenue: totalAmount,
+        subtotal: opSubTotal,
+        discountPercentage: opDiscountPercentage,
+        discountPercent: opDiscountPercentage,
+        discountAmount: opDiscountAmount,
+        taxableAmount: opTaxableAmount,
+        cgstAmount: opCgstAmount,
+        sgstAmount: opSgstAmount,
+        gstAmount: opGstAmount,
+        totalAmount: opTotalAmount,
+        grandTotal: opTotalAmount,
+        netAmount: opTotalAmount,
+        payableAmount: opTotalAmount,
+        paymentAmount: opTotalAmount,
+        paidAmount: opPaidAmount,
+        amount: opTotalAmount,
+        revenue: opTotalAmount,
         billingType: "OP",
         BillingType: "OP",
         invoiceType: "op",
@@ -2813,9 +3249,11 @@ function ReceptionBilling() {
         doctorName:
           invoiceData?.doctorName ||
           getAppointmentDoctorName(selectedAppointment),
-        paymentStatus: body.paymentStatus,
-        PaymentStatus: body.PaymentStatus,
-        paidDate: body.paidDate,
+        paymentStatus: opStatus,
+        PaymentStatus: opStatus,
+        status: opStatus,
+        Status: opStatus,
+        paidDate: invoiceData?.paidDate || invoiceData?.PaidDate || body.paidDate,
         paymentMethod: paymentMode,
         transactionId: invoiceData?.transactionId || invoiceData?.TransactionId || editingBill?.transactionId || `TXN-${Math.floor(100000 + Math.random() * 900000)}`,
         backendSynced: true,
@@ -2974,6 +3412,14 @@ function ReceptionBilling() {
     }
 
     let normalizedRows = normalizeServiceBillRows(bill, billType === "pharmacy" ? "pharmacy" : "diagnostic");
+    const billTaxPct =
+      bill.gstPercentage !== undefined || bill.GstPercentage !== undefined
+        ? readAmount(bill, ["gstPercentage", "GstPercentage"], 0)
+        : bill.gstAmount !== undefined && readAmount(bill, ["gstAmount", "GSTAmount"], 0) === 0
+        ? 0
+        : billType === "pharmacy"
+        ? 0
+        : 18;
     if (!normalizedRows.length) {
       const fallbackAmount =
         savedBillAmount ||
@@ -2985,31 +3431,54 @@ function ReceptionBilling() {
           id: `${billType}-fallback-${getInvoiceId(bill) || Date.now()}`,
           diagnosis: billType === "pharmacy" ? "Pharmacy" : "Lab",
           item: billType === "pharmacy" ? "Pharmacy Charges" : (readServiceBillTestNames(bill, billType)[0] || "Diagnostic Charges"),
-          unitPrice: getTaxableFromGstTotal(fallbackAmount),
+          unitPrice:
+            billType === "pharmacy" && billTaxPct > 0
+              ? getTaxableFromGstTotal(fallbackAmount, billTaxPct / 100)
+              : fallbackAmount,
           quantity: 1,
         }];
       }
     }
     normalizedRows = recoverDiagnosticRowsForBill(bill, normalizedRows);
+    const isInclusiveService =
+      billType === "pharmacy"
+        ? Boolean(bill.taxInclusive === true || bill.TaxInclusive === true)
+        : billTaxPct > 0 &&
+          (bill.taxInclusive === true ||
+            bill.TaxInclusive === true ||
+            Math.abs(
+              savedBillAmount +
+                readAmount(bill, ["discountAmount", "DiscountAmount"], 0) -
+                readAmount(bill, AMOUNT_KEYS.lab, savedBillAmount)
+            ) <= 0.05);
+    const useItemGstForBill =
+      billType === "pharmacy" &&
+      normalizedRows.some(
+        (row) => row.gstPercentage !== undefined || row.GstPercentage !== undefined
+      );
     const rowTotals = getBillingTotals(
       normalizedRows.map((row) => ({
         ...row,
         quantity: billType === "pharmacy" ? row.quantity : 1,
       })),
-      readDiscountPercent(bill, readAmount(bill, ["grossTotal", "GrossTotal", "subtotal", "Subtotal", "totalAmount", "TotalAmount"], 0))
+      readDiscountPercent(
+        bill,
+        readAmount(bill, ["grossTotal", "GrossTotal", "labCharge", "LabCharge", "totalAmount", "TotalAmount", "subtotal", "Subtotal"], 0)
+      ),
+      {
+        taxInclusive: isInclusiveService,
+        gstRate: billTaxPct / 100,
+        useItemGst: useItemGstForBill,
+      }
     );
     const storedTotals = bill.totals && typeof bill.totals === "object" ? bill.totals : {};
-    const grossTotal = savedBillAmount > 0 && normalizedRows.length === 1 ? savedBillAmount : Number(storedTotals.grossTotal ?? rowTotals.grossTotal);
-    const finalTotal = savedBillAmount || Number(storedTotals.total ?? rowTotals.total);
-    const totals = {
+    const totals = hydrateSavedServiceTotals(bill, {
       ...rowTotals,
       ...storedTotals,
-      grossTotal,
-      total: finalTotal,
-      discountAmount: Math.max(0, Number(storedTotals.discountAmount ?? rowTotals.discountAmount ?? 0)),
-    };
+    });
 
     printServiceInvoice({
+      paymentInstructions: invoicePaymentInstructions,
       type: billType === "pharmacy" ? "pharmacy" : "diagnostic",
       invoiceNo: bill.invoiceNo || bill.invoiceNumber || bill.billNumber,
       rows: normalizedRows,
@@ -3078,7 +3547,7 @@ function ReceptionBilling() {
       discount: formatAmountInput(
         readDiscountPercent(
           bill,
-          readAmount(bill, ["grossTotal", "GrossTotal", "subtotal", "Subtotal", "totalAmount", "TotalAmount"], 0)
+          readAmount(bill, ["grossTotal", "GrossTotal", "labCharge", "LabCharge", "totalAmount", "TotalAmount", "subtotal", "Subtotal"], 0)
         ),
         { emptyValue: "0" }
       ),
@@ -3190,12 +3659,20 @@ function ReceptionBilling() {
       getAppointmentPatientGender(selectedAppointment);
     const doctorName = activeInvoice.doctorName || getAppointmentDoctorName(selectedAppointment);
     const status = getInvoiceStatus(activeInvoice);
-    const normalizedPrintStatus = String(status || "Pending").trim();
-    const isPrintPaid = normalizedPrintStatus.toLowerCase() === "paid";
+    const normalizedPrintStatus = formatPaymentStatusLabel(status || "Pending");
+    const isPrintPaid = normalizedPrintStatus === "PAID";
+    const isPrintPartial = normalizedPrintStatus === "PARTIALLY PAID";
+    const printStatusLabel = isPrintPaid ? "Paid" : isPrintPartial ? "Partially Paid" : String(status || "Pending").trim();
     const stampStyle = isPrintPaid
       ? "border: 3px double #10b981; color: #059669; background: rgba(16,185,129,0.08); font-size: 20px; letter-spacing: 2.5px;"
-      : "border: 3px double #f59e0b; color: #b45309; background: rgba(245,158,11,0.08); font-size: 18px; letter-spacing: 2px;";
-    const paymentLineText = isPrintPaid ? "Payment received via" : "Payment initiated via";
+      : isPrintPartial
+        ? "border: 3px double #2563eb; color: #1d4ed8; background: rgba(37,99,235,0.08); font-size: 18px; letter-spacing: 2px;"
+        : "border: 3px double #f59e0b; color: #b45309; background: rgba(245,158,11,0.08); font-size: 18px; letter-spacing: 2px;";
+    const paymentLineText = isPrintPaid
+      ? "Payment received via"
+      : isPrintPartial
+        ? "Partial payment received via"
+        : "Payment initiated via";
     const paymentMode = activeInvoice.paymentMode || form.paymentMode || "-";
     const appointmentId = activeInvoice.appointmentId || form.appointmentId || "-";
     const tokenNumber =
@@ -3221,19 +3698,12 @@ function ReceptionBilling() {
       selectedAppointment?.Doctor?.Department ||
       "-";
     const invoiceDate = formatInvoiceDate(getInvoiceDate(activeInvoice));
-    const printDate = new Date().toLocaleString("en-IN", {
-      day: "2-digit",
-      month: "2-digit",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-    });
+    const printDate = formatUtcDateTimeIST(new Date());
     const branding = getClinicInvoiceBranding({ clinicId, clinicName });
     const logoUrl = branding.logoUrl;
     const headerTitle = branding.headerTitle || clinicName;
     const headerSubtitle = branding.headerSubtitle || "Clinic Management System";
-    const footerNote = branding.footerNote;
+    const footerNote = invoicePaymentInstructions?.footerText || branding.footerNote;
     const accentColor = branding.accentColor || "#12a4a1";
     const invoiceAmounts = getInvoiceAmounts({
       invoice: activeInvoice,
@@ -3582,11 +4052,12 @@ function ReceptionBilling() {
 
             <div class="payment">
               <span>${escapeHtml(paymentLineText)} <strong>${escapeHtml(paymentMode)}</strong></span>
-              <span>Status: <strong>${escapeHtml(status)}</strong></span>
+              <span>Status: <strong>${escapeHtml(printStatusLabel)}</strong></span>
             </div>
 
             <div style="display: inline-block; margin: 16px 0; break-inside: avoid; border-radius: 6px; padding: 4px 14px; font-weight: 900; transform: rotate(-6deg); text-transform: uppercase; z-index: 10; pointer-events: none; ${stampStyle}">${escapeHtml(normalizedPrintStatus)}</div>
             <section class="footer">
+              ${paymentInstructionsHtml(invoicePaymentInstructions)}
               <p class="foot-note">${escapeHtml(footerNote)}</p>
               <div class="signature">Authorized Signature</div>
             </section>
@@ -3681,6 +4152,37 @@ function ReceptionBilling() {
 
   return (
     <section className="rc-page rc-billing-page">
+      {manualPaymentInvoice && (
+        <ManualPaymentModal
+          key={`manual-${String(getBillingPaymentBillId(manualPaymentInvoice))}`}
+          invoice={manualPaymentInvoice}
+          canPay={canCreateBill}
+          onClose={() => setManualPaymentInvoice(null)}
+          onSubmit={submitManualBillPayment}
+        />
+      )}
+      {paymentCheckoutInvoice && <InvoicePaymentCheckout key={String(getBillingPaymentBillId(paymentCheckoutInvoice))} invoice={paymentCheckoutInvoice} canPay={canCreateBill} initialMethod={paymentCheckoutInvoice?.paymentMode || paymentCheckoutInvoice?.PaymentMode || form.paymentMode} onClose={() => setPaymentCheckoutInvoice(null)} onUpdated={async fresh => {
+        const mergedStatus = fresh?.paymentStatus || fresh?.PaymentStatus || fresh?.status || fresh?.Status || paymentCheckoutInvoice?.status || paymentCheckoutInvoice?.paymentStatus || 'Pending';
+        const fallbackType = String(fresh?.billingType || paymentCheckoutInvoice?.billingType || 'op').toLowerCase();
+        const next = {
+          ...paymentCheckoutInvoice,
+          ...fresh,
+          __sourcePath: paymentCheckoutInvoice?.__sourcePath || fresh?.__sourcePath || `billing/${fallbackType}`,
+          status: mergedStatus,
+          Status: mergedStatus,
+          paymentStatus: mergedStatus,
+          PaymentStatus: mergedStatus,
+          billingStatus: mergedStatus,
+          BillingStatus: mergedStatus,
+        };
+        const saved = storeRecentServiceBill(next);
+        setRecentServiceBills(current => mergeRecentServiceBills(current, saved, [next]));
+        setInvoice(next); storeLatestInvoice(next);
+        setPaymentHistoryByBill(current => { const updated = { ...current }; delete updated[String(getBillingPaymentBillId(next))]; return updated; });
+        if (String(mergedStatus).toLowerCase() === 'paid') {
+          toast.success(`${next.invoiceNumber || next.invoiceNo || next.billNumber || 'Invoice'} payment completed.`);
+        }
+      }} />}
       <div className="billing-bg-overlay" />
       <div className="billing-heartrate-wave compact-wave">
         <div className="billing-heartrate-telemetry-badge compact">
@@ -3895,7 +4397,24 @@ function ReceptionBilling() {
                 const canManageBill = hasBackendBillingId(bill) && billType !== "pharmacy" && String(bill.paymentStatus || bill.PaymentStatus || bill.status || bill.Status || "").toLowerCase() !== "paid";
                 const paymentHistoryKey = String(getBillingPaymentBillId(bill) || "");
                 const rawStatus = String(bill.paymentStatus || bill.PaymentStatus || bill.status || bill.Status || "Paid").trim();
-                const isCleared = rawStatus.toLowerCase() === "paid";
+                const paidAmount = Math.max(
+                  0,
+                  readAmount(bill, ["paidAmount", "PaidAmount", "amountPaid", "AmountPaid", "totalPaid", "TotalPaid"], 0)
+                );
+                const outstandingAmount = Math.max(
+                  0,
+                  readAmount(
+                    bill,
+                    ["outstandingAmount", "OutstandingAmount", "balanceDue", "BalanceDue", "balanceAmount", "BalanceAmount", "dueAmount", "DueAmount"],
+                    Math.max(0, amount - paidAmount)
+                  )
+                );
+                const isPartiallyPaid =
+                  ["partial", "partiallypaid", "partially paid"].includes(rawStatus.toLowerCase()) ||
+                  (paidAmount > 0 && outstandingAmount > 0);
+                const effectiveStatus = isPartiallyPaid ? "PartiallyPaid" : rawStatus;
+                const isCleared = effectiveStatus.toLowerCase() === "paid";
+                const isTerminalStatus = ["paid", "cancelled", "canceled", "voided"].includes(effectiveStatus.toLowerCase());
                 return (
                   <article className={`rc-latest-bill-row rc-bill-type-${billType}`} key={`${invoiceNo}-${index}`}>
                     <div className={`rc-latest-bill-pdf rc-instrument-capsule-${billType}`}>
@@ -3930,26 +4449,33 @@ function ReceptionBilling() {
                           <ShieldCheck size={13} /> PAID
                         </span>
                       ) : (
-                        <PaymentStatusBadge status={rawStatus} />
+                        <PaymentStatusBadge status={effectiveStatus} />
                       )}
                     </div>
                     <div className="rc-bill-amount-cell">
                       <b className="rc-bill-amount-text">{formatCurrency(amount)}</b>
+                      {!isCleared && paidAmount > 0 ? (
+                        <div className="rc-bill-amount-breakdown">
+                          <small className="rc-bill-paid-sub">Paid: {formatCurrency(paidAmount)}</small>
+                          <small className="rc-bill-due-sub">Due: {formatCurrency(outstandingAmount)}</small>
+                        </div>
+                      ) : null}
                     </div>
                     <div className="rc-latest-bill-actions">
-                      {rawStatus.toLowerCase() === "pending" && canCreateBill && paymentHistoryKey && (
+                      {!isTerminalStatus && canCreateBill && paymentHistoryKey && (
                         <button
                           type="button"
                           className="rc-payment-refresh-btn"
-                          onClick={() => recordExistingBillPayment(bill)}
+                          onClick={() => openManualPaymentModal(bill)}
                           disabled={Boolean(recordingPaymentId)}
-                          title="Record collected payment"
-                          aria-label="Record collected payment"
+                          title="Record manual payment"
+                          aria-label="Record manual payment"
                         >
                           <CreditCard size={14} />
                           {recordingPaymentId === paymentHistoryKey ? "Recording..." : "Record payment"}
                         </button>
                       )}
+                      {canCreateBill && getBillingPaymentBillId(bill) && !isTerminalStatus && <button type="button" className="rc-payment-history-btn" onClick={() => setPaymentCheckoutInvoice(bill)}><CreditCard size={14} />Pay invoice</button>}
                       <button
                         type="button"
                         className="rc-payment-refresh-btn"
@@ -3991,7 +4517,22 @@ function ReceptionBilling() {
                     ) : null}
                     {paymentHistoryByBill[paymentHistoryKey] !== undefined ? (
                       <div className="rc-payment-history-panel">
-                        <strong>Payment history</strong>
+                        <div className="rc-payment-history-heading">
+                          <strong>Payment history</strong>
+                          <button
+                            type="button"
+                            className="rc-payment-history-close"
+                            onClick={() => setPaymentHistoryByBill((current) => {
+                              const next = { ...current };
+                              delete next[paymentHistoryKey];
+                              return next;
+                            })}
+                            title="Close payment history"
+                            aria-label="Close payment history"
+                          >
+                            <X size={16} />
+                          </button>
+                        </div>
                         {paymentHistoryLoadingId === paymentHistoryKey ? (
                           <p>Loading payment transactions...</p>
                         ) : paymentHistoryByBill[paymentHistoryKey].length ? (
@@ -4001,8 +4542,8 @@ function ReceptionBilling() {
                                 <span>{payment.paymentMethod || payment.PaymentMethod || payment.method || payment.Method || "Payment"}</span>
                                 <span>{String(payment.paymentStatus || payment.PaymentStatus || payment.status || payment.Status || "-")}</span>
                                 <span>{formatCurrency(readAmount(payment, ["amount", "Amount", "paidAmount", "PaidAmount", "paymentAmount", "PaymentAmount"], 0))}</span>
-                                <span>{payment.paidDate || payment.PaidDate || payment.createdAt || payment.CreatedAt || payment.paymentDate || payment.PaymentDate || "-"}</span>
-                                <span>{payment.transactionId || payment.TransactionId || payment.reference || payment.Reference || "-"}</span>
+                                <span>{formatUtcDateTimeIST(payment.paidDate || payment.PaidDate || payment.createdAt || payment.CreatedAt || payment.paymentDate || payment.PaymentDate)}</span>
+                                <span>{payment.transactionId || payment.TransactionId || payment.referenceNumber || payment.ReferenceNumber || payment.reference || payment.Reference || "-"}</span>
                               </div>
                             ))}
                           </div>
@@ -4157,10 +4698,20 @@ function ReceptionBilling() {
                   onChange={(e) => setField("paymentMode", e.target.value)}
                   className={fieldErrors.paymentMode ? "is-invalid" : ""}
                 >
+                  <option value="Cashfree">
+                    {gatewayStatus?.enabled
+                      ? `Cashfree (${gatewayStatus.mode || "Test"} · UPI QR / Card / Link)`
+                      : gatewayStatus?.enabled === false
+                        ? "Cashfree (Unavailable)"
+                        : "Cashfree (Online)"}
+                  </option>
                   <option value="UPI">UPI</option>
                   <option value="Cash">Cash</option>
                   <option value="Card">Card</option>
                 </select>
+                {gatewayStatus?.enabled === false && String(form.paymentMode || "").toLowerCase() !== "cash" ? (
+                  <small className="rc-field-error">{gatewayStatus.reason || "Cashfree gateway is currently disabled."}</small>
+                ) : null}
                 {fieldErrors.paymentMode ? <small className="rc-field-error">{fieldErrors.paymentMode}</small> : null}
               </label>
               {billingMode === "consultation" ? (
@@ -4239,18 +4790,22 @@ function ReceptionBilling() {
                   <div className={`rc-service-grid rc-service-grid-head ${billingMode === "diagnostic" ? "is-diagnostic" : ""}`}>
                     <span>{billingMode === "pharmacy" ? "Selected Medicine" : "Selected Test"}</span>
                     {billingMode === "pharmacy" ? <span>Qty</span> : null}
-                    <span>Amount</span>
+                    <span>{billingMode === "diagnostic" && diagnosticTaxConfig.taxInclusive ? "Amount (Incl. GST)" : "Amount"}</span>
                     <span>CGST</span>
                     <span>SGST</span>
                     <span>Net Amount</span>
                     <span />
                   </div>
-                  {activeServiceRows.map((row) => {
+                  {activeServiceRows.map((row, rowIndex) => {
                     const rowQuantity = billingMode === "pharmacy" ? Number(row.quantity) || 1 : 1;
-                    const lineAmount = (Number(row.unitPrice) || 0) * rowQuantity;
-                    const lineCgst = lineAmount * HALF_GST_RATE;
-                    const lineSgst = lineAmount * HALF_GST_RATE;
-                    const lineTotal = lineAmount + lineCgst + lineSgst;
+                    const lineBreakdown = serviceDisplayBreakdowns[rowIndex] || {
+                      cgst: 0,
+                      sgst: 0,
+                      netAmount: (Number(row.unitPrice) || 0) * rowQuantity,
+                    };
+                    const lineCgst = lineBreakdown.cgst;
+                    const lineSgst = lineBreakdown.sgst;
+                    const lineTotal = lineBreakdown.netAmount;
                     return (
                       <div className={`rc-service-grid ${billingMode === "diagnostic" ? "is-diagnostic" : ""}`} key={row.id}>
                         <strong className="rc-service-item-name">
@@ -4300,7 +4855,18 @@ function ReceptionBilling() {
                   <div className={`rc-service-grid rc-service-total-row ${billingMode === "diagnostic" ? "is-diagnostic" : ""}`}>
                     <strong className="rc-service-total-label">Total</strong>
                     {billingMode === "pharmacy" ? <span /> : null}
-                    <strong>{formatCurrency(serviceDisplayTotals.subtotal)}</strong>
+                    <strong>
+                      {formatCurrency(
+                        (billingMode === "diagnostic" && diagnosticTaxConfig.taxInclusive) || (billingMode === "pharmacy" && pharmacyTaxInclusive)
+                          ? serviceDisplayTotals.taxableAmount ?? serviceDisplayTotals.subtotal
+                          : serviceDisplayTotals.subtotal
+                      )}
+                      {(billingMode === "diagnostic" && diagnosticTaxConfig.taxInclusive) || (billingMode === "pharmacy" && pharmacyTaxInclusive) ? (
+                        <small style={{ display: "block", fontSize: "11px", fontWeight: 500, color: "#64748b" }}>
+                          Taxable Value
+                        </small>
+                      ) : null}
+                    </strong>
                     <strong>{formatCurrency(serviceDisplayTotals.cgst)}</strong>
                     <strong>{formatCurrency(serviceDisplayTotals.sgst)}</strong>
                     <strong>{formatCurrency(serviceDisplayTotals.total)}</strong>

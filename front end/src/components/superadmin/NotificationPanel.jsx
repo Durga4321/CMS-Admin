@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { BellRing, CalendarDays, CheckCircle2, CreditCard, FileText, Receipt, Megaphone, Send, Trash2 } from "lucide-react";
 import { markNotificationRead } from "../../pages/SUPERADMIN/superAdminApi";
+import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
 
 function NotificationPanel({ items = [], onDelete = () => {}, onRead = () => {}, sentOnlyManual = false }) {
   const [activeNotification, setActiveNotification] = useState(null);
@@ -35,15 +36,7 @@ function NotificationPanel({ items = [], onDelete = () => {}, onRead = () => {},
   const getCreatedAt = (item = {}) => {
     const value = item.createdAt || item.date || item.timestamp;
     if (!value) return "-";
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return String(value);
-    return date.toLocaleString("en-IN", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    return formatUtcDateTimeIST(value, String(value));
   };
   const filteredItems = useMemo(() => {
     if (statusFilter === "Unread") return items.filter((item) => !isRead(item) && !isSent(item));
