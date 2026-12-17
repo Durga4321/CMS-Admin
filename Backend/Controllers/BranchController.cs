@@ -1,16 +1,16 @@
 using AuthDemo.Data;
 using AuthDemo.DTOs;
+using AuthDemo.Helpers;
 using AuthDemo.Models;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using System;
 using System.Data;
 using System.Linq;
 using System.Net.Http;
 using System.Security.Claims;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace AuthDemo.Controllers;
@@ -22,11 +22,16 @@ public class BranchController : ControllerBase
 {
     private readonly AppDbContext _context;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ILogger<BranchController>? _logger;
 
-    public BranchController(AppDbContext context, IHttpClientFactory httpClientFactory)
+    public BranchController(
+        AppDbContext context,
+        IHttpClientFactory httpClientFactory,
+        ILogger<BranchController>? logger = null)
     {
         _context = context;
         _httpClientFactory = httpClientFactory;
+        _logger = logger;
     }
 
     private int HospitalId =>
@@ -59,60 +64,23 @@ public class BranchController : ControllerBase
         return hospitalId.Value;
     }
 
-    private async Task<(PostalLocation? Location, string? Error)> LookupPostalCodeAsync(string? postalCode)
+    private async Task<(PostalLocation? Location, string? Error)> LookupPostalCodeAsync(
+        string? postalCode,
+        string? fallbackCity = null,
+        string? fallbackDistrict = null)
     {
-        var pin = postalCode?.Trim() ?? "";
-        if (!Regex.IsMatch(pin, @"^[1-9]\d{5}$"))
-            return (null, "Enter a valid 6-digit Indian PIN code.");
+        var lookup = await PostalLookupHelper.LookupAsync(
+            postalCode,
+            _logger,
+            HttpContext.RequestAborted,
+            fallbackCity,
+            fallbackDistrict);
 
-        try
-        {
-            using var response = await _httpClientFactory.CreateClient()
-                .GetAsync($"https://api.postalpincode.in/pincode/{pin}", HttpContext.RequestAborted);
+        if (lookup.Location == null)
+            return (null, lookup.ErrorMessage);
 
-            if (!response.IsSuccessStatusCode)
-                return (null, "Postal lookup service is temporarily unavailable. Please try again.");
-
-            await using var stream = await response.Content.ReadAsStreamAsync();
-            using var json = await JsonDocument.ParseAsync(stream, cancellationToken: HttpContext.RequestAborted);
-
-            if (json.RootElement.ValueKind != JsonValueKind.Array ||
-                json.RootElement.GetArrayLength() == 0)
-                return (null, "No postal information was returned for this PIN code.");
-
-            var result = json.RootElement[0];
-            if (!result.TryGetProperty("Status", out var status) ||
-                !string.Equals(status.GetString(), "Success", StringComparison.OrdinalIgnoreCase) ||
-                !result.TryGetProperty("PostOffice", out var offices) ||
-                offices.ValueKind != JsonValueKind.Array || offices.GetArrayLength() == 0)
-                return (null, "PIN code not found.");
-
-            var office = offices[0];
-            static string Get(JsonElement obj, string property) =>
-                obj.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String
-                    ? value.GetString()?.Trim() ?? "" : "";
-
-            var district = Get(office, "District");
-            var block = Get(office, "Block");
-            var city = !string.IsNullOrWhiteSpace(block) &&
-                       !block.Equals("NA", StringComparison.OrdinalIgnoreCase) &&
-                       !block.Equals("N/A", StringComparison.OrdinalIgnoreCase)
-                ? block : district;
-
-            return (new PostalLocation(city, district, Get(office, "State"), Get(office, "Country")), null);
-        }
-        catch (OperationCanceledException) when (!HttpContext.RequestAborted.IsCancellationRequested)
-        {
-            return (null, "Postal lookup timed out. Please try again.");
-        }
-        catch (HttpRequestException)
-        {
-            return (null, "Unable to connect to the postal lookup service. Please try again.");
-        }
-        catch (JsonException)
-        {
-            return (null, "Postal lookup returned an invalid response. Please try again.");
-        }
+        var loc = lookup.Location;
+        return (new PostalLocation(loc.City, loc.District, loc.State, loc.Country), null);
     }
 
     // Call only inside a Serializable transaction after locking the Hospital row.
@@ -147,7 +115,7 @@ public class BranchController : ControllerBase
         if (hospitalId <= 0) return BadRequest(new { message = "Create your clinic first or refresh your login." });
         if (dto == null) return BadRequest(new { message = "Branch details are required." });
 
-        var (location, error) = await LookupPostalCodeAsync(dto.PostalCode);
+        var (location, error) = await LookupPostalCodeAsync(dto.PostalCode, dto.City, dto.District);
         if (error != null) return BadRequest(new { message = error });
 
         await using var tx = await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
@@ -232,7 +200,7 @@ public class BranchController : ControllerBase
             .FirstOrDefaultAsync(x => x.Id == id && x.HospitalId == hospitalId);
         if (branch == null) return NotFound();
 
-        var (location, error) = await LookupPostalCodeAsync(dto.PostalCode);
+        var (location, error) = await LookupPostalCodeAsync(dto.PostalCode, dto.City, dto.District);
         if (error != null) return BadRequest(new { message = error });
 
         branch.Name = dto.Name;
