@@ -6,8 +6,11 @@ using MailKit;
 using MailKit.Net.Smtp;
 using MailKit.Security;
 using MimeKit;
+using AuthDemo.Data;
 using AuthDemo.Services;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -18,12 +21,18 @@ public class EmailHelper
     private readonly IConfiguration _config;
     private readonly ILogger<EmailHelper>? _logger;
     private readonly IHostEnvironment? _environment;
+    private readonly IServiceScopeFactory? _scopeFactory;
 
-    public EmailHelper(IConfiguration config, ILogger<EmailHelper>? logger = null, IHostEnvironment? environment = null)
+    public EmailHelper(
+        IConfiguration config,
+        ILogger<EmailHelper>? logger = null,
+        IHostEnvironment? environment = null,
+        IServiceScopeFactory? scopeFactory = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _logger = logger;
         _environment = environment;
+        _scopeFactory = scopeFactory;
     }
 
     public async Task SendEmail(string toEmail, string otp)
@@ -226,6 +235,47 @@ public class EmailHelper
         var portText = FirstNonEmpty("Smtp:Port", "EmailSettings:Port");
         var fromEmail = FirstNonEmpty("Smtp:FromEmail", "EmailSettings:FromEmail", "EmailSettings:Email") ?? username;
         var fromName = FirstNonEmpty("Smtp:FromName", "EmailSettings:FromName") ?? "Clinic Management System";
+
+        // Fall back to SuperAdmin-configured Email Settings in the database when
+        // SMTP credentials are not supplied via environment variables / appsettings.
+        if ((string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password)) &&
+            _scopeFactory != null)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetService<AppDbContext>();
+            var dbSetting = db != null
+                ? await db.Settings.AsNoTracking().FirstOrDefaultAsync()
+                : null;
+
+            if (dbSetting != null)
+            {
+                var dbEnabled =
+                    dbSetting.EmailNotificationsEnabled ||
+                    string.IsNullOrWhiteSpace(dbSetting.EmailStatus) ||
+                    string.Equals(dbSetting.EmailStatus, "Enabled", StringComparison.OrdinalIgnoreCase);
+
+                if (dbEnabled &&
+                    !string.IsNullOrWhiteSpace(dbSetting.SmtpUsername) &&
+                    !string.IsNullOrWhiteSpace(dbSetting.SmtpPassword))
+                {
+                    if (string.IsNullOrWhiteSpace(username))
+                        username = dbSetting.SmtpUsername.Trim();
+                    if (string.IsNullOrWhiteSpace(password))
+                        password = dbSetting.SmtpPassword;
+                    if (!string.IsNullOrWhiteSpace(dbSetting.SmtpHost))
+                        host = dbSetting.SmtpHost.Trim();
+                    if (dbSetting.SmtpPort is > 0 and <= 65535)
+                        portText = dbSetting.SmtpPort.Value.ToString(CultureInfo.InvariantCulture);
+                    if (!string.IsNullOrWhiteSpace(dbSetting.FromEmail))
+                        fromEmail = dbSetting.FromEmail.Trim();
+                    else if (string.IsNullOrWhiteSpace(fromEmail))
+                        fromEmail = username;
+                    if (string.IsNullOrWhiteSpace(FirstNonEmpty("Smtp:FromName", "EmailSettings:FromName")) &&
+                        !string.IsNullOrWhiteSpace(dbSetting.SenderName))
+                        fromName = dbSetting.SenderName.Trim();
+                }
+            }
+        }
 
         if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password) ||
             string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(fromEmail) ||
