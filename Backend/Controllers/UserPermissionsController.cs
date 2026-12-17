@@ -1,5 +1,6 @@
 
 using System.Security.Claims;
+using AuthDemo.Authorization;
 using AuthDemo.Data;
 using AuthDemo.DTOs;
 using AuthDemo.Models;
@@ -284,6 +285,27 @@ public class UserPermissionsController : ControllerBase
                 })
                 .ToListAsync();
 
+            if (adminPermissions.Count == 0)
+            {
+                var defaultAdminPermissions = PermissionModules.AdminModules
+                    .OrderBy(module => module)
+                    .Select(module => new
+                    {
+                        id = 0,
+                        hospitalId = hospitalId.Value,
+                        adminUserId = userId.Value,
+                        roleName = "Admin",
+                        module,
+                        canView = true,
+                        canCreate = true,
+                        canEdit = true,
+                        canDelete = true
+                    })
+                    .ToList();
+
+                return Ok(defaultAdminPermissions);
+            }
+
             return Ok(adminPermissions);
         }
 
@@ -326,6 +348,27 @@ public class UserPermissionsController : ControllerBase
                 canDelete = x.CanDelete
             })
             .ToListAsync();
+
+        if (staffPermissions.Count == 0)
+        {
+            var defaultStaffPermissions = PermissionModules.GetDefaultModulesForRole(role)
+                .OrderBy(module => module)
+                .Select(module => new
+                {
+                    id = 0,
+                    hospitalId = staffHospitalId.Value,
+                    userId = userId.Value,
+                    roleName = role,
+                    module,
+                    canView = true,
+                    canCreate = true,
+                    canEdit = true,
+                    canDelete = true
+                })
+                .ToList();
+
+            return Ok(defaultStaffPermissions);
+        }
 
         return Ok(staffPermissions);
     }

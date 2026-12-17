@@ -753,7 +753,10 @@ export const superAdminRequest = async (path, options = {}) => {
       getValidationMessage(payload) ||
       pick(payload, ["message", "error", "title"], "") ||
       `Request failed with status ${response.status}`;
-    throw new Error(message);
+    const requestError = new Error(message);
+    requestError.status = response.status;
+    requestError.payload = payload;
+    throw requestError;
   }
 
   return payload;
@@ -3032,12 +3035,16 @@ const uniqueAuditLogs = (logs = []) => {
   });
 };
 
+const isSuperAdminJwtSession = () =>
+  String(readJwtRole() || "").trim().toLowerCase().replace(/[\s_-]+/g, "") === "superadmin";
+
 export const fetchAuditLogs = async (filters = {}) => {
   const query = buildAuditLogQuery(filters);
+  const isSuperAdmin = isSuperAdminJwtSession();
   const [auditResult, usersResult, adminsResult, doctorsResult] = await Promise.allSettled([
     superAdminRequest(`${SUPER_ADMIN_API.auditLogs}${query}`),
-    superAdminRequest(SUPER_ADMIN_API.users),
-    superAdminRequest(SUPER_ADMIN_API.admins),
+    isSuperAdmin ? Promise.resolve([]) : superAdminRequest(SUPER_ADMIN_API.users),
+    isSuperAdmin ? superAdminRequest(SUPER_ADMIN_API.admins) : Promise.resolve([]),
     superAdminRequest("Doctor"),
   ]);
 
@@ -3067,10 +3074,11 @@ export const fetchAuditLogs = async (filters = {}) => {
 
 export const fetchLoginHistory = async (filters = {}) => {
   const query = buildAuditLogQuery(filters);
+  const isSuperAdmin = isSuperAdminJwtSession();
   const [loginResult, usersResult, adminsResult, doctorsResult] = await Promise.allSettled([
     superAdminRequest(`${SUPER_ADMIN_API.loginHistory}${query}`),
-    superAdminRequest(SUPER_ADMIN_API.users),
-    superAdminRequest(SUPER_ADMIN_API.admins),
+    isSuperAdmin ? Promise.resolve([]) : superAdminRequest(SUPER_ADMIN_API.users),
+    isSuperAdmin ? superAdminRequest(SUPER_ADMIN_API.admins) : Promise.resolve([]),
     superAdminRequest("Doctor"),
   ]);
 

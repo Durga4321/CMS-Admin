@@ -41,8 +41,11 @@ const getRoleModules = (role = "Doctor") =>
 const getDisplayModules = (role = "Doctor") => getRoleModules(role);
 
 const getToken = () =>
+  sessionStorage.getItem("adminToken") ||
   localStorage.getItem("adminToken") ||
+  sessionStorage.getItem("token") ||
   localStorage.getItem("token") ||
+  sessionStorage.getItem("receptionistToken") ||
   localStorage.getItem("receptionistToken") ||
   "";
 

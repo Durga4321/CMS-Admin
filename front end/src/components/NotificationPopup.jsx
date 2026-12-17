@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bell, ExternalLink } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { fetchNotifications, markNotificationRead } from "../pages/SUPERADMIN/superAdminApi";
 import { Trash2 } from "lucide-react";
+import { readJwtClaims } from "../config/api";
+import { getRoleSessionToken } from "../profile/sessionProfile";
+import { fetchMySubscription } from "../utils/subscriptionFlow";
 import { resolveNotificationPath } from "../utils/notificationNavigation";
 import "./NotificationPopup.css";
 
@@ -202,8 +205,25 @@ function NotificationPopup({ isSuperAdmin = false }) {
   const [error, setError] = useState("");
   const ref = useRef(null);
   const navigate = useNavigate();
+  const location = useLocation();
   const role = useMemo(() => normalizeRole(getCurrentRole()), []);
-  const shouldFetchNotifications = isSuperAdmin || ADMIN_ROLES.includes(role);
+  const pathname = String(location.pathname || "").toLowerCase();
+  const isOnboardingPath = ["/clinic/setup", "/subscription", "/unauthorized"].some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
+  );
+  const roleToken = isSuperAdmin ? getRoleSessionToken("superadmin") : getRoleSessionToken("admin");
+  const claims = readJwtClaims(roleToken) || {};
+  const hasAdminClinic = Boolean(
+    claims.HospitalId ||
+    claims.hospitalId ||
+    claims.ClinicId ||
+    claims.clinicId ||
+    localStorage.getItem("hospitalId") ||
+    sessionStorage.getItem("hospitalId")
+  );
+  const shouldFetchNotifications =
+    Boolean(roleToken) &&
+    (isSuperAdmin || (ADMIN_ROLES.includes(role) && hasAdminClinic && !isOnboardingPath));
 
   const loadNotifications = useCallback(async () => {
     if (!shouldFetchNotifications) {
@@ -211,7 +231,7 @@ function NotificationPopup({ isSuperAdmin = false }) {
       setActiveNotification(null);
       setLoading(false);
       setError("");
-      return;
+      return true;
     }
 
     setLoading(true);
@@ -233,8 +253,15 @@ function NotificationPopup({ isSuperAdmin = false }) {
             : item
         );
       setNotifications(filtered);
+      return true;
     } catch (requestError) {
+      if (requestError?.status === 401 || requestError?.status === 403) {
+        setNotifications([]);
+        setError("");
+        return false;
+      }
       setError(requestError.message || "Unable to load notifications.");
+      return true;
     } finally {
       setLoading(false);
     }
@@ -249,20 +276,62 @@ function NotificationPopup({ isSuperAdmin = false }) {
       return undefined;
     }
 
-    loadNotifications();
+    let active = true;
+    let intervalId = null;
+    let onFocusHandler = null;
 
-    const interval = window.setInterval(() => {
-      loadNotifications();
-    }, 30000);
+    const stopPolling = () => {
+      active = false;
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+      if (onFocusHandler) {
+        window.removeEventListener("focus", onFocusHandler);
+        onFocusHandler = null;
+      }
+    };
 
-    const onFocus = () => loadNotifications();
-    window.addEventListener("focus", onFocus);
+    const runLoad = async () => {
+      if (!active) return;
+      const shouldContinue = await loadNotifications();
+      if (!shouldContinue) {
+        stopPolling();
+      }
+    };
+
+    const startPolling = async () => {
+      if (!isSuperAdmin) {
+        try {
+          const sub = await fetchMySubscription();
+          if (!active) return;
+          if (String(sub?.status || "").trim().toLowerCase() !== "active") {
+            setNotifications([]);
+            return;
+          }
+        } catch {
+          if (active) setNotifications([]);
+          return;
+        }
+      }
+
+      if (!active) return;
+      await runLoad();
+      if (!active) return;
+
+      intervalId = window.setInterval(runLoad, 30000);
+      onFocusHandler = () => {
+        runLoad();
+      };
+      window.addEventListener("focus", onFocusHandler);
+    };
+
+    startPolling();
 
     return () => {
-      window.clearInterval(interval);
-      window.removeEventListener("focus", onFocus);
+      stopPolling();
     };
-  }, [loadNotifications, shouldFetchNotifications]);
+  }, [isSuperAdmin, loadNotifications, shouldFetchNotifications]);
 
   useEffect(() => {
     const handleClickOutside = (event) => {

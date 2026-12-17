@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { apiUrl } from "../config/api";
+import { apiUrl, readJwtClaims } from "../config/api";
 import { getRoleProfile, getRoleSessionToken } from "../profile/sessionProfile";
 
 const syncingKeys = new Set();
@@ -185,8 +185,25 @@ const isAdminAppPath = () => {
   );
 };
 
+const hasAdminClinicAssignment = (profile = {}) => {
+  const claims = readJwtClaims(getRoleSessionToken("admin")) || {};
+  return Boolean(
+    profile.hospitalId ||
+      profile.clinicId ||
+      profile.assignedClinicId ||
+      claims.HospitalId ||
+      claims.hospitalId ||
+      claims.ClinicId ||
+      claims.clinicId ||
+      getSessionValue("hospitalId") ||
+      getSessionValue("clinicId")
+  );
+};
+
 const shouldSkipAdminPermissionSync = (profile = {}) =>
-  isSuperAdminPermissionProfile(profile) || (!isAdminPermissionProfile(profile) && isAdminAppPath());
+  isSuperAdminPermissionProfile(profile) ||
+  (!isAdminPermissionProfile(profile) && isAdminAppPath()) ||
+  (isAdminPermissionProfile(profile) && !hasAdminClinicAssignment(profile));
 
 const normalizeModuleName = (module, index = 0) => {
   const value =

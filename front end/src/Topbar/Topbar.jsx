@@ -79,7 +79,9 @@ import "./Topbar.css";
 import NotificationPopup from "../components/NotificationPopup";
 import ThemePicker from "../components/ThemePicker";
 import UserProfileMenu from "../profile/UserProfileMenu";
-import { apiUrl } from "../config/api";
+import { apiUrl, readJwtClaims } from "../config/api";
+import { getRoleSessionToken } from "../profile/sessionProfile";
+import { fetchMySubscription } from "../utils/subscriptionFlow";
 import {
   adminModuleSearchItems,
   searchModuleItems,
@@ -87,10 +89,21 @@ import {
 } from "../utils/moduleSearch";
 
 const DASHBOARD_API = apiUrl("Dashboard");
+const ONBOARDING_PATHS = ["/clinic/setup", "/subscription", "/unauthorized"];
 
-const getAdminToken = () =>
-  localStorage.getItem("adminToken") ||
-  localStorage.getItem("token");
+const getAdminToken = () => getRoleSessionToken("admin");
+
+const hasAdminClinic = (token) => {
+  const claims = readJwtClaims(token) || {};
+  return Boolean(
+    claims.HospitalId ||
+    claims.hospitalId ||
+    claims.ClinicId ||
+    claims.clinicId ||
+    localStorage.getItem("hospitalId") ||
+    sessionStorage.getItem("hospitalId")
+  );
+};
 
 const getActivityCount = (data) => {
   const activities =
@@ -154,22 +167,54 @@ function Topbar({ onMenu }) {
   };
 
   useEffect(() => {
-    if (isSuperAdmin) {
+    const pathname = String(location.pathname || "").toLowerCase();
+    const isOnboardingPath = ONBOARDING_PATHS.some(
+      (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
+    );
+    const token = getAdminToken();
+    const isAdminSession = !isSuperAdmin && Boolean(token) && (!sessionRole || sessionRole === "admin" || sessionRole === "clinicadmin");
+
+    if (!isAdminSession || isOnboardingPath || !hasAdminClinic(token)) {
       setActivityCount(0);
       return undefined;
     }
 
     let active = true;
+    let intervalId = null;
+    let onFocusHandler = null;
+
+    const stopPolling = () => {
+      active = false;
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+      if (onFocusHandler) {
+        window.removeEventListener("focus", onFocusHandler);
+        onFocusHandler = null;
+      }
+    };
 
     const loadActivityCount = async () => {
+      if (!active) return;
       try {
-        const token = getAdminToken();
+        const currentToken = getAdminToken();
+        if (!currentToken) {
+          stopPolling();
+          return;
+        }
         const response = await fetch(DASHBOARD_API, {
           headers: {
             "ngrok-skip-browser-warning": "true",
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            Authorization: `Bearer ${currentToken}`,
           },
         });
+
+        if (response.status === 401 || response.status === 403) {
+          stopPolling();
+          if (active) setActivityCount(0);
+          return;
+        }
 
         if (!response.ok) return;
 
@@ -180,16 +225,28 @@ function Topbar({ onMenu }) {
       }
     };
 
-    loadActivityCount();
-    const intervalId = window.setInterval(loadActivityCount, 30000);
-    window.addEventListener("focus", loadActivityCount);
+    fetchMySubscription()
+      .then((sub) => {
+        if (!active) return;
+        const isSubActive = String(sub?.status || "").trim().toLowerCase() === "active";
+        if (!isSubActive) {
+          setActivityCount(0);
+          return;
+        }
+
+        loadActivityCount();
+        intervalId = window.setInterval(loadActivityCount, 30000);
+        onFocusHandler = () => loadActivityCount();
+        window.addEventListener("focus", onFocusHandler);
+      })
+      .catch(() => {
+        if (active) setActivityCount(0);
+      });
 
     return () => {
-      active = false;
-      window.clearInterval(intervalId);
-      window.removeEventListener("focus", loadActivityCount);
+      stopPolling();
     };
-  }, [isSuperAdmin]);
+  }, [isSuperAdmin, sessionRole, location.pathname]);
 
   return (
 

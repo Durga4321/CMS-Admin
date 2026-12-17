@@ -15,7 +15,7 @@
 
 !**/.env.example
 **/appsettings.Development.json
-**/appsettings.Production.json
+**/appsettings.*.local.json
 **/secrets.json
 
 # Logs and temporary files
