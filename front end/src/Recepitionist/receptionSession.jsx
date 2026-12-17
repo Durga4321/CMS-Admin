@@ -1,7 +1,9 @@
+import { getRoleSessionToken } from "../profile/sessionProfile";
 export const RECEPTIONIST_ROLE = "receptionist";
 
-export const getReceptionToken = () =>
-  localStorage.getItem("receptionistToken") || localStorage.getItem("token");
+const sessionValue = (key) => sessionStorage.getItem(key) || localStorage.getItem(key) || "";
+
+export const getReceptionToken = () => getRoleSessionToken("receptionist");
 
 export const decodeJwtPayload = (token) => {
   try {
@@ -27,10 +29,11 @@ export const getClaim = (claims, ...keys) => {
 export const getReceptionistProfile = () => {
   const token = getReceptionToken();
   const claims = decodeJwtPayload(token);
+  if (!token) return { token: "", id: "", userId: "", role: "", hospitalId: "", branchId: "", name: "", email: "" };
   const email =
-    localStorage.getItem("receptionistEmail") || getClaim(claims, "email") || "";
+    sessionValue("receptionistEmail") || getClaim(claims, "email") || "";
   const name =
-    localStorage.getItem("receptionistName") ||
+    sessionValue("receptionistName") ||
     getClaim(
       claims,
       "name",
@@ -38,45 +41,28 @@ export const getReceptionistProfile = () => {
     ) ||
     email;
   const hospitalName =
-    localStorage.getItem("hospitalName") ||
-    localStorage.getItem("clinicName") ||
+    sessionValue("hospitalName") ||
+    sessionValue("clinicName") ||
     getClaim(claims, "HospitalName", "hospitalName", "ClinicName", "clinicName") ||
     "";
-  const hospitalId =
-    localStorage.getItem("hospitalId") ||
-    localStorage.getItem("clinicId") ||
-    getClaim(
-      claims,
-      "HospitalId",
-      "hospitalId",
-      "ClinicId",
-      "clinicId",
-      "hospital_id",
-      "clinic_id"
-    ) ||
-    "";
+  const hospitalId = getClaim(claims, "HospitalId", "hospitalId", "ClinicId", "clinicId", "hospital_id", "clinic_id") || sessionValue("receptionistHospitalId") || sessionValue("hospitalId") || "";
   const branchName =
-    localStorage.getItem("branchName") ||
-    localStorage.getItem("BranchName") ||
+    sessionValue("branchName") ||
+    sessionValue("BranchName") ||
     getClaim(claims, "BranchName", "branchName", "Branch", "branch") ||
     "";
-  const branchId =
-    localStorage.getItem("branchId") ||
-    getClaim(claims, "BranchId", "branchId", "BranchID", "branchID") ||
-    "";
-  const id =
-    localStorage.getItem("receptionistId") ||
-    localStorage.getItem("userId") ||
-    getClaim(claims, "ReceptionistId", "receptionistId", "UserId", "userId", "sub") ||
-    "";
+  const branchId = getClaim(claims, "BranchId", "branchId", "BranchID", "branchID") || sessionValue("receptionistBranchId") || sessionValue("branchId") || "";
+  const staffId = getClaim(claims, "ReceptionistId", "receptionistId") || sessionValue("receptionistId") || "";
+  const userId = getClaim(claims, "UserId", "userId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier") || sessionValue("userId") || "";
 
   return {
     token,
-    id: String(id),
-    userId: String(id),
+    id: String(staffId),
+    userId: String(userId),
+    receptionistId: String(staffId),
     email,
     name,
-    role: localStorage.getItem("receptionistRole") || "Receptionist",
+    role: "Receptionist",
     hospitalId: String(hospitalId),
     hospitalName,
     branchName,
@@ -84,18 +70,4 @@ export const getReceptionistProfile = () => {
   };
 };
 
-export const isReceptionistSession = () => {
-  const token = getReceptionToken();
-  const claims = decodeJwtPayload(token);
-  const role =
-    localStorage.getItem("receptionistRole") ||
-    localStorage.getItem("userRole") ||
-    getClaim(
-      claims,
-      "role",
-      "http://schemas.microsoft.com/ws/2008/06/identity/claims/role"
-    );
-
-  return String(role || "").toLowerCase() === RECEPTIONIST_ROLE;
-};
-
+export const isReceptionistSession = () => Boolean(getReceptionToken());

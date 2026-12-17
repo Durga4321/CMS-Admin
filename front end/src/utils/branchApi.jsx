@@ -2,7 +2,7 @@ import { apiUrl, getApiSessionToken } from "../config/api";
 
 export const BRANCH_API_URL = apiUrl("Branch");
 const BRANCH_CACHE_TTL_MS = 2 * 60 * 1000;
-const REQUEST_TIMEOUT_MS = 3500;
+const REQUEST_TIMEOUT_MS = 30000;
 const branchCache = new Map();
 const branchRequests = new Map();
 
@@ -34,11 +34,8 @@ const decodeJwtPayload = (token) => {
 };
 
 export const getStoredHospitalId = () => {
-  const storedHospitalId = localStorage.getItem("hospitalId");
-  if (storedHospitalId) return Number(storedHospitalId) || storedHospitalId;
-
   const claims = decodeJwtPayload(getAuthToken());
-  const claimHospitalId = claims?.HospitalId || claims?.hospitalId;
+  const claimHospitalId = claims?.HospitalId || claims?.hospitalId || claims?.ClinicId || claims?.clinicId;
   return claimHospitalId ? Number(claimHospitalId) || claimHospitalId : "";
 };
 
@@ -263,7 +260,9 @@ export const parseErrorMessage = async (response, fallback) => {
 export const fetchBranchesForHospital = async (hospitalId = getStoredHospitalId(), clinicName = "") => {
   const targetHospitalId = hospitalId ? String(hospitalId).trim() : "";
   const targetClinicName = normalizeScopeText(clinicName);
-  const cacheKey = `${targetHospitalId || "__all__"}:${targetClinicName || "__name_all__"}`;
+  const token = getAuthToken();
+  if (!token) throw new Error("Sign in before loading branches.");
+  const cacheKey = `${targetHospitalId || "__all__"}:${targetClinicName || "__name_all__"}:${token}`;
   const cached = branchCache.get(cacheKey);
 
   if (cached && Date.now() - cached.at < BRANCH_CACHE_TTL_MS) {
@@ -283,13 +282,14 @@ export const fetchBranchesForHospital = async (hospitalId = getStoredHospitalId(
 
   for (const url of allBranchUrls) {
     try {
-      const response = await fetchWithTimeout(url, { headers });
+      const response = await fetchWithTimeout(url, { headers, cache: "no-store" });
       if (!response.ok) {
         lastError = new Error(await parseErrorMessage(response, "Unable to load branches."));
+        lastError.status = response.status;
         continue;
       }
 
-      branches = parseApiList(await response.json().catch(() => []));
+      branches = parseApiList(await response.json());
       if (branches.length) break;
     } catch (error) {
       lastError = error;

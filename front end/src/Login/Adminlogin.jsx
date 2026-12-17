@@ -11,6 +11,7 @@ import {
   syncAdminRoleMatrixFromBackend,
 } from '../utils/rolePermissions';
 import { getAdminSubscriptionDestination } from '../utils/subscriptionFlow';
+import { clearAllSessions } from '../profile/sessionProfile';
 import ThemePicker from '../components/ThemePicker';
 const EyeIcon = () => (
   <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -204,6 +205,9 @@ const loginRequestBodies = (email, password) => [
 ];
 
 const clearStoredSession = () => {
+  const registration = sessionStorage.getItem('cmsAdminRegistration');
+  clearAllSessions();
+  if (registration) sessionStorage.setItem('cmsAdminRegistration', registration);
   [
     'token',
     'adminToken',
@@ -324,6 +328,7 @@ const AdminLogin = () => {
 
   const handleLogin = async (e) => {
     e.preventDefault();
+    if (isLoading) return;
     if (!validate()) {
       toast.error('Please fix the highlighted fields.');
       return;
@@ -350,7 +355,7 @@ const AdminLogin = () => {
 
         data = await readJson(response);
 
-        if (response.ok || response.status === 401 || response.status === 403 || response.status >= 500) {
+        if (response.ok || ![400, 422].includes(response.status)) {
           break;
         }
       }
@@ -380,15 +385,15 @@ const AdminLogin = () => {
       }
 
       const claims = decodeJwtPayload(token);
-      const role =
-        authData.role ||
-        authData.roleName ||
-        authData.userRole ||
-        getClaim(
-          claims,
-          'role',
-          'http://schemas.microsoft.com/ws/2008/06/identity/claims/role'
-        );
+      if (!claims || !Number.isFinite(Number(claims.exp)) || Number(claims.exp) <= Date.now() / 1000) {
+        const message = 'Server returned an invalid or expired session.';
+        setErrors({ api: message });
+        toast.error(message);
+        return;
+      }
+      const tokenRoles = [getClaim(claims, 'role', 'http://schemas.microsoft.com/ws/2008/06/identity/claims/role')].flat().filter(Boolean);
+      const reportedRole = authData.role || authData.roleName || authData.userRole;
+      const role = tokenRoles.find(value => normalizeRole(value) === normalizeRole(reportedRole)) || (tokenRoles.length === 1 ? tokenRoles[0] : '');
       const normalizedRole = normalizeRole(role);
 
       if (!['superadmin', 'admin', 'clinicadmin', 'doctor', 'receptionist', 'nurse', 'labtechnician', 'lab', 'pharmacist', 'patient'].includes(normalizedRole)) {
@@ -422,12 +427,9 @@ const AdminLogin = () => {
         getClaim(claims, 'AdminUserId', 'adminUserId', 'AdminId', 'adminId', 'UserId', 'userId') ||
         '';
       const accountUserId =
-        authData.userId ||
-        authData.UserId ||
-        authData.id ||
-        authData.Id ||
         getClaim(claims, 'UserId', 'userId', 'sub', 'nameid', 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier') ||
-        adminUserId ||
+        authData.userId || authData.UserId ||
+        (['admin', 'clinicadmin', 'superadmin'].includes(normalizedRole) ? adminUserId : '') ||
         '';
       const hospitalId =
         authData.hospitalId ||
@@ -470,10 +472,10 @@ const AdminLogin = () => {
       if (accountUserId) {
         setSessionItem('userId', String(accountUserId));
       }
-      if (adminUserId) {
+      if (adminUserId && ['admin', 'clinicadmin', 'superadmin'].includes(normalizedRole)) {
         setSessionItem('adminUserId', String(adminUserId));
         setSessionItem('adminId', String(adminUserId));
-        setSessionItem('userId', String(adminUserId));
+        if (!accountUserId) setSessionItem('userId', String(adminUserId));
       }
       setSessionItem('hospitalId', String(hospitalId));
       setSessionItem('hospitalName', clinicName);
@@ -509,6 +511,8 @@ const AdminLogin = () => {
 
       if (normalizedRole === 'superadmin') {
         setSessionItem('adminToken', token);
+        setSessionItem('superAdminToken', token);
+        setSessionItem('superAdminRole', 'superadmin');
         setSessionItem('adminRole', 'superadmin');
         setSessionItem('adminEmail', loginEmail);
         setSessionItem('adminName', displayName);
@@ -533,6 +537,7 @@ const AdminLogin = () => {
             doctorId: doctorIdValue,
             email: loginEmail,
             name: displayName,
+            hospitalId,
             role: 'Doctor',
           },
           authData
@@ -556,6 +561,7 @@ const AdminLogin = () => {
             receptionistId: receptionistIdValue,
             email: loginEmail,
             name: displayName,
+            hospitalId,
             role: 'Receptionist',
           },
           authData
@@ -579,6 +585,7 @@ const AdminLogin = () => {
             nurseId: nurseIdValue,
             email: loginEmail,
             name: displayName,
+            hospitalId,
             role: 'Nurse',
           },
           authData
@@ -593,7 +600,10 @@ const AdminLogin = () => {
         setSessionItem('labRole', role);
         setSessionItem('labEmail', loginEmail);
         setSessionItem('labName', displayName);
-        setSessionItem('labId', String(authData.labId || authData.labTechnicianId || getClaim(claims, 'LabId', 'LabTechnicianId') || ''));
+        const labId = String(authData.labId || authData.labTechnicianId || getClaim(claims, 'LabId', 'LabTechnicianId') || '');
+        setSessionItem('labId', labId);
+        setSessionItem('labTechnicianId', labId);
+        seedRolePermissionsFromLogin({ id: accountUserId, userId: accountUserId, labId, labTechnicianId: labId, hospitalId, email: loginEmail, name: displayName, role: 'LabTechnician' }, authData);
         toast.success({ title: 'Login successful', description: 'Welcome back, Lab Technician!' });
         navigate('/lab/dashboard', { replace: true });
         return;
@@ -605,6 +615,7 @@ const AdminLogin = () => {
         setSessionItem('pharmacistEmail', loginEmail);
         setSessionItem('pharmacistName', displayName);
         setSessionItem('pharmacistId', String(authData.pharmacistId || authData.PharmacistId || getClaim(claims, 'PharmacistId', 'pharmacistId', 'UserId', 'userId') || ''));
+        seedRolePermissionsFromLogin({ id: accountUserId, userId: accountUserId, pharmacistId: localStorage.getItem('pharmacistId'), hospitalId, email: loginEmail, name: displayName, role: 'Pharmacist' }, authData);
         toast.success({ title: 'Login successful', description: 'Welcome to the pharmacy!' });
         navigate('/pharmacy/dashboard', { replace: true });
         return;
@@ -775,30 +786,3 @@ const AdminLogin = () => {
   );
 };
 export default AdminLogin;
-
-
-
-
-// Add-Migration AddPatientModule
-// Update-Database
-
-// use AuthDemoDb;
-// select * from Staffs;
-// Drop-Database AuthDemoDb;
-// select * from Users;
-
-// SELECT * FROM INFORMATION_SCHEMA.TABLES;
-
-
-// select * from Doctors;
-// select * from Schedules;
-// select * from Appointments;
-
-
-
-// select * from Doctors;
-// SELECT * FROM Patients;
-// select * from Schedules;
-// select * from Appointments;
-
-// delete Schedules where id=1;

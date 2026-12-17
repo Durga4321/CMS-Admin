@@ -29,7 +29,8 @@ function PharmacySidebar({ onNavigate }) {
       </div>
       <div className="pharmacy-section-label">PHARMACY WORKSPACE</div>
       <nav className="pharmacy-nav" aria-label="Pharmacy navigation">
-        {navigation.map(({ to, label, icon: Icon, end, tone }) => (
+        {!profile.token && <p role="status">Session expired. Please sign in again.</p>}
+        {(profile.token ? navigation : []).map(({ to, label, icon: Icon, end, tone }) => (
           <NavLink key={to} to={to} end={end} title={label} onClick={onNavigate} className={({ isActive }) => `pharmacy-nav-link pharmacy-tone-${tone}${isActive ? " is-active" : ""}`}>
             <span className="pharmacy-nav-icon"><Icon size={19} /></span><span className="pharmacy-nav-label">{label}</span>
           </NavLink>

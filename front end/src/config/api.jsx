@@ -1,4 +1,4 @@
-const DEFAULT_API_BASE_URL = "https://pulseleef.com";
+const DEFAULT_API_BASE_URL = "";
 const DEFAULT_API_ASSET_BASE_URL = DEFAULT_API_BASE_URL;
 export const CMS_GLOBAL_SETTINGS_KEY = "cms_global_settings";
 
@@ -388,7 +388,13 @@ export const getApiSessionToken = (context = globalThis.window) => {
   for (const key of [...keys, "token"]) {
     for (const storage of [context.sessionStorage, context.localStorage]) {
       const value = storage?.getItem(key);
-      if (value && value !== "static-superadmin-token") return value;
+      if (!value || value === "static-superadmin-token") continue;
+      if (keys[0] === "doctorToken") {
+        const claims = readJwtClaims(value);
+        if (readJwtRole(claims) !== "doctor") continue;
+        if (claims?.exp && Number(claims.exp) <= Date.now() / 1000) continue;
+      }
+      return value;
     }
   }
   return "";
@@ -461,7 +467,8 @@ export const createApiFetch = (fetchImpl, context = globalThis.window) => {
     }
     // Do not reuse completed responses: payment/status reads must remain current.
     return Promise.resolve().then(() => coordinatedFetch(input, {
-      ...init, headers, ...(controller ? { signal: controller.signal } : {}),
+      ...init, headers, ...(method === "GET" ? { cache: "no-store" } : {}),
+      ...(controller ? { signal: controller.signal } : {}),
     })).finally(() => {
       if (timeout) context.clearTimeout(timeout);
       signal?.removeEventListener("abort", abort);

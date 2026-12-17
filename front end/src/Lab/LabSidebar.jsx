@@ -33,7 +33,7 @@ function LabSidebar({ onClose = () => {}, collapsed = false }) {
   const profileName = profile.name || "Lab Technician";
   const hospitalName = getClinicDisplayName(profile, "Clinic Name");
   const branchName = String(profile.branchName || "").trim();
-  const clinicIdForLogo = profile.clinicId || profile.hospitalId || localStorage.getItem("hospitalId") || localStorage.getItem("clinicId") || "";
+  const clinicIdForLogo = profile.clinicId || profile.hospitalId || "";
   const branding = useClinicInvoiceBranding({ clinicId: clinicIdForLogo, clinicName: hospitalName });
   const navItems =
     permissionsLoading && !hasAnySavedModulePermissions(profile)
@@ -113,6 +113,7 @@ function LabSidebar({ onClose = () => {}, collapsed = false }) {
 
       {/* Navigation with Distinct Color Tones */}
       <nav className="rc-nav">
+        {!collapsed && navItems.length === 0 && <p role="status" style={{ padding: 12 }}>{permissionsLoading ? "Loading permissions..." : "No permitted modules. Contact your administrator."}</p>}
         {navItems.map((item) => {
           const Icon = item.icon;
           const toneClass = `rc-tone--${item.tone || "cyan"}`;

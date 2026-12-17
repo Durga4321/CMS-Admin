@@ -5,6 +5,7 @@ import AppLayout from "./layout/AppLayout";
 import "./pages/SUPERADMIN/SuperAdmin.css";
 import "./styles/compact-spacing.css";
 import { ToastProvider } from "./components/ToastProvider";
+import { getRoleSessionToken } from "./profile/sessionProfile";
 import PermissionRoute from "./components/PermissionRoute";
 import { fetchSettings } from "./pages/SUPERADMIN/superAdminApi";
 
@@ -73,7 +74,7 @@ const getSessionValue = (key) =>
   sessionStorage.getItem(key) || localStorage.getItem(key) || "";
 
 const isCurrentUserSuperAdmin = () =>
-  normalizeRole(getSessionValue("adminRole") || getSessionValue("userRole")) === "superadmin";
+  Boolean(getRoleSessionToken("superadmin"));
 
 const SuperAdminRoute = ({ children }) =>
   isCurrentUserSuperAdmin() ? children : <Navigate to="/dashboard" replace />;
@@ -82,7 +83,7 @@ const PatientRoute = ({ children }) => {
   const patientToken = getSessionValue("patientToken");
   const patientRole = normalizeRole(getSessionValue("patientRole") || getSessionValue("userRole"));
 
-  return patientToken || patientRole === "patient"
+  return getRoleSessionToken("patient")
     ? children
     : <Navigate to="/login/patient" replace />;
 };

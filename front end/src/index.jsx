@@ -6,6 +6,8 @@ import reportWebVitals from './reportWebVitals';
 import { createApiFetch } from "./config/api";
 import { applySavedTheme, startThemeSync } from "./theme/theme";
 
+window.fetch = createApiFetch(window.fetch.bind(window));
+
 applySavedTheme();
 startThemeSync();
 // Register service worker for PWA in production builds
@@ -21,8 +23,6 @@ if (process.env.NODE_ENV === 'production' && 'serviceWorker' in navigator) {
     });
   });
 }
-
-window.fetch = createApiFetch(window.fetch.bind(window));
 
 const root = ReactDOM.createRoot(document.getElementById('root'));
 root.render(
