@@ -14,7 +14,7 @@ services:
       Cors__AllowedOrigins__1: "https://www.${DOMAIN:-pulseleef.com}"
       ConnectionStrings__DefaultConnection: "Server=${DB_HOST:-host.docker.internal};Port=${DB_PORT:-3306};Database=${DB_NAME:-cmsdb};User ID=${DB_USER:-cmsdbuser};Password=${DB_PASSWORD:?Set DB_PASSWORD in .env};SslMode=${DB_SSL_MODE:-Preferred}"
       Jwt__Key: ${JWT_KEY:?Set JWT_KEY in .env}
-      App__AdminLoginUrl: ${ADMIN_LOGIN_URL:-https://www.pulseleef.com/login}
+      App__AdminLoginUrl: ${ADMIN_LOGIN_URL:-https://pulseleef.com/login}
       EmailSettings__Host: ${SMTP_HOST:-smtp.gmail.com}
       EmailSettings__Port: ${SMTP_PORT:-587}
       EmailSettings__Email: ${SMTP_EMAIL:-}
