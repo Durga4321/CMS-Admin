@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { NavLink, useLocation } from "react-router-dom";
+import { NavLink } from "react-router-dom";
 import {
   Activity,
   CalendarHeart,
@@ -109,13 +109,12 @@ function NurseSidebar({
     ? onToggleCollapse
     : () => setInternalCollapsed((prev) => !prev);
 
-  const location = useLocation();
   const profile = providedProfile || getNurseProfile();
   const { loading: permissionsLoading } = useRolePermissionsSync(profile);
   const profileName = profile.name || "Nurse";
   const hospitalName = getClinicDisplayName(profile, "Clinic Name");
   const branchName = String(profile.branchName || "").trim();
-  const clinicIdForLogo = profile.clinicId || profile.hospitalId || localStorage.getItem("hospitalId") || localStorage.getItem("clinicId") || "";
+  const clinicIdForLogo = profile.clinicId || profile.hospitalId || "";
   const clinicBranding = useClinicInvoiceBranding({
     clinicId: clinicIdForLogo,
     clinicName: hospitalName,
@@ -123,14 +122,14 @@ function NurseSidebar({
 
   // State to manage Appointments collapsible dropdown
   const [appointmentsOpen, setAppointmentsOpen] = useState(
-    location.pathname.startsWith(`${basePath}/appointments`) || true
+    true
   );
 
   const baseItems = buildItems({ basePath, dashboardLabel, showBookAppointment });
   const navItems =
     permissionsLoading && !hasAnySavedModulePermissions(profile)
       ? []
-      : filterItemsByViewPermission(baseItems, profile);
+      : filterItemsByViewPermission(baseItems, profile).filter((item) => !item.children || item.children.length > 0);
 
   return (
     <aside className={`rc-sidebar ${collapsed ? "collapsed" : ""}`}>
@@ -206,6 +205,7 @@ function NurseSidebar({
 
       {/* Multi-color Transparent Medical Navigation Links */}
       <nav className="rc-nav">
+        {!collapsed && navItems.length === 0 && <p role="status" style={{ padding: 12 }}>{permissionsLoading ? "Loading permissions..." : "No permitted modules. Contact your administrator."}</p>}
         {navItems.map((item) => {
           const Icon = item.icon;
           const toneClass = `rc-tone--${item.tone || "cyan"}`;

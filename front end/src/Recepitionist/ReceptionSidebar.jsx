@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { NavLink, useLocation } from "react-router-dom";
+import { NavLink } from "react-router-dom";
 import {
   Activity,
   CalendarHeart,
@@ -114,21 +114,20 @@ function ReceptionSidebar({
   const profileName = profile.name || "Receptionist";
   const hospitalName = getClinicDisplayName(profile, "Clinic Name");
   const branchName = String(profile.branchName || "").trim();
-  const clinicIdForLogo = profile.clinicId || profile.hospitalId || localStorage.getItem("hospitalId") || localStorage.getItem("clinicId") || "";
+  const clinicIdForLogo = profile.clinicId || profile.hospitalId || "";
   const clinicBranding = useClinicInvoiceBranding({
     clinicId: clinicIdForLogo,
     clinicName: hospitalName,
   });
-  const location = useLocation();
   const [appointmentsOpen, setAppointmentsOpen] = useState(
-    location.pathname.startsWith(`${basePath}/appointments`) || true
+    true
   );
 
   const baseItems = buildItems({ basePath, dashboardLabel, showBilling, showBookAppointment, showConsultantRoom });
   const navItems =
     permissionsLoading && !hasAnySavedModulePermissions(profile)
       ? []
-      : filterItemsByViewPermission(baseItems, profile);
+      : filterItemsByViewPermission(baseItems, profile).filter((item) => !item.children || item.children.length > 0);
   return (
     <aside className={`rc-sidebar ${collapsed ? "collapsed" : ""}`}>
       {/* Subtle Medical Instruments Backdrop Layer */}
@@ -202,6 +201,7 @@ function ReceptionSidebar({
 
       {/* Navigation with Medical Instruments & Distinct Colors */}
       <nav className="rc-nav">
+        {!collapsed && navItems.length === 0 && <p role="status" style={{ padding: 12 }}>{permissionsLoading ? "Loading permissions..." : "No permitted modules. Contact your administrator."}</p>}
         {navItems.map((item) => {
           const Icon = item.icon;
           const toneClass = `rc-tone--${item.tone || "cyan"}`;

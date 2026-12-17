@@ -1,10 +1,8 @@
-import { spawn } from "node:child_process";
-import http from "node:http";
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import path from "node:path";
+const { spawn } = require("node:child_process");
+const http = require("node:http");
+const { existsSync } = require("node:fs");
+const path = require("node:path");
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const port = Number(process.env.PORT || 3000);
 const landingPath = process.env.LANDING_PATH || "/";
@@ -18,7 +16,7 @@ if (!existsSync(viteCli)) {
 
 let chromeOpened = false;
 
-const vite = spawn(process.execPath, [viteCli, "--host", "0.0.0.0"], {
+const vite = spawn(process.execPath, [viteCli, "--config", "vite.config.jsx",  "--host", "0.0.0.0"], {
   cwd: rootDir,
   env: {
     ...process.env,

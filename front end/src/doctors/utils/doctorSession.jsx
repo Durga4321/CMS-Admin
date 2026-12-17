@@ -1,7 +1,6 @@
-export const getAuthToken = () =>
-  localStorage.getItem("doctorToken") ||
-  localStorage.getItem("token") ||
-  localStorage.getItem("adminToken");
+import { getRoleSessionToken } from "../../profile/sessionProfile";
+
+export const getAuthToken = () => getRoleSessionToken("doctor");
 
 export const decodeJwtPayload = (token) => {
   try {
@@ -31,8 +30,8 @@ export const getLoggedInDoctor = () => {
   const claims = decodeJwtPayload(token);
 
   const id =
-    localStorage.getItem("doctorId") ||
-    getClaim(claims, "DoctorId", "doctorId");
+    getClaim(claims, "DoctorId", "doctorId") ||
+    (token ? sessionStorage.getItem("doctorId") || localStorage.getItem("doctorId") : "");
 
   const name =
     localStorage.getItem("doctorName") ||
@@ -42,7 +41,10 @@ export const getLoggedInDoctor = () => {
       "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name"
     );
 
+  if (!token) return { id: "", name: "", email: "", branchId: "", branchName: "", specialization: "" };
   return {
+    userId: getClaim(claims, "UserId", "userId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"),
+    hospitalId: getClaim(claims, "HospitalId", "hospitalId", "ClinicId", "clinicId"),
     id: String(id || "").trim(),
     name: String(name || "").trim(),
     email: localStorage.getItem("doctorEmail") || "",
@@ -143,7 +145,7 @@ export const filterByLoggedInDoctor = (
   doctor = getLoggedInDoctor()
 ) => {
   const list = Array.isArray(records) ? records : [];
-  if (!doctor?.id && !doctor?.name) return list;
+  if (!doctor?.id && !doctor?.name) return [];
 
   const doctorBranchId = String(doctor?.branchId || "").trim();
   const doctorBranchName = normalizeDoctorName(doctor?.branchName);

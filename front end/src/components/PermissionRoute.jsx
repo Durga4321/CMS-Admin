@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { fetchMySubscription, isLabModule } from "../utils/subscriptionFlow";
-import { Navigate } from "react-router-dom";
-import { getRoleProfile } from "../profile/sessionProfile";
+import { Navigate, useLocation } from "react-router-dom";
+import { getRoleProfile, getRoleSessionToken } from "../profile/sessionProfile";
 import { getLabProfile } from "../Lab/labSession";
 import { getNurseProfile } from "../Nurse/nurseSession";
 import { getReceptionistProfile } from "../Recepitionist/receptionSession";
@@ -9,8 +9,6 @@ import { getLoggedInDoctor } from "../doctors/utils/doctorSession";
 import { getStoredHospitalId } from "../utils/branchApi.jsx";
 import {
   hasAnyModulePermission,
-  hasAnySavedModulePermissions,
-  shouldFailClosedForPermissions,
   useRolePermissionsSync,
 } from "../utils/rolePermissions";
 
@@ -72,8 +70,8 @@ const getPermissionProfile = (roleType = "admin") => {
     const doctor = getLoggedInDoctor();
     return {
       ...profile,
-      id: profile.id || doctor.id,
-      userId: profile.userId || profile.id || doctor.id,
+      id: profile.userId || profile.id,
+      userId: profile.userId || profile.id,
       doctorId: doctor.id || profile.doctorId,
       email: doctor.email || profile.email,
       name: doctor.name || profile.name,
@@ -93,7 +91,9 @@ const getFallbackPath = (roleType = "admin", profile = {}, currentModule = "") =
 };
 
 function PermissionRoute({ roleType, module, children }) {
-  const profile = useMemo(() => getPermissionProfile(roleType), [roleType]);
+  const location = useLocation();
+  const profile = getPermissionProfile(roleType);
+  const token = getRoleSessionToken(roleType);
   const { loading: permissionsLoading } = useRolePermissionsSync(profile);
   const needsLab = roleType === "admin" && isLabModule(module);
   const needsActiveSubscription = roleType === "admin" && module === "Dashboard" && Boolean(getStoredHospitalId());
@@ -102,14 +102,14 @@ function PermissionRoute({ roleType, module, children }) {
   useEffect(() => {
     let active = true;
     setLabAccess(null);
-    if (needsLab) fetchMySubscription().then((subscription) => {
+    if (needsLab && token) fetchMySubscription().then((subscription) => {
       if (active) setLabAccess(subscription?.includesLab === true && String(subscription.status).toLowerCase() === "active");
-    }).catch(() => { if (active) setLabAccess(false); });
+    }).catch(() => { if (active) setLabAccess("error"); });
     return () => { active = false; };
-  }, [needsLab, module]);
+  }, [needsLab, module, token]);
   useEffect(() => {
     let active = true;
-    if (!needsActiveSubscription) {
+    if (!needsActiveSubscription || !token) {
       setDashboardSubscriptionActive(null);
       return undefined;
     }
@@ -117,29 +117,23 @@ function PermissionRoute({ roleType, module, children }) {
     fetchMySubscription().then((subscription) => {
       if (active) setDashboardSubscriptionActive(String(subscription?.status || "").trim().toLowerCase() === "active");
     }).catch(() => {
-      if (active) setDashboardSubscriptionActive(false);
+      if (active) setDashboardSubscriptionActive("error");
     });
     return () => { active = false; };
-  }, [needsActiveSubscription]);
+  }, [needsActiveSubscription, token]);
+  if (!token) return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+  if ((needsActiveSubscription && dashboardSubscriptionActive === "error") || (needsLab && labAccess === "error")) return <div className="app-route-loading" role="alert">Unable to verify subscription. Please refresh or contact your administrator.</div>;
   if (needsActiveSubscription && dashboardSubscriptionActive === null) return <div className="app-route-loading">Loading...</div>;
   if (needsActiveSubscription && !dashboardSubscriptionActive) return <Navigate to="/subscription" replace />;
   if (needsLab && labAccess === null) return <div className="app-route-loading">Loading...</div>;
   if (needsLab && !labAccess) return <Navigate to="/subscription" replace />;
 
-  const hasSavedPermissions = hasAnySavedModulePermissions(profile);
-  if (roleType === "admin" && (module === "Dashboard" || !hasSavedPermissions)) return children;
-
-  if (permissionsLoading && !hasSavedPermissions) {
-    return <div className="app-route-loading">Loading...</div>;
-  }
-  const allowed = hasSavedPermissions
-    ? hasAnyModulePermission(profile, module, "View")
-    : !shouldFailClosedForPermissions(profile);
-
+  if (permissionsLoading) return <div className="app-route-loading">Loading permissions...</div>;
+  const allowed = hasAnyModulePermission(profile, module, "View");
   if (!allowed) {
     const fallback = getFallbackPath(roleType, profile, module);
-    if (!fallback || fallback === "/dashboard") return children;
-    return <Navigate to={fallback} replace />;
+    if (fallback && fallback !== location.pathname) return <Navigate to={fallback} replace />;
+    return <div className="app-route-loading" role="alert">Access denied or permissions unavailable. Please contact your administrator.</div>;
   }
 
   return children;

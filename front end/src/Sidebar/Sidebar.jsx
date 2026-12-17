@@ -16,7 +16,6 @@ import {
   ListChecks,
   UserCog,
   ShieldCheck,
-  X,
   ChevronRight,
   Activity,
   ReceiptIndianRupee,
@@ -25,7 +24,7 @@ import {
 } from "lucide-react";
 
 import "./Sidebar.css";
-import { getInitials, getRoleProfile } from "../profile/sessionProfile";
+import { getRoleSessionToken, getRoleProfile } from "../profile/sessionProfile";
 import { getClinicDisplayName } from "../utils/clinicDisplay";
 import { getDefaultClinicLogo, useClinicInvoiceBranding } from "../utils/clinicBranding";
 import { filterItemsByViewPermission, hasAnySavedModulePermissions, useRolePermissionsSync } from "../utils/rolePermissions";
@@ -44,7 +43,7 @@ const items = [
   { to: "/DoctorSchedule/schedule", label: "Schedule Settings", icon: Settings2, tone: "red" },
   { to: "/roles", label: "Roles & Permissions", icon: ShieldCheck, tone: "amber" },
   { to: "/users", label: "User Management", icon: Users, tone: "teal" },
-  { to: "/pharmacists", label: "Pharmacists", icon: Pill, tone: "cyan", alwaysVisible: true },
+  { to: "/pharmacists", label: "Pharmacists", module: "User Management", icon: Pill, tone: "cyan" },
   { to: "/settings", label: "Settings", icon: Settings2, tone: "blue" },
   { to: "/payment-settings", label: "Payment Settings", module: "Settings", icon: CreditCard, tone: "teal" },
   { to: "/subscription", label: "Subscription", icon: ReceiptIndianRupee, tone: "green", alwaysVisible: true },
@@ -84,38 +83,26 @@ const getProfileClinicId = (profile = {}) =>
 function Sidebar({ collapsed = false }) {
   const location = useLocation();
 
-  const sessionRole = String(
-    localStorage.getItem("adminRole") || sessionStorage.getItem("adminRole") || ""
-  )
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_-]+/g, "");
-  const isSuperAdmin = location.pathname.startsWith("/superadmin") || sessionRole === "superadmin";
-  const isPatient =
-    location.pathname === "/patient" ||
-    location.pathname.startsWith("/patient/");
-  let profile;
-  if (isSuperAdmin) profile = getRoleProfile("admin");
-  else if (location.pathname.startsWith("/doctor")) profile = getRoleProfile("doctor");
-  else if (location.pathname.startsWith("/reception")) profile = getRoleProfile("receptionist");
-  else if (location.pathname.startsWith("/nurse")) profile = getRoleProfile("nurse");
-  else if (isPatient) profile = getRoleProfile("patient");
-  else profile = getRoleProfile("admin");
+  const isSuperAdmin = location.pathname.startsWith("/superadmin") && Boolean(getRoleSessionToken("superadmin"));
+  const isPatient = (location.pathname === "/patient" || location.pathname.startsWith("/patient/")) && Boolean(getRoleSessionToken("patient"));
+  const isAdmin = !isSuperAdmin && !isPatient && Boolean(getRoleSessionToken("admin"));
+  const profile = getRoleProfile(isSuperAdmin ? "superadmin" : isPatient ? "patient" : "admin");
   const { loading: permissionsLoading } = useRolePermissionsSync(profile);
   const [subscription, setSubscription] = useState(null);
   useEffect(() => {
     let active = true;
     setSubscription(null);
-    if (!isSuperAdmin && !isPatient) {
+    if (isAdmin) {
       fetchMySubscription().then((value) => { if (active) setSubscription(value); }).catch(() => { if (active) setSubscription(null); });
     }
     return () => { active = false; };
-  }, [isSuperAdmin, isPatient]);
+  }, [isAdmin, profile.hospitalId, profile.userId]);
   const labEntitled = subscription?.includesLab === true && String(subscription.status).toLowerCase() === "active";
   const moduleScopedItems = labEntitled ? items : items.filter((item) => !["Lab Technicians", "Lab Files"].includes(item.label));
   const baseNavItems = isSuperAdmin ? superAdminItems : isPatient ? patientItems : moduleScopedItems;
   const navItems = useMemo(() => {
     if (isSuperAdmin || isPatient) return baseNavItems;
+    if (!isAdmin) return [];
 
     const alwaysVisibleItems = baseNavItems.filter((item) => item.alwaysVisible);
     if (permissionsLoading && !hasAnySavedModulePermissions(profile)) return alwaysVisibleItems;
@@ -126,7 +113,7 @@ function Sidebar({ collapsed = false }) {
       ...permittedItems,
       ...alwaysVisibleItems.filter((item) => !permittedPaths.has(item.to)),
     ];
-  }, [baseNavItems, isPatient, isSuperAdmin, permissionsLoading, profile]);
+  }, [baseNavItems, isPatient, isSuperAdmin, isAdmin, permissionsLoading, profile]);
 
   const clinicId = getProfileClinicId(profile);
   const brandName = isSuperAdmin
@@ -140,9 +127,9 @@ function Sidebar({ collapsed = false }) {
     () => ({
       clinicId,
       clinicName: brandName,
-      enabled: !isSuperAdmin && !isPatient,
+      enabled: isAdmin,
     }),
-    [brandName, clinicId, isPatient, isSuperAdmin]
+    [brandName, clinicId, isAdmin]
   );
   const clinicBranding = useClinicInvoiceBranding(clinicBrandingScope);
   const defaultSidebarLogoUrl = getDefaultClinicLogo(brandName, clinicId);
@@ -177,6 +164,7 @@ function Sidebar({ collapsed = false }) {
 
       {/* NAV ITEMS LIST WITH COLORFUL NAMES */}
       <div className="nav">
+        {!collapsed && isAdmin && !hasAnySavedModulePermissions(profile) && <p role="status" style={{ padding: 12 }}>{permissionsLoading ? "Loading permissions..." : "Module permissions unavailable. Contact your administrator."}</p>}
         {navItems.map(({ to, label, icon: Icon, tone = "blue" }) => (
           <NavLink
             key={to}

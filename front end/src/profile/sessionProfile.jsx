@@ -60,10 +60,14 @@ export const clearAllSessions = () => {
     "patientName",
     "patientId",
     "loginIpAddress",
+    "userId", "receptionistId", "labTechnicianId", "clinicId", "BranchId",
+    "doctorBranchId", "DoctorBranchId", "doctorBranchName", "DoctorBranchName",
+    "doctorSpecialization", "specialization", "cms_role_permissions_cache",
   ].forEach((key) => {
     localStorage.removeItem(key);
     sessionStorage.removeItem(key);
   });
+  window.dispatchEvent(new Event("cmsSessionCleared"));
 };
 
 export const logoutAndClearSessions = async (roleType = "admin") => {
@@ -134,22 +138,25 @@ const getClaim = (claims, ...keys) => {
   return "";
 };
 
-const getSessionClaims = (roleType) => {
-  const roleToken =
-    roleType === "doctor"
-      ? getSessionValue("doctorToken")
-      : roleType === "receptionist"
-        ? getSessionValue("receptionistToken")
-        : roleType === "nurse"
-          ? getSessionValue("nurseToken")
-          : roleType === "lab"
-            ? getSessionValue("labToken")
-            : roleType === "pharmacist"
-              ? getSessionValue("pharmacistToken")
-              : getSessionValue("adminToken");
-
-  return decodeJwtPayload(roleToken || getSessionValue("token"));
+export const getRoleSessionToken = (roleType = "admin") => {
+  const normalize = (v) => String(v || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const aliases = { reception: "receptionist", labtechnician: "lab", labtech: "lab", laboratory: "lab", pharmacy: "pharmacist" };
+  const canonical = (v) => aliases[normalize(v)] || normalize(v);
+  const role = canonical(roleType);
+  const keys = { doctor: ["doctorToken"], receptionist: ["receptionistToken", "receptionToken"], nurse: ["nurseToken"], lab: ["labToken"], pharmacist: ["pharmacistToken", "pharmacyToken"], admin: ["adminToken"], superadmin: ["superAdminToken", "adminToken"], patient: ["patientToken"] }[role] || [];
+  for (const key of [...keys, "token"]) {
+    for (const storage of [sessionStorage, localStorage]) {
+      const token = storage.getItem(key);
+      const claims = decodeJwtPayload(token);
+      const roles = claims.role || claims["http://schemas.microsoft.com/ws/2008/06/identity/claims/role"] || [];
+      if (!token || !claims.exp || Number(claims.exp) <= Date.now() / 1000) continue;
+      if ([roles].flat().some((value) => canonical(value) === role)) return token;
+    }
+  }
+  return "";
 };
+
+const getSessionClaims = (roleType) => decodeJwtPayload(getRoleSessionToken(roleType));
 
 const getProfileEmail = (storedKey, claims, fallback) =>
   getSessionValue(storedKey) ||
@@ -184,9 +191,9 @@ const getProfileBranchName = (claims) =>
   "";
 
 const getProfileHospitalId = (claims) =>
+  getClaim(claims, "hospitalId", "HospitalId", "clinicId", "ClinicId") ||
   getSessionValue("hospitalId") ||
   getSessionValue("clinicId") ||
-  getClaim(claims, "hospitalId", "HospitalId", "clinicId", "ClinicId") ||
   "";
 
 export const getRoleProfile = (roleType = "admin") => {
@@ -194,10 +201,7 @@ export const getRoleProfile = (roleType = "admin") => {
     const claims = getSessionClaims(roleType);
     const email = getProfileEmail("doctorEmail", claims, "doctor account");
     const name = getProfileName("doctorName", email, claims, "Doctor");
-    const id =
-      getSessionValue("userId") ||
-      getSessionValue("doctorId") ||
-      getClaim(claims, "doctorId", "DoctorId", "userId", "UserId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier");
+    const id = getClaim(claims, "userId", "UserId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier") || getSessionValue("userId");
     const doctorId = getSessionValue("doctorId") || getClaim(claims, "doctorId", "DoctorId");
     return {
       roleType,
@@ -218,10 +222,7 @@ export const getRoleProfile = (roleType = "admin") => {
   if (roleType === "receptionist") {
     const claims = getSessionClaims(roleType);
     const email = getProfileEmail("receptionistEmail", claims, "receptionist account");
-    const id =
-      getSessionValue("userId") ||
-      getSessionValue("receptionistId") ||
-      getClaim(claims, "receptionistId", "ReceptionistId", "userId", "UserId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier");
+    const id = getClaim(claims, "userId", "UserId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier") || getSessionValue("userId");
     const receptionistId = getSessionValue("receptionistId") || getClaim(claims, "receptionistId", "ReceptionistId");
     return {
       roleType,
@@ -242,10 +243,7 @@ export const getRoleProfile = (roleType = "admin") => {
   if (roleType === "nurse") {
     const claims = getSessionClaims(roleType);
     const email = getProfileEmail("nurseEmail", claims, "nurse account");
-    const id =
-      getSessionValue("userId") ||
-      getSessionValue("nurseId") ||
-      getClaim(claims, "nurseId", "NurseId", "userId", "UserId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier");
+    const id = getClaim(claims, "userId", "UserId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier") || getSessionValue("userId");
     const nurseId = getSessionValue("nurseId") || getClaim(claims, "nurseId", "NurseId");
     return {
       roleType,
@@ -266,11 +264,7 @@ export const getRoleProfile = (roleType = "admin") => {
   if (roleType === "lab") {
     const claims = getSessionClaims(roleType);
     const email = getProfileEmail("labEmail", claims, "lab account");
-    const id =
-      getSessionValue("userId") ||
-      getSessionValue("labTechnicianId") ||
-      getSessionValue("labId") ||
-      getClaim(claims, "labTechnicianId", "LabTechnicianId", "labId", "LabId", "userId", "UserId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier");
+    const id = getClaim(claims, "userId", "UserId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier") || getSessionValue("userId");
     const labId = getSessionValue("labTechnicianId") || getSessionValue("labId") || getClaim(claims, "labTechnicianId", "LabTechnicianId", "labId", "LabId");
     return {
       roleType,
@@ -292,10 +286,7 @@ export const getRoleProfile = (roleType = "admin") => {
   if (roleType === "pharmacist") {
     const claims = getSessionClaims(roleType);
     const email = getProfileEmail("pharmacistEmail", claims, "pharmacist account");
-    const id =
-      getSessionValue("userId") ||
-      getSessionValue("pharmacistId") ||
-      getClaim(claims, "pharmacistId", "PharmacistId", "userId", "UserId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier");
+    const id = getClaim(claims, "userId", "UserId", "sub", "nameid", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier") || getSessionValue("userId");
     return {
       roleType,
       roleLabel: "Pharmacist",

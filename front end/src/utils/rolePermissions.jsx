@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { apiUrl } from "../config/api";
-import { getRoleProfile } from "../profile/sessionProfile";
+import { getRoleProfile, getRoleSessionToken } from "../profile/sessionProfile";
 
 const syncingKeys = new Set();
 const syncedKeys = new Set();
 let permissionStore = {};
 const PERMISSION_CACHE_KEY = "cms_role_permissions_cache";
+window.addEventListener("cmsSessionCleared", () => { permissionStore = {}; syncedKeys.clear(); syncingKeys.clear(); });
 
 const getSessionValue = (key) =>
   sessionStorage.getItem(key) || localStorage.getItem(key) || "";
@@ -64,33 +65,7 @@ const readStore = () => {
   return permissionStore;
 };
 
-const getAuthToken = (profile = {}) => {
-  const roleKey = normalizeKey(profile.roleType || profile.roleLabel || profile.role);
-  const roleToken =
-    roleKey.includes("doctor")
-      ? getSessionValue("doctorToken")
-      : roleKey.includes("reception")
-        ? getSessionValue("receptionistToken")
-        : roleKey.includes("nurse")
-          ? getSessionValue("nurseToken")
-          : roleKey.includes("lab")
-            ? getSessionValue("labToken")
-            : roleKey.includes("pharmac")
-              ? getSessionValue("pharmacistToken")
-              : getSessionValue("adminToken");
-
-  return (
-    roleToken ||
-    getSessionValue("token") ||
-    getSessionValue("adminToken") ||
-    getSessionValue("doctorToken") ||
-    getSessionValue("receptionistToken") ||
-    getSessionValue("nurseToken") ||
-    getSessionValue("labToken") ||
-    getSessionValue("pharmacistToken") ||
-    ""
-  );
-};
+const getAuthToken = (profile = {}) => getRoleSessionToken(profile.roleType || profile.roleLabel || profile.role || "admin");
 
 const parseList = (data) => {
   if (Array.isArray(data)) return data;
@@ -144,7 +119,9 @@ const hasExplicitPermissionFields = (record = {}) =>
 
 const requestPermissionsJson = async (path, profile = {}) => {
   const token = getAuthToken(profile);
+  if (!token) throw new Error("No valid role session. Please login again.");
   const response = await fetch(apiUrl(path), {
+    cache: "no-store",
     headers: {
       "ngrok-skip-browser-warning": "true",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -607,21 +584,6 @@ export const syncRolePermissionsFromBackend = async (profile = {}) => {
       }
     }
 
-    if (!isAdminProfile && !isSuperAdminProfile && !loadedAdminRoleRows && !collectedPermissionMaps.length) {
-      const candidateIds = keys.filter((key) => /^\d+$/.test(String(key)));
-      for (const id of candidateIds.slice(0, 3)) {
-        try {
-          const userPermissions = await requestPermissionsJson(`user-permissions/users/${encodeURIComponent(id)}`, effectiveProfile);
-          loadedStaffPermissionRows = true;
-          const permissions = extractPermissionMapFromResponse(userPermissions);
-          if (Object.keys(permissions).length) collectedPermissionMaps.push(permissions);
-          break;
-        } catch {
-          // Staff tokens may not be allowed on some older deployments.
-        }
-      }
-    }
-
     const assignments = responses.flatMap((data) => {
       const list = parseList(data);
       return list.length ? list : [data?.data || data].filter(Boolean);
@@ -658,9 +620,8 @@ export const syncRolePermissionsFromBackend = async (profile = {}) => {
     return {};
   }
 
-  return Object.keys(existingModulePermissions || {}).length
-    ? existingModulePermissions
-    : getRoleModulePermissions(effectiveProfile);
+  removeRoleModulePermissions(effectiveProfile);
+  return {};
 };
 
 export const syncAdminRoleMatrixFromBackend = async (profile = {}, seedData = null) => {
@@ -692,7 +653,7 @@ export const hasSyncedRolePermissions = (profile = {}) => {
 
 export const hasPermissionSyncFinished = (profile = {}) => hasSyncedRolePermissions(profile);
 
-export const shouldFailClosedForPermissions = () => false;
+export const shouldFailClosedForPermissions = () => true;
 
 export const useRolePermissionsSync = (profile = {}) => {
   const [version, setVersion] = useState(0);
@@ -769,10 +730,10 @@ export const useAdminModulePermissions = (module = "") => {
   const permissions = hasSavedPermissions
     ? savedPermissions
     : {
-        view: true,
-        create: true,
-        edit: true,
-        delete: true,
+        view: false,
+        create: false,
+        edit: false,
+        delete: false,
       };
 
   return {
@@ -785,11 +746,11 @@ export const useAdminModulePermissions = (module = "") => {
 };
 
 export const canUseModulePermission = (profile = {}, module = "", permission = "View") =>
-  !hasAnySavedModulePermissions(profile) || hasAnyModulePermission(profile, module, permission);
+  hasAnyModulePermission(profile, module, permission);
 
 export const filterItemsByViewPermission = (items = [], profile = {}) => {
   const modulePermissions = getRoleModulePermissions(profile);
-  if (!Object.keys(modulePermissions).length) return items;
+  if (!Object.keys(modulePermissions).length) return isSuperAdminPermissionProfile(profile) ? items : [];
 
   return items
     .map((item) => {

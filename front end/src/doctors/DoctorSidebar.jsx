@@ -3,7 +3,6 @@ import { NavLink } from "react-router-dom";
 import {
   CalendarClock,
   CalendarDays,
-  ClipboardList,
   FileText,
   LayoutDashboard,
   Stethoscope,
@@ -12,8 +11,8 @@ import "./DoctorSidebar.css";
 import { getRoleProfile } from "../profile/sessionProfile";
 import { getClinicDisplayName } from "../utils/clinicDisplay";
 import { getDefaultClinicLogo, useClinicInvoiceBranding } from "../utils/clinicBranding";
-import { apiUrl } from "../config/api";
-import { getAuthToken, getLoggedInDoctor } from "./utils/doctorSession";
+import { apiUrl, getApiSessionToken, readJwtClaims } from "../config/api";
+import { getLoggedInDoctor } from "./utils/doctorSession";
 import { filterItemsByViewPermission, hasAnySavedModulePermissions, useRolePermissionsSync } from "../utils/rolePermissions";
 
 const NAV_ITEMS = [
@@ -34,25 +33,21 @@ const getInitials = (name) =>
     .toUpperCase() || "D";
 
 const parseList = (data) => {
-  if (Array.isArray(data)) return data;
-  if (Array.isArray(data?.data)) return data.data;
-  if (Array.isArray(data?.items)) return data.items;
-  if (Array.isArray(data?.branches)) return data.branches;
-  return [];
+  return [data, data?.data, data?.items, data?.branches, data?.result, data?.data?.items, data?.data?.branches].find(Array.isArray) || [];
 };
 
 const getBranchId = (branch = {}) =>
   String(
-    typeof branch === "object"
+    branch != null && typeof branch === "object"
       ? branch.branchId ?? branch.BranchId ?? branch.id ?? branch.Id ?? branch.clinicBranchId ?? ""
-      : branch
+      : branch ?? ""
   ).trim();
 
 const getBranchName = (branch = {}) =>
   String(
-    typeof branch === "object"
+    branch != null && typeof branch === "object"
       ? branch.branchName ?? branch.BranchName ?? branch.name ?? branch.Name ?? branch.branch ?? ""
-      : branch
+      : branch ?? ""
   ).trim();
 
 const rememberDoctorBranch = (branch = {}) => {
@@ -81,19 +76,25 @@ const rememberDoctorBranch = (branch = {}) => {
 function DoctorSidebar() {
   const profile = getRoleProfile("doctor");
   const hospitalName = getClinicDisplayName(profile, "Clinic Name");
+  const token = getApiSessionToken();
+  const claims = readJwtClaims(token);
   const doctor = getLoggedInDoctor();
+  const doctorId = String(claims?.DoctorId ?? claims?.doctorId ?? doctor.id ?? "").trim();
   const [branchOptions, setBranchOptions] = useState([]);
+  const [branchLoading, setBranchLoading] = useState(true);
+  const [branchError, setBranchError] = useState("");
   const [activeBranchId, setActiveBranchId] = useState(String(doctor.branchId || "").trim());
   const branchName = useMemo(() => {
     const selectedBranch = branchOptions.find((branch) => getBranchId(branch) === String(activeBranchId));
+    if (branchError) return "";
     return getBranchName(selectedBranch) || String(localStorage.getItem("doctorBranchName") || profile.branchName || "").trim();
-  }, [activeBranchId, branchOptions, profile.branchName]);
+  }, [activeBranchId, branchOptions, profile.branchName, branchError]);
   const displayName = profile.name || "Dr. Doctor";
   const permissionProfile = {
     ...profile,
     id: profile.id || doctor.id,
     userId: profile.userId || profile.id || doctor.id,
-    doctorId: doctor.id || profile.doctorId,
+    doctorId: doctorId || profile.doctorId,
     email: doctor.email || profile.email,
     name: doctor.name || profile.name,
     role: "Doctor",
@@ -111,40 +112,53 @@ function DoctorSidebar() {
 
   useEffect(() => {
     let isCurrent = true;
+    const controller = new AbortController();
     const loadBranches = async () => {
-      const doctorId = doctor.id;
-      if (!doctorId) return;
-      const token = getAuthToken();
-      const headers = { "ngrok-skip-browser-warning": "true" };
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const response = await fetch(apiUrl(`Doctor/${encodeURIComponent(doctorId)}/branches`), { headers }).catch(() => null);
-      if (!response?.ok) return;
-      const data = await response.json().catch(() => null);
-      const branches = parseList(data)
-        .map((branch) => ({
-          ...((branch && typeof branch === "object") ? branch : {}),
-          id: getBranchId(branch),
-          branchId: getBranchId(branch),
+      setBranchLoading(true);
+      setBranchError("");
+      try {
+        if (!token) throw new Error("Doctor session expired. Please log in again.");
+        if (!doctorId) throw new Error("Doctor ID is missing.");
+        const response = await fetch(apiUrl(`Doctor/${encodeURIComponent(doctorId)}/branches`), {
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "ngrok-skip-browser-warning": "true" },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          const messages = { 401: "Session expired. Please log in again.", 403: "Branch access denied. Check permissions and subscription.", 500: "Server error while loading branches." };
+          throw new Error(messages[response.status] || `Unable to load branches (${response.status}).`);
+        }
+        const data = await response.json();
+        const branches = parseList(data).map((branch) => ({
+          ...(branch && typeof branch === "object" ? branch : {}),
+          id: getBranchId(branch), branchId: getBranchId(branch),
           name: getBranchName(branch) || getBranchId(branch),
           branchName: getBranchName(branch) || getBranchId(branch),
-        }))
-        .filter((branch) => branch.id);
-      if (!isCurrent) return;
-      setBranchOptions(branches);
-      const storedBranchId = String(localStorage.getItem("doctorBranchId") || localStorage.getItem("branchId") || "").trim();
-      const matchedBranch = branches.find((branch) => String(branch.id) === storedBranchId);
-      const nextBranch = matchedBranch || branches[0];
-      if (nextBranch && (!storedBranchId || !matchedBranch)) {
-        rememberDoctorBranch(nextBranch);
+        })).filter((branch) => branch.id);
+        if (!isCurrent) return;
+        setBranchOptions(branches);
+        const storedBranchId = String(localStorage.getItem("doctorBranchId") || localStorage.getItem("branchId") || "").trim();
+        const matchedBranch = branches.find((branch) => branch.id === storedBranchId);
+        const nextBranch = matchedBranch || branches[0];
+        if (nextBranch) {
+          if (!matchedBranch) rememberDoctorBranch(nextBranch);
+          setActiveBranchId(nextBranch.id);
+        } else {
+          setActiveBranchId("");
+          setBranchError("No branches returned for this doctor.");
+        }
+      } catch (error) {
+        if (!isCurrent || controller.signal.aborted) return;
+        setBranchOptions([]);
+        setActiveBranchId("");
+        setBranchError(error.message || "Unable to load branches.");
+      } finally {
+        if (isCurrent) setBranchLoading(false);
       }
-      if (nextBranch) setActiveBranchId(String(nextBranch.id));
     };
-
     loadBranches();
-    return () => {
-      isCurrent = false;
-    };
-  }, [doctor.id]);
+    return () => { isCurrent = false; controller.abort(); };
+  }, [doctorId, token]);
 
   useEffect(() => {
     const handleBranchChanged = (event) => {
@@ -170,6 +184,10 @@ function DoctorSidebar() {
       </div>
 
       <nav className="dr-nav">
+        {permissionsLoading && <p role="status">Loading permissions...</p>}
+        {branchLoading && <p role="status">Loading branches...</p>}
+        {branchError && <p role="alert">{branchError}</p>}
+        {!permissionsLoading && navItems.length === 0 && <p role="status">No accessible modules. Contact your administrator.</p>}
         {navItems.map(({ label, icon: Icon, path, colorScheme, tag }) => (
           <NavLink
             key={path}

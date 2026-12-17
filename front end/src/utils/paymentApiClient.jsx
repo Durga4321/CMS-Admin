@@ -1,4 +1,4 @@
-import { PAYMENT_API_CONTRACTS } from '../config/paymentApiContracts.mjs';
+import { PAYMENT_API_CONTRACTS } from '../config/paymentApiContracts.jsx';
 
 // Inject URL, session and transport dependencies so requests can be tested without payments.
 export const createPaymentApiClient = ({ url, getToken, fetchImpl = globalThis.fetch }) => async (

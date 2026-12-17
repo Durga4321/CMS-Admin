@@ -18,13 +18,13 @@
     "xlsx": "^0.18.5"
   },
   "scripts": {
-    "start": "vite --config src/setupProxy.js --host 0.0.0.0 --open",
-    "dev": "vite --config src/setupProxy.js --host 0.0.0.0 --open",
-    "start:vite": "vite --config src/setupProxy.js --host 0.0.0.0",
+    "start": "vite --config src/setupProxy.jsx --host 0.0.0.0 --open",
+    "dev": "vite --config src/setupProxy.jsx --host 0.0.0.0 --open",
+    "start:vite": "vite --config src/setupProxy.jsx --host 0.0.0.0",
     "start:cra": "react-scripts start",
-    "build": "vite build --config src/setupProxy.js",
+    "build": "vite build --config src/setupProxy.jsx",
     "build:cra": "react-scripts build",
-    "build:pwa": "vite build --config src/setupProxy.js && npx workbox generateSW workbox-config.js",
+    "build:pwa": "vite build --config src/setupProxy.jsx && npx workbox generateSW workbox-config.jsx",
     "test": "react-scripts test",
     "eject": "react-scripts eject",
     "cap:copy": "npx cap copy",

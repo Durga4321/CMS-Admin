@@ -28,9 +28,9 @@ npx cap open android   # or ios
 ```
 
 Notes:
-- The app already includes `public/manifest.json` and a basic `public/sw.js` service worker for offline caching.
+- The app already includes `public/manifest.json` and a basic `scripts/sw.jsx` service worker for offline caching.
 - Service worker registration is added in `src/index.js` for production builds.
-- For richer offline support, consider using Workbox or adjusting `public/sw.js` caching strategy.
+- For richer offline support, consider using Workbox or adjusting `scripts/sw.jsx` caching strategy.
  
 Workbox (recommended)
 
