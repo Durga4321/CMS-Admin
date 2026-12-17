@@ -1,22 +1,9 @@
-const fs = require('node:fs');
-const path = require('node:path');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 
 const normalizeTarget = (value) => String(value || '').trim().replace(/\/+$/, '');
 
-const readDefaultApiBaseUrl = () => {
-  try {
-    const apiConfig = fs.readFileSync(path.join(__dirname, 'config', 'api.jsx'), 'utf8');
-    const match = apiConfig.match(/const\s+DEFAULT_API_BASE_URL\s*=\s*["']([^"']+)["']/);
-    return match ? normalizeTarget(match[1]) : '';
-  } catch {
-    return '';
-  }
-};
-
 const API_PROXY_TARGET =
   normalizeTarget(process.env.REACT_APP_API_PROXY_TARGET || process.env.REACT_APP_API_BASE_URL) ||
-  readDefaultApiBaseUrl() ||
   'http://localhost:5102';
 
 module.exports = function(app) {
