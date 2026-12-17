@@ -1,4 +1,4 @@
-import { apiUrl } from "../config/api";
+import { apiUrl, getApiSessionToken } from "../config/api";
 import { INDIA_COUNTRY } from "./indianLocations";
 import { onlyPincodeValue } from "./address";
 
@@ -32,8 +32,12 @@ const pickValue = (source = {}, keys = []) => {
 
 const fetchJson = async (url) => {
   const token =
+    getApiSessionToken() ||
+    sessionStorage.getItem("token") ||
     localStorage.getItem("token") ||
+    sessionStorage.getItem("adminToken") ||
     localStorage.getItem("adminToken") ||
+    sessionStorage.getItem("superAdminToken") ||
     localStorage.getItem("superAdminToken");
 
   const response = await fetch(url, {

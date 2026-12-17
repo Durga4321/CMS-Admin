@@ -790,11 +790,30 @@ export const formatPurchasedModules = (record) =>
   const current =
     subscription.currentSubscription ??
     subscription.CurrentSubscription ??
-    {};
+    null;
+
+  const previous =
+    subscription.previousSubscription ??
+    subscription.PreviousSubscription ??
+    null;
+
+  const fallbackPlanSource =
+    current && typeof current === "object"
+      ? current
+      : previous && typeof previous === "object"
+        ? previous
+        : {};
+
+  // Strip Status/status from fallback when currentSubscription is absent so an
+  // expired term from previousSubscription never masquerades as active.
+  const sanitizedFallback =
+    current && typeof current === "object"
+      ? fallbackPlanSource
+      : { ...fallbackPlanSource, status: undefined, Status: undefined };
 
   const record =
-    current && typeof current === "object"
-      ? { ...current, ...subscription }
+    sanitizedFallback && typeof sanitizedFallback === "object"
+      ? { ...sanitizedFallback, ...subscription }
       : subscription;
 
   const purchase =
@@ -814,7 +833,11 @@ export const formatPurchasedModules = (record) =>
     record.subscriptionPlanId,
     record.SubscriptionPlanId,
     record.planId,
-    record.PlanId
+    record.PlanId,
+    previous?.subscriptionPlanId,
+    previous?.SubscriptionPlanId,
+    previous?.planId,
+    previous?.PlanId
   );
 
   const catalogPlan = (
@@ -998,15 +1021,25 @@ export const formatPurchasedModules = (record) =>
         : ""
     ),
 
-    status: firstNonEmpty(
-      record.status,
-      record.Status,
-      record.subscriptionStatus,
-      record.SubscriptionStatus,
-      record.lifecycleStatus,
-      record.LifecycleStatus,
-      ""
-    ),
+    status: subscription.active === false
+      ? firstNonEmpty(
+          record.subscriptionStatus,
+          record.SubscriptionStatus,
+          record.lifecycleStatus,
+          record.LifecycleStatus,
+          record.status,
+          record.Status,
+          "Inactive"
+        )
+      : firstNonEmpty(
+          record.status,
+          record.Status,
+          record.subscriptionStatus,
+          record.SubscriptionStatus,
+          record.lifecycleStatus,
+          record.LifecycleStatus,
+          ""
+        ),
 
     billingCycle: firstNonEmpty(
       record.billingCycle,
