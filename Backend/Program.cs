@@ -15,6 +15,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.RateLimiting;
 using System.Security.Claims;
 using System.Text;
+using Pomelo.EntityFrameworkCore.MySql.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -55,7 +56,8 @@ builder.Services.AddDbContext<AppDbContext>(options =>
         defaultConnectionString,
         EF.IsDesignTime
             ? new MySqlServerVersion(new Version(8, 0, 36))
-            : ServerVersion.AutoDetect(defaultConnectionString)
+            : ServerVersion.AutoDetect(defaultConnectionString),
+        mySqlOptions => mySqlOptions.SchemaBehavior(MySqlSchemaBehavior.Ignore)
     )
 );
 
@@ -81,6 +83,10 @@ builder.Services.AddHostedService<
 // PAYMENTS - Shared HTTP client factory for location lookups and Cashfree.
 // Register once; all services use the same factory.
 builder.Services.AddHttpClient();
+builder.Services.AddHttpClient("CashfreePG", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(30);
+});
 // ======================================================
 // 3. CONTROLLERS
 // ======================================================
@@ -444,10 +450,19 @@ using (var scope = app.Services.CreateScope())
     var context =
         scope.ServiceProvider.GetRequiredService<AppDbContext>();
 
-    // Apply migrations separately after reviewing
-    // the existing database.
-    //
-    // await context.Database.MigrateAsync();
+    // Ensure MySQL converted databases have all Cashfree tables/columns/indexes,
+    // then apply any remaining pending EF Core migrations safely.
+    await MySqlSchemaSync.EnsureCashfreeSchemaAsync(
+        context,
+        app.Logger,
+        app.Lifetime.ApplicationStopping);
+
+    var pendingMigrations = await context.Database.GetPendingMigrationsAsync(
+        app.Lifetime.ApplicationStopping);
+    if (pendingMigrations.Any())
+    {
+        await context.Database.MigrateAsync(app.Lifetime.ApplicationStopping);
+    }
 
     var superAdmin = await context.Users
         .FirstOrDefaultAsync(
@@ -571,7 +586,15 @@ app.Use(async (httpContext, next) =>
     var db = httpContext.RequestServices.GetRequiredService<AppDbContext>();
     var account = await db.Users.AsNoTracking()
         .Where(x => x.Id == currentUserId)
-        .Select(x => new { x.IsActive, x.MustChangePassword })
+        .Select(x => new
+        {
+            x.IsActive,
+            x.MustChangePassword,
+            Role = x.Role ?? string.Empty,
+            x.HospitalId,
+            x.BranchId,
+            x.EmailVerified
+        })
         .FirstOrDefaultAsync();
 
     if (account == null || !account.IsActive)
@@ -583,6 +606,14 @@ app.Use(async (httpContext, next) =>
         });
         return;
     }
+
+    httpContext.Items["__VerifiedUserTuple"] = ValueTuple.Create(
+        account.Role,
+        account.IsActive,
+        account.HospitalId,
+        account.BranchId,
+        account.EmailVerified,
+        account.MustChangePassword);
 
     // SuperAdmin retains the configured fixed password; other users must
     // complete their first-login password change before accessing APIs.
@@ -605,320 +636,202 @@ app.Use(async (httpContext, next) =>
 });
 
 // ======================================================
-// 13. SUBSCRIPTION ENFORCEMENT MIDDLEWARE
+// 13. CLINIC ONBOARDING AND SUBSCRIPTION ENFORCEMENT
 // ======================================================
-
-// CMS is mandatory.
-// Lab and Pharmacy are optional based on purchased plan.
-//
-// Public subscription checkout is allowed.
-// SuperAdmin can manage purchases and Admin accounts.
-// Admin can create clinic before subscription activation.
-
+// Onboarding APIs remain available before the first subscription is active.
+// Operational APIs require a currently active subscription.
+// Controllers must still authorize ownership of clinic and purchase records.
 app.Use(async (httpContext, next) =>
 {
     var path = httpContext.Request.Path;
+    var method = httpContext.Request.Method;
 
-    if (!path.StartsWithSegments(
-        "/api",
-        StringComparison.OrdinalIgnoreCase))
+    if (!path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) ||
+        httpContext.GetEndpoint()?.Metadata.GetMetadata<IAllowAnonymous>() != null ||
+        httpContext.User.Identity?.IsAuthenticated != true ||
+        httpContext.User.IsInRole("SuperAdmin"))
     {
         await next();
         return;
     }
 
-    var endpoint = httpContext.GetEndpoint();
-
-    // Public endpoints are allowed without login.
-
-    if (endpoint?.Metadata.GetMetadata<IAllowAnonymous>()
-        != null)
+    if (!int.TryParse(httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier), out var userId))
     {
-        await next();
+        httpContext.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        await httpContext.Response.WriteAsJsonAsync(new { message = "Invalid user identity." });
         return;
     }
 
-    // These controllers handle their own authorization.
-
-    if (path.StartsWithSegments(
-            "/api/Auth",
-            StringComparison.OrdinalIgnoreCase) ||
-
-        path.StartsWithSegments(
-            "/api/subscriptions",
-            StringComparison.OrdinalIgnoreCase) ||
-
-        path.StartsWithSegments(
-            "/api/clinic-subscriptions",
-            StringComparison.OrdinalIgnoreCase) ||
-
-        path.StartsWithSegments(
-            "/api/superadmin",
-            StringComparison.OrdinalIgnoreCase) ||
-
-        path.StartsWithSegments(
-            "/api/cms/subscription-payments",
-            StringComparison.OrdinalIgnoreCase))
-    {
-        await next();
-        return;
-    }
-
-    // Allow authentication middleware/authorization
-    // to handle unauthenticated requests.
-
-    if (httpContext.User.Identity?.IsAuthenticated != true)
-    {
-        await next();
-        return;
-    }
-
-    // SuperAdmin bypasses clinic subscription checks.
-
-    if (httpContext.User.IsInRole("SuperAdmin"))
-    {
-        await next();
-        return;
-    }
-
-    // ==================================================
-    // 14. VALIDATE USER ID
-    // ==================================================
-
-    if (!int.TryParse(
-        httpContext.User.FindFirstValue(
-            ClaimTypes.NameIdentifier
-        ),
-        out var userId))
-    {
-        httpContext.Response.StatusCode =
-            StatusCodes.Status401Unauthorized;
-
-        await httpContext.Response.WriteAsJsonAsync(new
+    var db = httpContext.RequestServices.GetRequiredService<AppDbContext>();
+    var account = httpContext.Items["__VerifiedUserTuple"] is ValueTuple<string, bool, int?, int?, bool, bool> cachedUser
+        ? new
         {
-            message = "Invalid user identity."
-        });
+            Id = userId,
+            Role = cachedUser.Item1,
+            IsActive = cachedUser.Item2,
+            HospitalId = cachedUser.Item3,
+            BranchId = cachedUser.Item4,
+            EmailVerified = cachedUser.Item5,
+            MustChangePassword = cachedUser.Item6
+        }
+        : await db.Users.AsNoTracking()
+            .Where(x => x.Id == userId)
+            .Select(x => new { x.Id, Role = x.Role ?? string.Empty, x.IsActive, x.HospitalId, x.BranchId, x.EmailVerified, x.MustChangePassword })
+            .FirstOrDefaultAsync();
 
-        return;
-    }
-
-    var db = httpContext.RequestServices
-        .GetRequiredService<AppDbContext>();
-
-    var user = await db.Users
-        .AsNoTracking()
-        .Where(x => x.Id == userId)
-        .Select(x => new
-        {
-            x.Id,
-            x.Role,
-            x.IsActive,
-            x.HospitalId,
-            x.MustChangePassword
-        })
-        .FirstOrDefaultAsync();
-
-    if (user == null || !user.IsActive)
+    if (account == null || !account.IsActive)
     {
-        httpContext.Response.StatusCode =
-            StatusCodes.Status401Unauthorized;
-
-        await httpContext.Response.WriteAsJsonAsync(new
-        {
-            message =
-                "User account is inactive or unavailable."
-        });
-
+        httpContext.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        await httpContext.Response.WriteAsJsonAsync(new { message = "User account is inactive or unavailable." });
         return;
     }
 
-    // ==================================================
-    // 15. ALLOW ADMIN CLINIC ONBOARDING
-    // ==================================================
+    // Patient checkout must use the current authenticated Patient account.
+    // Keep all existing hospital and active-subscription checks below.
+    if (path.StartsWithSegments("/api/patient/appointments", StringComparison.OrdinalIgnoreCase) &&
+        (httpContext.User.IsInRole("Patient") || account.Role == "Patient"))
+    {
+        if (!httpContext.User.IsInRole("Patient") || account.Role != "Patient")
+        {
+            httpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await httpContext.Response.WriteAsJsonAsync(new { message = "Patient account role changed. Sign in again." });
+            return;
+        }
+    }
 
-    if (HttpMethods.IsPost(httpContext.Request.Method) &&
+    // Authentication, password change and token refresh are handled by their
+    // own controllers. They must remain reachable during onboarding.
+    if (path.StartsWithSegments("/api/Auth", StringComparison.OrdinalIgnoreCase))
+    {
+        await next();
+        return;
+    }
+
+    // Keep all SuperAdmin management endpoints under their own role policies.
+    // A non-SuperAdmin must never bypass subscription checks via this prefix.
+    if (path.StartsWithSegments("/api/superadmin", StringComparison.OrdinalIgnoreCase))
+    {
+        await next();
+        return;
+    }
+
+    // Permit only specific onboarding and subscription-management routes.
+    // These exemptions do not bypass controller authorization or payment checks.
+    var routePath = (path.Value ?? string.Empty).TrimEnd('/');
+    bool IsRoute(string value) => string.Equals(routePath, value, StringComparison.OrdinalIgnoreCase);
+    bool IsPurchaseRoute(string pattern) => System.Text.RegularExpressions.Regex.IsMatch(
+        routePath, pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    var isAdmin = account.Role == "Admin" && httpContext.User.IsInRole("Admin");
+    var adminOnboarding = isAdmin &&
+        account.EmailVerified && !account.MustChangePassword &&
         (
-            path.Equals(
-                "/api/clinics",
-                StringComparison.OrdinalIgnoreCase) ||
+            (HttpMethods.IsPost(method) && !account.HospitalId.HasValue &&
+             (IsRoute("/api/clinics") || IsRoute("/api/admin/onboarding/clinic"))) ||
+            (HttpMethods.IsGet(method) && path.StartsWithSegments("/api/Location", StringComparison.OrdinalIgnoreCase)) ||
+            (HttpMethods.IsGet(method) &&
+             (IsRoute("/api/subscriptions/public/plans") ||
+              IsRoute("/api/subscriptions/payment-methods") ||
+              IsRoute("/api/subscriptions/my") ||
+              IsRoute("/api/subscriptions/history") ||
+              IsRoute("/api/subscriptions/renewals/history") ||
+              IsPurchaseRoute(@"\A/api/cms/subscription-payments/[0-9]+/status\z"))) ||
+            (HttpMethods.IsPost(method) &&
+             (IsRoute("/api/subscriptions/checkout") ||
+              IsRoute("/api/subscriptions/renewals/checkout") ||
+              IsRoute("/api/subscriptions/upgrades/checkout") ||
+              IsRoute("/api/cms/subscription-payments/verify") ||
+              IsPurchaseRoute(@"\A/api/subscriptions/(renewals|upgrades)/[0-9]+/activate\z") ||
+              IsPurchaseRoute(@"\A/api/cms/subscription-payments/create-order/[0-9]+\z") ||
+              IsPurchaseRoute(@"\A/api/cms/subscription-payments/[0-9]+/resume\z")))
+        );
 
-            path.Equals(
-                "/api/admin/onboarding/clinic",
-                StringComparison.OrdinalIgnoreCase)
-        ) &&
-        user.Role == "Admin" &&
-        !user.HospitalId.HasValue &&
-        !user.MustChangePassword)
+    if (adminOnboarding)
     {
         await next();
         return;
     }
 
-    // Allow location lookups while an Admin is completing first-clinic setup.
-    // Keep this narrowly scoped: GET only, Admin only, no clinic yet,
-    // and only after mandatory password setup is complete.
-    // The Location controller's own authorization still applies.
-    if (HttpMethods.IsGet(httpContext.Request.Method) &&
-        path.StartsWithSegments("/api/Location", StringComparison.OrdinalIgnoreCase) &&
-        user.Role == "Admin" &&
-        !user.HospitalId.HasValue &&
-        !user.MustChangePassword)
+    if (!account.HospitalId.HasValue)
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await httpContext.Response.WriteAsJsonAsync(new
+        {
+            message = "Create your clinic before accessing operational APIs.",
+            onboardingRequired = account.Role == "Admin"
+        });
+        return;
+    }
+
+    // A newly created clinic can be linked in the database before an older JWT
+    // contains HospitalId. Only onboarding paths above bypass this check.
+    if (!int.TryParse(httpContext.User.FindFirstValue("HospitalId"), out var tokenHospitalId) ||
+        tokenHospitalId != account.HospitalId.Value)
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        await httpContext.Response.WriteAsJsonAsync(new
+        {
+            message = "Clinic assignment changed. Refresh your login token.",
+            refreshTokenRequired = true
+        });
+        return;
+    }
+
+    // The Admin shell needs its own permission metadata during checkout.
+    // Require a current clinic claim (checked above); this does not grant
+    // access to any operational endpoint or permission mutation.
+    if (isAdmin && account.EmailVerified && !account.MustChangePassword &&
+        HttpMethods.IsGet(method) && IsRoute("/api/user-permissions/me"))
     {
         await next();
         return;
     }
-
-    // ==================================================
-    // 16. CHECK CLINIC ASSIGNMENT
-    // ==================================================
-
-    if (!user.HospitalId.HasValue)
-    {
-        httpContext.Response.StatusCode =
-            StatusCodes.Status403Forbidden;
-
-        await httpContext.Response.WriteAsJsonAsync(new
-        {
-            message =
-                "Clinic onboarding is required before " +
-                "accessing this module.",
-
-            onboardingRequired =
-                user.Role == "Admin"
-        });
-
-        return;
-    }
-
-    // ==================================================
-    // 17. VALIDATE JWT CLINIC CLAIM
-    // ==================================================
-
-    if (!int.TryParse(
-        httpContext.User.FindFirstValue("HospitalId"),
-        out var tokenHospitalId) ||
-
-        tokenHospitalId != user.HospitalId.Value)
-    {
-        httpContext.Response.StatusCode =
-            StatusCodes.Status401Unauthorized;
-
-        await httpContext.Response.WriteAsJsonAsync(new
-        {
-            message =
-                "Clinic assignment has changed. " +
-                "Refresh your login token."
-        });
-
-        return;
-    }
-
-    // ==================================================
-    // 18. CHECK ACTIVE SUBSCRIPTION
-    // ==================================================
 
     var now = DateTime.UtcNow;
-
-    var subscription = await db.ClinicSubscriptions
-        .AsNoTracking()
-        .Where(x =>
-            x.HospitalId == user.HospitalId.Value &&
-
-            x.Status == "Active" &&
-
-            x.StartDate <= now &&
-
-            x.EndDate > now
-        )
+    var subscription = await db.ClinicSubscriptions.AsNoTracking()
+        .Where(x => x.HospitalId == account.HospitalId.Value &&
+                    x.Status == "Active" && x.StartDate <= now && x.EndDate > now &&
+                    x.SupersededAt == null && x.SupersededBySubscriptionId == null)
         .OrderByDescending(x => x.StartDate)
         .ThenByDescending(x => x.Id)
-        .Select(x => new
-        {
-            x.Id,
-            x.IncludesCms,
-            x.IncludesLab,
-            x.IncludesPharmacy
-        })
+        .Select(x => new { x.IncludesCms, x.IncludesLab, x.IncludesPharmacy })
         .FirstOrDefaultAsync();
 
     if (subscription == null)
     {
-        httpContext.Response.StatusCode =
-            StatusCodes.Status403Forbidden;
-
+        httpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
         await httpContext.Response.WriteAsJsonAsync(new
         {
-            message =
-                "An active clinic subscription is required.",
-
+            message = "Activate or renew the clinic subscription to access operational APIs.",
             subscriptionRequired = true
         });
-
         return;
     }
-
-    // ==================================================
-    // 19. CMS ACCESS
-    // ==================================================
 
     if (!subscription.IncludesCms)
     {
-        httpContext.Response.StatusCode =
-            StatusCodes.Status403Forbidden;
-
-        await httpContext.Response.WriteAsJsonAsync(new
-        {
-            message =
-                "CMS access is not enabled for " +
-                "this clinic subscription."
-        });
-
+        httpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await httpContext.Response.WriteAsJsonAsync(new { message = "CMS module is not included in this subscription." });
         return;
     }
 
-    // ==================================================
-    // 20. LAB ACCESS
-    // ==================================================
+    httpContext.Items["__VerifiedSubIncludesLab"] = subscription.IncludesLab;
 
-    if (path.StartsWithSegments(
-            "/api/Lab",
-            StringComparison.OrdinalIgnoreCase) &&
-
-        !subscription.IncludesLab)
+    // Explicit prefixes here are a defense-in-depth check, not a complete
+    // module inventory. Apply authorization policies to every Lab/Pharmacy
+    // controller, including endpoints outside these route prefixes.
+    if (path.StartsWithSegments("/api/Lab", StringComparison.OrdinalIgnoreCase) && !subscription.IncludesLab)
     {
-        httpContext.Response.StatusCode =
-            StatusCodes.Status403Forbidden;
-
-        await httpContext.Response.WriteAsJsonAsync(new
-        {
-            message =
-                "Lab module is not included in " +
-                "this clinic subscription."
-        });
-
+        httpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await httpContext.Response.WriteAsJsonAsync(new { message = "Lab module is not included in this subscription." });
         return;
     }
 
-    // ==================================================
-    // 21. PHARMACY ACCESS
-    // ==================================================
-
-    if (path.StartsWithSegments(
-            "/api/Pharmacy",
-            StringComparison.OrdinalIgnoreCase) &&
-
-        !subscription.IncludesPharmacy)
+    if (path.StartsWithSegments("/api/Pharmacy", StringComparison.OrdinalIgnoreCase) && !subscription.IncludesPharmacy)
     {
-        httpContext.Response.StatusCode =
-            StatusCodes.Status403Forbidden;
-
-        await httpContext.Response.WriteAsJsonAsync(new
-        {
-            message =
-                "Pharmacy module is not included in " +
-                "this clinic subscription."
-        });
-
+        httpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await httpContext.Response.WriteAsJsonAsync(new { message = "Pharmacy module is not included in this subscription." });
         return;
     }
 
@@ -930,44 +843,6 @@ app.Use(async (httpContext, next) =>
 // ======================================================
 
 app.UseAuthorization();
-
-// ======================================================
-// PRE-CLINIC ADMIN ONBOARDING RESTRICTION
-// Admins without HospitalId may only register/login, browse plans,
-// create/verify Initial subscription payments, refresh account status,
-// and create their first clinic. All other operational APIs are blocked.
-// ======================================================
-app.Use(async (httpContext, next) =>
-{
-    var user = httpContext.User;
-    if (user.Identity?.IsAuthenticated != true ||
-        !string.Equals(user.FindFirstValue(ClaimTypes.Role), "Admin", StringComparison.OrdinalIgnoreCase))
-    { await next(); return; }
-
-    var hospitalClaim = user.FindFirst("HospitalId")?.Value;
-    if (!string.IsNullOrWhiteSpace(hospitalClaim)) { await next(); return; }
-
-    var path = httpContext.Request.Path.Value ?? string.Empty;
-    var method = httpContext.Request.Method;
-    var allowed =
-        path.StartsWith("/api/auth/admin/", StringComparison.OrdinalIgnoreCase) ||
-        path.Equals("/api/auth/refresh-token", StringComparison.OrdinalIgnoreCase) ||
-        (path.Equals("/api/subscriptions/public/plans", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsGet(method)) ||
-        (path.Equals("/api/subscriptions/payment-methods", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsGet(method)) ||
-        (path.Equals("/api/subscriptions/checkout", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsPost(method)) ||
-        (path.StartsWith("/api/cms/subscription-payments/create-order/", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsPost(method)) ||
-        (path.Equals("/api/cms/subscription-payments/verify", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsPost(method)) ||
-        (path.StartsWith("/api/cms/subscription-payments/", StringComparison.OrdinalIgnoreCase) && path.EndsWith("/status", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsGet(method)) ||
-        (path.Equals("/api/clinics", StringComparison.OrdinalIgnoreCase) && HttpMethods.IsPost(method));
-
-    if (!allowed)
-    {
-        httpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
-        await httpContext.Response.WriteAsJsonAsync(new { message = "Complete email verification, subscription payment and clinic onboarding before accessing operational APIs.", onboardingRequired = true });
-        return;
-    }
-    await next();
-});
 
 // ======================================================
 // 23. MAP CONTROLLERS

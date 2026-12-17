@@ -23,6 +23,7 @@ import {
 } from "../../../utils/validation";
 import { getJsonHeaders, parseErrorMessage } from "../../../utils/branchApi";
 import { formatClinicName } from "../../../utils/clinicDisplay";
+import { refreshAdminSession } from "../../../utils/adminAuthSession";
 import { getAdminSubscriptionDestination, SUBSCRIPTION_RETURN_PATH_KEY } from "../../../utils/subscriptionFlow";
 import "./AdminClinicSetup.css";
 
@@ -235,6 +236,12 @@ function AdminClinicSetup() {
       sessionStorage.setItem("hospitalName", nextClinicName);
       sessionStorage.setItem("clinicName", nextClinicName);
       sessionStorage.setItem("assignedClinic", nextClinicName);
+
+      try {
+        await refreshAdminSession();
+      } catch {
+        // Subscription destination check handles re-auth if refresh fails.
+      }
 
       const message = "Clinic created successfully.";
       setSuccess(message);

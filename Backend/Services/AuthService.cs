@@ -453,7 +453,7 @@ public class AuthService
 
         var permissions = new List<UserPermissionResponseDto>();
 
-        if (user.Role is "Doctor" or "Receptionist" or "Nurse")
+        if (user.Role is "Doctor" or "Receptionist" or "Nurse" or "LabTechnician" or "Pharmacist")
         {
             // Materialize first: EF Core cannot translate a comparer to SQL.
             // GroupBy also tolerates legacy duplicate module records.
@@ -468,7 +468,12 @@ public class AuthService
                 .ToDictionary(x => x.Key, x => x.First(),
                     StringComparer.OrdinalIgnoreCase);
 
-            permissions = PermissionModules.All
+            var defaultModules = AuthDemo.Authorization.PermissionModules.GetDefaultModulesForRole(user.Role);
+            var moduleSet = defaultModules
+                .Concat(savedPermissions.Keys)
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+
+            permissions = moduleSet
                 .Select(module =>
                 {
                     savedPermissions.TryGetValue(module, out var permission);

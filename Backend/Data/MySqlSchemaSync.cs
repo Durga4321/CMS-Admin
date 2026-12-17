@@ -1,0 +1,811 @@
+using System.Data;
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+
+namespace AuthDemo.Data;
+
+/// <summary>
+/// Ensures MySQL databases imported from CMSDB_MySQL_Converted.sql receive the
+/// idempotent Cashfree payment schema changes cleanly even if partial DDL occurred.
+/// </summary>
+public static class MySqlSchemaSync
+{
+    private const string CashfreeMigrationId = "20261216091908_AddCashfreePaymentEntities";
+    private const string MigrationProductVersion = "8.0.26";
+
+    private static readonly (string Table, string Sql)[] Tables = new[]
+    {
+        (@"CashfreeMerchantCredentials", @"CREATE TABLE IF NOT EXISTS `CashfreeMerchantCredentials` (
+    `Id` int NOT NULL AUTO_INCREMENT,
+    `Provider` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `MerchantType` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `HospitalId` int NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `EncryptedAppId` longtext CHARACTER SET utf8mb4 NOT NULL,
+    `EncryptedSecretKey` longtext CHARACTER SET utf8mb4 NOT NULL,
+    `Version` int NOT NULL DEFAULT 1,
+    `IsActive` tinyint(1) NOT NULL DEFAULT FALSE,
+    `IsVerified` tinyint(1) NOT NULL DEFAULT FALSE,
+    `LastVerifiedAt` datetime(6) NULL,
+    `VerificationMessage` varchar(500) CHARACTER SET utf8mb4 NULL,
+    `CreatedAt` datetime(6) NOT NULL,
+    `UpdatedAt` datetime(6) NOT NULL,
+    `ActivatedAt` datetime(6) NULL,
+    `RetiredAt` datetime(6) NULL,
+    CONSTRAINT `PK_CashfreeMerchantCredentials` PRIMARY KEY (`Id`),
+    CONSTRAINT `CK_CashfreeMerchantCredentials_Hospital` CHECK ((MerchantType = 'CMS' AND HospitalId IS NULL) OR (MerchantType = 'Hospital' AND HospitalId IS NOT NULL)),
+    CONSTRAINT `CK_CashfreeMerchantCredentials_MerchantType` CHECK (MerchantType IN ('CMS', 'Hospital')),
+    CONSTRAINT `CK_CashfreeMerchantCredentials_Mode` CHECK (Mode IN ('Test', 'Live')),
+    CONSTRAINT `CK_CashfreeMerchantCredentials_Provider` CHECK (Provider = 'Cashfree'),
+    CONSTRAINT `CK_CashfreeMerchantCredentials_Version` CHECK (Version >= 1),
+    CONSTRAINT `FK_CashfreeMerchantCredentials_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalChargebackAdjustments", @"CREATE TABLE IF NOT EXISTS `HospitalChargebackAdjustments` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `HospitalGatewaySettlementId` bigint NOT NULL,
+    `HospitalId` int NOT NULL,
+    `BranchId` int NULL,
+    `BillingId` int NULL,
+    `CashfreeCredentialId` int NOT NULL,
+    `HospitalPaymentDisputeId` bigint NULL,
+    `HospitalPaymentTransactionId` bigint NULL,
+    `Provider` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewaySettlementId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayEventId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayEventType` varchar(100) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayDisputeId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `GatewayPaymentId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `GatewayOrderId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `OriginalAdjustmentId` bigint NULL,
+    `AdjustmentType` varchar(40) CHARACTER SET utf8mb4 NULL,
+    `Currency` varchar(10) CHARACTER SET utf8mb4 NOT NULL,
+    `GrossAmount` decimal(18,2) NOT NULL,
+    `DebitAmount` decimal(18,2) NOT NULL,
+    `CreditAmount` decimal(18,2) NOT NULL,
+    `FeeAmount` decimal(18,2) NOT NULL,
+    `TaxAmount` decimal(18,2) NOT NULL,
+    `PostedAmount` decimal(18,2) NULL,
+    `Status` varchar(40) CHARACTER SET utf8mb4 NOT NULL,
+    `EvidenceHash` varchar(64) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayApiVersion` varchar(30) CHARACTER SET utf8mb4 NULL,
+    `GatewayEventAtUtc` datetime(6) NULL,
+    `EvidenceFetchedAtUtc` datetime(6) NOT NULL,
+    `GatewayEvidenceVerified` tinyint(1) NOT NULL,
+    `OriginalPaymentVerified` tinyint(1) NOT NULL,
+    `VerifiedAtUtc` datetime(6) NULL,
+    `FinancialImpactApplied` tinyint(1) NOT NULL,
+    `PostedAtUtc` datetime(6) NULL,
+    `PostingIdempotencyKey` char(36) COLLATE ascii_general_ci NULL,
+    `RequiresManualReview` tinyint(1) NOT NULL,
+    `FailureCode` varchar(100) CHARACTER SET utf8mb4 NULL,
+    `ReviewNotes` varchar(1000) CHARACTER SET utf8mb4 NULL,
+    `CreatedAtUtc` datetime(6) NOT NULL,
+    `UpdatedAtUtc` datetime(6) NOT NULL,
+    `RowVersion` timestamp(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    CONSTRAINT `PK_HospitalChargebackAdjustments` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalChargebackAdjustments_CashfreeMerchantCredentials_Ca~` FOREIGN KEY (`CashfreeCredentialId`) REFERENCES `CashfreeMerchantCredentials` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalChargebackAdjustments_HospitalGatewaySettlements_Hos~` FOREIGN KEY (`HospitalGatewaySettlementId`) REFERENCES `HospitalGatewaySettlements` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalChargebackAdjustments_HospitalPaymentDisputes_Hospit~` FOREIGN KEY (`HospitalPaymentDisputeId`) REFERENCES `HospitalPaymentDisputes` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalChargebackAdjustments_HospitalPaymentTransactions_Ho~` FOREIGN KEY (`HospitalPaymentTransactionId`) REFERENCES `HospitalPaymentTransactions` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalChargebackAdjustments_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalPaymentDisputeActions", @"CREATE TABLE IF NOT EXISTS `HospitalPaymentDisputeActions` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `HospitalPaymentDisputeId` bigint NOT NULL,
+    `HospitalId` int NOT NULL,
+    `BranchId` int NULL,
+    `CashfreeCredentialId` int NOT NULL,
+    `Provider` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayDisputeId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `ActionType` varchar(40) CHARACTER SET utf8mb4 NOT NULL,
+    `Status` varchar(40) CHARACTER SET utf8mb4 NOT NULL,
+    `RequestedByUserId` int NOT NULL,
+    `RequestedAtUtc` datetime(6) NOT NULL,
+    `IdempotencyKey` varchar(100) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayIdempotencyKey` char(36) COLLATE ascii_general_ci NOT NULL,
+    `RequestFingerprint` varchar(64) CHARACTER SET utf8mb4 NOT NULL,
+    `AttemptCount` int NOT NULL,
+    `LastAttemptAtUtc` datetime(6) NULL,
+    `SubmittedAtUtc` datetime(6) NULL,
+    `CompletedAtUtc` datetime(6) NULL,
+    `VerifiedAtUtc` datetime(6) NULL,
+    `GatewayActionPerformed` tinyint(1) NOT NULL,
+    `GatewayActionVerified` tinyint(1) NOT NULL,
+    `GatewayActionReference` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `GatewayStatusBefore` varchar(100) CHARACTER SET utf8mb4 NULL,
+    `GatewayStatusAfter` varchar(100) CHARACTER SET utf8mb4 NULL,
+    `EvidenceType` varchar(100) CHARACTER SET utf8mb4 NULL,
+    `GatewayEvidenceReference` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `EvidenceContentSha256` varchar(64) CHARACTER SET utf8mb4 NULL,
+    `RequiresManualReview` tinyint(1) NOT NULL,
+    `NextReconciliationAtUtc` datetime(6) NULL,
+    `FailureCode` varchar(100) CHARACTER SET utf8mb4 NULL,
+    `FailureReason` varchar(1000) CHARACTER SET utf8mb4 NULL,
+    `ReconciliationNotes` varchar(1000) CHARACTER SET utf8mb4 NULL,
+    `CreatedAtUtc` datetime(6) NOT NULL,
+    `UpdatedAtUtc` datetime(6) NOT NULL,
+    `RowVersion` timestamp(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    CONSTRAINT `PK_HospitalPaymentDisputeActions` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalPaymentDisputeActions_CashfreeMerchantCredentials_Ca~` FOREIGN KEY (`CashfreeCredentialId`) REFERENCES `CashfreeMerchantCredentials` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalPaymentDisputeActions_HospitalPaymentDisputes_Hospit~` FOREIGN KEY (`HospitalPaymentDisputeId`) REFERENCES `HospitalPaymentDisputes` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalPaymentDisputeActions_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+    };
+
+    private static readonly (string Table, string Column, string Definition)[] Columns = new[]
+    {
+        (@"SubscriptionPurchases", @"CashfreeCredentialId", @"int NULL"),
+        (@"SubscriptionPurchases", @"CfOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"SubscriptionPurchases", @"PaymentIdempotencyKey", @"char(36) COLLATE ascii_general_ci NULL"),
+        (@"SubscriptionPurchases", @"PaymentSessionId", @"varchar(2048) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"AllocationCompleted", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"PatientAppointmentPayments", @"AllocationCompletedAtUtc", @"datetime(6) NULL"),
+        (@"PatientAppointmentPayments", @"BillingId", @"int NULL"),
+        (@"PatientAppointmentPayments", @"BranchId", @"int NULL"),
+        (@"PatientAppointmentPayments", @"CashfreeCredentialId", @"int NULL"),
+        (@"PatientAppointmentPayments", @"CfOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"GatewayIdempotencyKey", @"char(36) COLLATE ascii_general_ci NULL"),
+        (@"PatientAppointmentPayments", @"GatewayOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"GatewayPaymentId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"GatewayPaymentVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"PatientAppointmentPayments", @"GatewayPaymentVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"PatientAppointmentPayments", @"GatewayStatus", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"HospitalLocalOrderId", @"varchar(80) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"HospitalPaymentTransactionId", @"bigint NULL"),
+        (@"PatientAppointmentPayments", @"LastErrorCode", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"LastErrorMessage", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"LastVerificationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"PatientAppointmentPayments", @"MerchantIdentityVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"PatientAppointmentPayments", @"MerchantIdentityVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"PatientAppointmentPayments", @"NextVerificationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"PatientAppointmentPayments", @"Provider", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"ProviderMerchantAccountId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"RequestFingerprint", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"RequiresManualReview", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"PatientAppointmentPayments", @"RetryDisabled", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"PatientAppointmentPayments", @"ReviewNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"PatientAppointmentPayments", @"RowVersion", @"timestamp(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"),
+        (@"PatientAppointmentPayments", @"UpdatedAtUtc", @"datetime(6) NULL"),
+        (@"PatientAppointmentPayments", @"VerificationAttemptCount", @"int NOT NULL DEFAULT 0"),
+        (@"PatientAppointmentPayments", @"VerifiedPaymentAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"Amount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"ApiVersion", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"BillingId", @"int NULL"),
+        (@"HospitalPaymentWebhookEvents", @"BranchId", @"int NULL"),
+        (@"HospitalPaymentWebhookEvents", @"CashfreeCredentialId", @"int NULL"),
+        (@"HospitalPaymentWebhookEvents", @"CfLinkId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"CfOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"CfRefundId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"Currency", @"varchar(10) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"DeduplicationKey", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"DuplicateDeliveryCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentWebhookEvents", @"EventCategory", @"varchar(50) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"FinancialImpactApplied", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentWebhookEvents", @"FinancialImpactAppliedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"GatewayChargebackId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"GatewayDisputeId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"GatewayEventAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"GatewayLinkId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"GatewayPaymentId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"GatewayQrId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"GatewayRefundId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"GatewaySettlementId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"GatewayStatus", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"GatewayVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentWebhookEvents", @"GatewayVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"HospitalPaymentDisputeId", @"bigint NULL"),
+        (@"HospitalPaymentWebhookEvents", @"HospitalPaymentLinkId", @"bigint NULL"),
+        (@"HospitalPaymentWebhookEvents", @"HospitalPaymentOrderId", @"bigint NULL"),
+        (@"HospitalPaymentWebhookEvents", @"HospitalPaymentQrId", @"bigint NULL"),
+        (@"HospitalPaymentWebhookEvents", @"HospitalPaymentRefundId", @"bigint NULL"),
+        (@"HospitalPaymentWebhookEvents", @"HospitalPaymentTransactionId", @"bigint NULL"),
+        (@"HospitalPaymentWebhookEvents", @"HospitalSettlementRecordId", @"bigint NULL"),
+        (@"HospitalPaymentWebhookEvents", @"LastDuplicateReceivedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"LastErrorAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"LastErrorCode", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"LastProcessingAttemptAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"LastReceivedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"LastReconciliationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"LastRetryAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"NextRetryAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"PayloadHash", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"PayloadSanitized", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentWebhookEvents", @"ProcessingAttemptCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentWebhookEvents", @"ProcessingLeaseExpiresAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"ProcessingStartedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"ProcessingToken", @"char(36) COLLATE ascii_general_ci NULL"),
+        (@"HospitalPaymentWebhookEvents", @"Provider", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"ReconciledAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"ReconciliationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"RequiresManualReview", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentWebhookEvents", @"RetryCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentWebhookEvents", @"RetryDisabled", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentWebhookEvents", @"ReviewNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentWebhookEvents", @"ReviewedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"ReviewedByUserId", @"int NULL"),
+        (@"HospitalPaymentWebhookEvents", @"SignatureVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentWebhookEvents", @"SignatureVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"UpdatedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentWebhookEvents", @"WebhookTimestamp", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"CashfreeCredentialId", @"int NULL"),
+        (@"HospitalPaymentRefunds", @"CfRefundId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"Currency", @"varchar(10) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"FailureCode", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"FailureReason", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"GatewayIdempotencyKey", @"char(36) COLLATE ascii_general_ci NULL"),
+        (@"HospitalPaymentRefunds", @"GatewayOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"GatewayPaymentId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"GatewayRequestedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentRefunds", @"GatewayStatus", @"varchar(50) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"IdempotencyKey", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"LastGatewayCheckAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentRefunds", @"LastRefundReconciliationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentRefunds", @"Mode", @"varchar(10) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"Provider", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"RefundReconciliationAttemptCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentRefunds", @"RefundReconciliationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"RefundRequiresManualReview", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentRefunds", @"RequestedByUserId", @"int NULL"),
+        (@"HospitalPaymentRefunds", @"UpdatedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentOrders", @"CashfreeCredentialId", @"int NULL"),
+        (@"HospitalPaymentOrders", @"CfOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentOrders", @"PaymentSessionId", @"varchar(2048) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"Amount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentLinks", @"BranchId", @"int NULL"),
+        (@"HospitalPaymentLinks", @"CashfreeCredentialId", @"int NULL"),
+        (@"HospitalPaymentLinks", @"CfLinkId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"Currency", @"varchar(10) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"FailureCode", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"FailureReason", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"GatewayCancelledAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentLinks", @"GatewayCreatedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentLinks", @"GatewayExpiresAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentLinks", @"GatewayIdempotencyKey", @"char(36) COLLATE ascii_general_ci NULL"),
+        (@"HospitalPaymentLinks", @"GatewayLinkId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"GatewayOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"GatewayPaymentId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"GatewayPaymentLinkUrl", @"varchar(2048) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"GatewayRequestedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentLinks", @"GatewayStatus", @"varchar(50) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"HospitalPaymentOrderId", @"bigint NULL"),
+        (@"HospitalPaymentLinks", @"HospitalPaymentTransactionId", @"bigint NULL"),
+        (@"HospitalPaymentLinks", @"IdempotencyKey", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"LastGatewayCheckAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentLinks", @"LastReconciliationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentLinks", @"Mode", @"varchar(10) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"PaidAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentLinks", @"PaidAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentLinks", @"PatientId", @"int NULL"),
+        (@"HospitalPaymentLinks", @"Provider", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"Purpose", @"varchar(300) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"ReconciledAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentLinks", @"ReconciliationAttemptCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentLinks", @"ReconciliationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"RequiresManualReview", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentLinks", @"RevocationReason", @"varchar(300) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"RevokedByUserId", @"int NULL"),
+        (@"HospitalPaymentLinks", @"Status", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentLinks", @"UpdatedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"AcceptanceReason", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"AcceptedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"AcceptedByUserId", @"int NULL"),
+        (@"HospitalPaymentDisputes", @"BillingId", @"int NULL"),
+        (@"HospitalPaymentDisputes", @"BranchId", @"int NULL"),
+        (@"HospitalPaymentDisputes", @"CashfreeCredentialId", @"int NULL"),
+        (@"HospitalPaymentDisputes", @"ChargebackAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentDisputes", @"ContestReason", @"varchar(2000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"ContestedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"ContestedByUserId", @"int NULL"),
+        (@"HospitalPaymentDisputes", @"DisputeFeeAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentDisputes", @"DisputeStage", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"DisputeTaxAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentDisputes", @"DisputeType", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"EvidenceNotes", @"varchar(2000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"EvidenceSubmissionStatus", @"varchar(40) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"EvidenceSubmissionVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentDisputes", @"EvidenceSubmissionVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"EvidenceSubmittedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"EvidenceSubmittedByUserId", @"int NULL"),
+        (@"HospitalPaymentDisputes", @"FailureCode", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"FailureReason", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"FinancialImpactAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentDisputes", @"FinancialImpactApplied", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentDisputes", @"FinancialImpactAppliedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"FinancialReversalApplied", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentDisputes", @"FinancialReversalAppliedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayAcceptanceVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentDisputes", @"GatewayAcceptanceVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayChargebackId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayClosedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayContestVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentDisputes", @"GatewayContestVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayCreatedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayDisputeVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentDisputes", @"GatewayDisputeVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayEvidenceReference", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayReversalSettlementId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"GatewaySettlementId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayStatus", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayUpdatedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayVerificationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayVerificationStatus", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"HospitalPaymentOrderId", @"bigint NULL"),
+        (@"HospitalPaymentDisputes", @"LastActionCompletedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"LastActionIdempotencyKey", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"LastActionRequestFingerprint", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"LastActionRequestedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"LastActionRequestedByUserId", @"int NULL"),
+        (@"HospitalPaymentDisputes", @"LastActionStatus", @"varchar(40) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"LastActionVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"LastGatewayActionIdempotencyKey", @"char(36) COLLATE ascii_general_ci NULL"),
+        (@"HospitalPaymentDisputes", @"LastGatewayCheckAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"LastGatewayEventAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"LastGatewayStatusChangedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"LastReconciliationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"LastRequestedAction", @"varchar(40) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"LastWebhookEventId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"LastWebhookEventType", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"LastWebhookReceivedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"Mode", @"varchar(20) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"NextReconciliationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"Provider", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"ReasonCode", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"ReasonDescription", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"ReconciledAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"ReconciliationAttemptCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentDisputes", @"ReconciliationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"RequiresManualReview", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalPaymentDisputes", @"Resolution", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"ResolutionNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"ResolvedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"ReversedAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentDisputes", @"RowVersion", @"timestamp(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"),
+        (@"HospitalPaymentDisputes", @"SettlementReconciledAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"SettlementReconciliationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"SettlementReconciliationStatus", @"varchar(40) CHARACTER SET utf8mb4 NOT NULL DEFAULT ''"),
+        (@"HospitalMerchantSettings", @"ActivatedAt", @"datetime(6) NULL"),
+        (@"HospitalMerchantSettings", @"CreatedAt", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"HospitalMerchantSettings", @"CredentialVerificationMessage", @"varchar(500) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalMerchantSettings", @"DeactivatedAt", @"datetime(6) NULL"),
+        (@"HospitalMerchantSettings", @"IsCredentialVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalMerchantSettings", @"LastCredentialVerifiedAt", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"CashfreeCredentialId", @"int NULL"),
+        (@"HospitalGatewaySettlements", @"CfSettlementId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"Currency", @"varchar(10) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"DeduplicationKey", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"ExpectedSettlementAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayApiVersion", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayCreatedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayEvidenceComplete", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalGatewaySettlements", @"GatewayEvidenceHash", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayEvidenceNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayEvidencePageCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalGatewaySettlements", @"GatewayFailedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayProcessedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayReportId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayReversedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"GatewaySettlementReference", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayStatus", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayUpdatedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"GatewayVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalGatewaySettlements", @"GatewayVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"GrossAmount", @"decimal(18,2) NULL"),
+        (@"HospitalGatewaySettlements", @"LastErrorAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"LastErrorCode", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"LastErrorMessage", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"LastGatewayCheckAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"LastSuccessfulSyncAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"LastSyncAttemptAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"MatchedAdjustmentAmount", @"decimal(18,2) NOT NULL DEFAULT 0.0"),
+        (@"HospitalGatewaySettlements", @"MatchedAdjustmentCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalGatewaySettlements", @"MatchedChargebackAmount", @"decimal(18,2) NOT NULL DEFAULT 0.0"),
+        (@"HospitalGatewaySettlements", @"MatchedChargebackCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalGatewaySettlements", @"MatchedReversalAmount", @"decimal(18,2) NOT NULL DEFAULT 0.0"),
+        (@"HospitalGatewaySettlements", @"MatchedReversalCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalGatewaySettlements", @"MerchantIdentityVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalGatewaySettlements", @"MerchantIdentityVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"NetAmount", @"decimal(18,2) NULL"),
+        (@"HospitalGatewaySettlements", @"NextReconciliationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"NextSyncAttemptAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"PayoutVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalGatewaySettlements", @"PayoutVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"Provider", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"ProviderMerchantAccountId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"RetryDisabled", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"HospitalGatewaySettlements", @"ReviewNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalGatewaySettlements", @"ReviewedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalGatewaySettlements", @"ReviewedByUserId", @"int NULL"),
+        (@"HospitalGatewaySettlements", @"SyncAttemptCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalGatewaySettlements", @"TotalAdjustmentAmount", @"decimal(18,2) NULL"),
+        (@"HospitalGatewaySettlements", @"TotalChargebackAmount", @"decimal(18,2) NULL"),
+        (@"HospitalGatewaySettlements", @"TotalCreditAmount", @"decimal(18,2) NULL"),
+        (@"HospitalGatewaySettlements", @"TotalDebitAmount", @"decimal(18,2) NULL"),
+        (@"HospitalGatewaySettlements", @"TotalRefundAmount", @"decimal(18,2) NULL"),
+        (@"HospitalGatewaySettlements", @"TotalReversalAmount", @"decimal(18,2) NULL"),
+        (@"HospitalGatewaySettlements", @"UnsupportedTransactionCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsSubscriptionDisputes", @"AcceptedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"ActionAttemptCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsSubscriptionDisputes", @"CashfreeCredentialId", @"int NULL"),
+        (@"CmsSubscriptionDisputes", @"ChargebackAmount", @"decimal(18,2) NULL"),
+        (@"CmsSubscriptionDisputes", @"ChargebackDebitVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"ChargebackDebitVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"ChargebackReversalVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"ChargebackReversalVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"ContestedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"DisputeFeeAmount", @"decimal(18,2) NULL"),
+        (@"CmsSubscriptionDisputes", @"DisputeTaxAmount", @"decimal(18,2) NULL"),
+        (@"CmsSubscriptionDisputes", @"EvidenceSubmissionStatus", @"varchar(40) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"EvidenceSubmissionVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"EvidenceSubmissionVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"EvidenceSubmittedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"EvidenceType", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"FinancialImpactAmount", @"decimal(18,2) NULL"),
+        (@"CmsSubscriptionDisputes", @"FinancialImpactApplied", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"FinancialImpactAppliedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"FinancialReversalAmount", @"decimal(18,2) NULL"),
+        (@"CmsSubscriptionDisputes", @"FinancialReversalApplied", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"FinancialReversalAppliedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayAcceptanceVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"GatewayAcceptanceVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayApiVersion", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayClosedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayContestVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"GatewayContestVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayCreatedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayDebitEventId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayDisputeType", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayDisputeVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"GatewayDisputeVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayEvidenceHash", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayEvidenceReference", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayReasonCode", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayReversalEventId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayReversalSettlementId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewaySettlementId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayStatus", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayUpdatedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayVerificationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"GatewayVerificationStatus", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"LastActionCompletedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"LastActionError", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"LastActionIdempotencyKey", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"LastActionRequestFingerprint", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"LastActionRequestedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"LastActionRequestedByUserId", @"int NULL"),
+        (@"CmsSubscriptionDisputes", @"LastActionStatus", @"varchar(40) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"LastActionVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"LastErrorAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"LastErrorCode", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"LastErrorMessage", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"LastGatewayCheckAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"LastGatewayIdempotencyKey", @"char(36) COLLATE ascii_general_ci NULL"),
+        (@"CmsSubscriptionDisputes", @"LastGatewayStatusChangedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"LastReconciliationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"LastRequestedAction", @"varchar(40) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"MerchantIdentityVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"MerchantIdentityVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"NextReconciliationAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"OriginalPaymentAmount", @"decimal(18,2) NULL"),
+        (@"CmsSubscriptionDisputes", @"OriginalPaymentVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"OriginalPaymentVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"Provider", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"ProviderMerchantAccountId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"ReconciliationAttemptCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsSubscriptionDisputes", @"RequiresManualReview", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"RetryDisabled", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsSubscriptionDisputes", @"ReversedAmount", @"decimal(18,2) NULL"),
+        (@"CmsSubscriptionDisputes", @"ReversedFeeAmount", @"decimal(18,2) NULL"),
+        (@"CmsSubscriptionDisputes", @"ReversedTaxAmount", @"decimal(18,2) NULL"),
+        (@"CmsSubscriptionDisputes", @"ReviewNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"ReviewedAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"ReviewedByUserId", @"int NULL"),
+        (@"CmsSubscriptionDisputes", @"RowVersion", @"timestamp(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"),
+        (@"CmsSubscriptionDisputes", @"SettlementReconciledAtUtc", @"datetime(6) NULL"),
+        (@"CmsSubscriptionDisputes", @"SettlementReconciliationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsSubscriptionDisputes", @"SettlementReconciliationStatus", @"varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT ''"),
+        (@"CmsOwnerMerchantSettings", @"ActivatedAt", @"datetime(6) NULL"),
+        (@"CmsOwnerMerchantSettings", @"CreatedAt", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"CmsOwnerMerchantSettings", @"CredentialVerificationMessage", @"varchar(500) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsOwnerMerchantSettings", @"DeactivatedAt", @"datetime(6) NULL"),
+        (@"CmsOwnerMerchantSettings", @"IsCredentialVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsOwnerMerchantSettings", @"LastCredentialVerifiedAt", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"BankCreditAmount", @"decimal(18,2) NULL"),
+        (@"CmsGatewaySettlements", @"BankCreditReference", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"BankCreditVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsGatewaySettlements", @"BankCreditVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"CashfreeCredentialId", @"int NULL"),
+        (@"CmsGatewaySettlements", @"CfSettlementId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"Currency", @"varchar(10) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"DeduplicationKey", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"ExpectedNetAmount", @"decimal(18,2) NOT NULL DEFAULT 0.0"),
+        (@"CmsGatewaySettlements", @"ExpectedSettlementAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"GatewayApiVersion", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"GatewayCreatedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"GatewayEvidenceComplete", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsGatewaySettlements", @"GatewayEvidenceFetchedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"GatewayEvidenceHash", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"GatewayEvidenceNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"GatewayEvidencePageCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"GatewayFailedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"GatewayProcessedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"GatewayReportId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"GatewayReversedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"GatewaySettlementReference", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"GatewayStatus", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"GatewayTransactionCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"GatewayUpdatedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"GatewayVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsGatewaySettlements", @"GatewayVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"GrossAmount", @"decimal(18,2) NULL"),
+        (@"CmsGatewaySettlements", @"LastErrorAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"LastErrorCode", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"LastErrorMessage", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"LastGatewayCheckAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"LastReconciliationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"LastSuccessfulSyncAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"LastSyncAttemptAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"MatchedAdjustmentAmount", @"decimal(18,2) NOT NULL DEFAULT 0.0"),
+        (@"CmsGatewaySettlements", @"MatchedAdjustmentCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"MatchedChargebackAmount", @"decimal(18,2) NOT NULL DEFAULT 0.0"),
+        (@"CmsGatewaySettlements", @"MatchedChargebackCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"MatchedPaymentAmount", @"decimal(18,2) NOT NULL DEFAULT 0.0"),
+        (@"CmsGatewaySettlements", @"MatchedPaymentCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"MatchedRefundAmount", @"decimal(18,2) NOT NULL DEFAULT 0.0"),
+        (@"CmsGatewaySettlements", @"MatchedRefundCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"MatchedReversalAmount", @"decimal(18,2) NOT NULL DEFAULT 0.0"),
+        (@"CmsGatewaySettlements", @"MatchedReversalCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"MatchedTransactionEvidenceHash", @"varchar(64) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"MerchantIdentityVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsGatewaySettlements", @"MerchantIdentityVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"NetAmount", @"decimal(18,2) NULL"),
+        (@"CmsGatewaySettlements", @"NextReconciliationAttemptAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"NextSyncAttemptAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"PayoutVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsGatewaySettlements", @"PayoutVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"Provider", @"varchar(30) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"ProviderMerchantAccountId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"ReconciledAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"ReconciliationAttemptCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"ReconciliationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"ReconciliationStatus", @"varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT ''"),
+        (@"CmsGatewaySettlements", @"RequiresManualReview", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsGatewaySettlements", @"RetryDisabled", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsGatewaySettlements", @"ReviewNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsGatewaySettlements", @"ReviewedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"ReviewedByUserId", @"int NULL"),
+        (@"CmsGatewaySettlements", @"RowVersion", @"timestamp(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"),
+        (@"CmsGatewaySettlements", @"SettlementDifference", @"decimal(18,2) NOT NULL DEFAULT 0.0"),
+        (@"CmsGatewaySettlements", @"SyncAttemptCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"TotalAdjustmentAmount", @"decimal(18,2) NULL"),
+        (@"CmsGatewaySettlements", @"TotalChargebackAmount", @"decimal(18,2) NULL"),
+        (@"CmsGatewaySettlements", @"TotalCreditAmount", @"decimal(18,2) NULL"),
+        (@"CmsGatewaySettlements", @"TotalDebitAmount", @"decimal(18,2) NULL"),
+        (@"CmsGatewaySettlements", @"TotalRefundAmount", @"decimal(18,2) NULL"),
+        (@"CmsGatewaySettlements", @"TotalReversalAmount", @"decimal(18,2) NULL"),
+        (@"CmsGatewaySettlements", @"TransactionMatchingVerified", @"tinyint(1) NOT NULL DEFAULT FALSE"),
+        (@"CmsGatewaySettlements", @"TransactionMatchingVerifiedAtUtc", @"datetime(6) NULL"),
+        (@"CmsGatewaySettlements", @"UnmatchedGatewayTransactionCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"UnmatchedLocalTransactionCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"UnmatchedTransactionCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"UnsupportedTransactionCount", @"int NOT NULL DEFAULT 0"),
+        (@"CmsGatewaySettlements", @"UpdatedAtUtc", @"datetime(6) NULL"),
+    };
+
+    private static readonly (string Table, string IndexName, string Sql)[] Indexes = new[]
+    {
+        (@"CashfreeMerchantCredentials", @"IX_CashfreeMerchantCredentials_HospitalId", @"CREATE INDEX `IX_CashfreeMerchantCredentials_HospitalId` ON `CashfreeMerchantCredentials` (`HospitalId`)"),
+        (@"CashfreeMerchantCredentials", @"IX_CashfreeMerchantCredentials_Lookup", @"CREATE INDEX `IX_CashfreeMerchantCredentials_Lookup` ON `CashfreeMerchantCredentials` (`Provider`, `MerchantType`, `HospitalId`, `Mode`, `IsActive`, `IsVerified`)"),
+        (@"CashfreeMerchantCredentials", @"UX_CashfreeMerchantCredentials_Version", @"CREATE UNIQUE INDEX `UX_CashfreeMerchantCredentials_Version` ON `CashfreeMerchantCredentials` (`MerchantType`, `HospitalId`, `Mode`, `Version`)"),
+        (@"HospitalChargebackAdjustments", @"IX_HospitalChargebackAdjustments_CashfreeCredentialId", @"CREATE INDEX `IX_HospitalChargebackAdjustments_CashfreeCredentialId` ON `HospitalChargebackAdjustments` (`CashfreeCredentialId`)"),
+        (@"HospitalChargebackAdjustments", @"IX_HospitalChargebackAdjustments_DisputeLookup", @"CREATE INDEX `IX_HospitalChargebackAdjustments_DisputeLookup` ON `HospitalChargebackAdjustments` (`HospitalId`, `HospitalPaymentDisputeId`)"),
+        (@"HospitalChargebackAdjustments", @"IX_HospitalChargebackAdjustments_HospitalGatewaySettlementId", @"CREATE INDEX `IX_HospitalChargebackAdjustments_HospitalGatewaySettlementId` ON `HospitalChargebackAdjustments` (`HospitalGatewaySettlementId`)"),
+        (@"HospitalChargebackAdjustments", @"IX_HospitalChargebackAdjustments_HospitalPaymentDisputeId", @"CREATE INDEX `IX_HospitalChargebackAdjustments_HospitalPaymentDisputeId` ON `HospitalChargebackAdjustments` (`HospitalPaymentDisputeId`)"),
+        (@"HospitalChargebackAdjustments", @"IX_HospitalChargebackAdjustments_HospitalPaymentTransactionId", @"CREATE INDEX `IX_HospitalChargebackAdjustments_HospitalPaymentTransactionId` ON `HospitalChargebackAdjustments` (`HospitalPaymentTransactionId`)"),
+        (@"HospitalChargebackAdjustments", @"IX_HospitalChargebackAdjustments_SettlementLookup", @"CREATE INDEX `IX_HospitalChargebackAdjustments_SettlementLookup` ON `HospitalChargebackAdjustments` (`HospitalId`, `HospitalGatewaySettlementId`)"),
+        (@"HospitalChargebackAdjustments", @"IX_HospitalChargebackAdjustments_StatusLookup", @"CREATE INDEX `IX_HospitalChargebackAdjustments_StatusLookup` ON `HospitalChargebackAdjustments` (`HospitalId`, `Mode`, `GatewaySettlementId`, `Status`)"),
+        (@"HospitalChargebackAdjustments", @"UX_HospitalChargebackAdjustments_EventIdentity", @"CREATE UNIQUE INDEX `UX_HospitalChargebackAdjustments_EventIdentity` ON `HospitalChargebackAdjustments` (`HospitalId`, `Mode`, `GatewayEventType`, `GatewayEventId`)"),
+        (@"HospitalChargebackAdjustments", @"UX_HospitalChargebackAdjustments_PostingIdempotencyKey", @"CREATE UNIQUE INDEX `UX_HospitalChargebackAdjustments_PostingIdempotencyKey` ON `HospitalChargebackAdjustments` (`PostingIdempotencyKey`)"),
+        (@"HospitalPaymentDisputeActions", @"IX_HospitalPaymentDisputeActions_CashfreeCredentialId", @"CREATE INDEX `IX_HospitalPaymentDisputeActions_CashfreeCredentialId` ON `HospitalPaymentDisputeActions` (`CashfreeCredentialId`)"),
+        (@"HospitalPaymentDisputeActions", @"IX_HospitalPaymentDisputeActions_DisputeRequestedAt", @"CREATE INDEX `IX_HospitalPaymentDisputeActions_DisputeRequestedAt` ON `HospitalPaymentDisputeActions` (`HospitalId`, `HospitalPaymentDisputeId`, `RequestedAtUtc`)"),
+        (@"HospitalPaymentDisputeActions", @"IX_HospitalPaymentDisputeActions_DisputeStatus", @"CREATE INDEX `IX_HospitalPaymentDisputeActions_DisputeStatus` ON `HospitalPaymentDisputeActions` (`HospitalId`, `HospitalPaymentDisputeId`, `Status`)"),
+        (@"HospitalPaymentDisputeActions", @"IX_HospitalPaymentDisputeActions_HospitalPaymentDisputeId", @"CREATE INDEX `IX_HospitalPaymentDisputeActions_HospitalPaymentDisputeId` ON `HospitalPaymentDisputeActions` (`HospitalPaymentDisputeId`)"),
+        (@"HospitalPaymentDisputeActions", @"UX_HospitalPaymentDisputeActions_GatewayIdempotency", @"CREATE UNIQUE INDEX `UX_HospitalPaymentDisputeActions_GatewayIdempotency` ON `HospitalPaymentDisputeActions` (`GatewayIdempotencyKey`)"),
+        (@"HospitalPaymentDisputeActions", @"UX_HospitalPaymentDisputeActions_Idempotency", @"CREATE UNIQUE INDEX `UX_HospitalPaymentDisputeActions_Idempotency` ON `HospitalPaymentDisputeActions` (`HospitalId`, `HospitalPaymentDisputeId`, `IdempotencyKey`)"),
+    };
+
+    /// <summary>
+    /// Applies any missing Cashfree tables, columns, indexes, and records
+    /// the EF migration history row on MySQL databases.
+    /// </summary>
+    public static async Task EnsureCashfreeSchemaAsync(
+        AppDbContext context,
+        ILogger logger,
+        CancellationToken cancellationToken = default)
+    {
+        if (!context.Database.IsMySql())
+        {
+            return;
+        }
+
+        var connection = context.Database.GetDbConnection();
+        var shouldClose = connection.State != ConnectionState.Open;
+        if (shouldClose)
+        {
+            await connection.OpenAsync(cancellationToken);
+        }
+
+        try
+        {
+            var existingTables = await LoadExistingTablesAsync(connection, cancellationToken);
+            if (!existingTables.Contains("Hospitals"))
+            {
+                return;
+            }
+
+            var existingColumns = await LoadExistingColumnsAsync(connection, cancellationToken);
+            var existingIndexes = await LoadExistingIndexesAsync(connection, cancellationToken);
+
+            var appliedChanges = 0;
+
+            foreach (var (table, sql) in Tables)
+            {
+                if (!existingTables.Contains(table))
+                {
+                    await ExecuteNonQueryAsync(connection, sql, cancellationToken);
+                    existingTables.Add(table);
+                    appliedChanges++;
+                }
+            }
+
+            foreach (var group in Columns.GroupBy(c => c.Table, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!existingTables.Contains(group.Key))
+                {
+                    continue;
+                }
+
+                var missing = group
+                    .Where(c => !existingColumns.Contains((c.Table, c.Column)))
+                    .ToList();
+
+                if (missing.Count == 0)
+                {
+                    continue;
+                }
+
+                // Apply in modest batches so MySQL packets remain compact and predictable.
+                const int batchSize = 20;
+                for (var i = 0; i < missing.Count; i += batchSize)
+                {
+                    var batch = missing.Skip(i).Take(batchSize).ToList();
+                    var addClauses = string.Join(", ", batch.Select(b => $"ADD COLUMN `{b.Column}` {b.Definition}"));
+                    var alterSql = $"ALTER TABLE `{group.Key}` {addClauses}";
+                    await ExecuteNonQueryAsync(connection, alterSql, cancellationToken);
+                    appliedChanges += batch.Count;
+                }
+            }
+
+            foreach (var (table, indexName, sql) in Indexes)
+            {
+                if (!existingIndexes.Contains((table, indexName)))
+                {
+                    await ExecuteNonQueryAsync(connection, sql, cancellationToken);
+                    existingIndexes.Add((table, indexName));
+                    appliedChanges++;
+                }
+            }
+
+            await EnsureMigrationRecordedAsync(connection, cancellationToken);
+
+            if (appliedChanges > 0)
+            {
+                logger.LogInformation("Applied {Count} missing MySQL Cashfree schema change(s).", appliedChanges);
+            }
+        }
+        finally
+        {
+            if (shouldClose)
+            {
+                await connection.CloseAsync();
+            }
+        }
+    }
+
+    private static async Task<HashSet<string>> LoadExistingTablesAsync(DbConnection connection, CancellationToken ct)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE()";
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            result.Add(reader.GetString(0));
+        }
+        return result;
+    }
+
+    private static async Task<HashSet<(string Table, string Column)>> LoadExistingColumnsAsync(DbConnection connection, CancellationToken ct)
+    {
+        var result = new HashSet<(string, string)>(ValueTupleComparer.OrdinalIgnoreCase);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE()";
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            result.Add((reader.GetString(0), reader.GetString(1)));
+        }
+        return result;
+    }
+
+    private static async Task<HashSet<(string Table, string Index)>> LoadExistingIndexesAsync(DbConnection connection, CancellationToken ct)
+    {
+        var result = new HashSet<(string, string)>(ValueTupleComparer.OrdinalIgnoreCase);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT TABLE_NAME, INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE()";
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            result.Add((reader.GetString(0), reader.GetString(1)));
+        }
+        return result;
+    }
+
+    private static async Task EnsureMigrationRecordedAsync(DbConnection connection, CancellationToken ct)
+    {
+        const string createHistorySql = @"
+            CREATE TABLE IF NOT EXISTS `__EFMigrationsHistory` (
+                `MigrationId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+                `ProductVersion` varchar(32) CHARACTER SET utf8mb4 NOT NULL,
+                CONSTRAINT `PK___EFMigrationsHistory` PRIMARY KEY (`MigrationId`)
+            ) CHARACTER SET=utf8mb4;";
+        await ExecuteNonQueryAsync(connection, createHistorySql, ct);
+
+        using var checkCmd = connection.CreateCommand();
+        checkCmd.CommandText = "SELECT COUNT(*) FROM `__EFMigrationsHistory` WHERE `MigrationId` = @id";
+        var idParam = checkCmd.CreateParameter();
+        idParam.ParameterName = "@id";
+        idParam.Value = CashfreeMigrationId;
+        checkCmd.Parameters.Add(idParam);
+
+        var count = Convert.ToInt32(await checkCmd.ExecuteScalarAsync(ct));
+        if (count == 0)
+        {
+            using var insertCmd = connection.CreateCommand();
+            insertCmd.CommandText = "INSERT INTO `__EFMigrationsHistory` (`MigrationId`, `ProductVersion`) VALUES (@id, @ver)";
+            var p1 = insertCmd.CreateParameter();
+            p1.ParameterName = "@id";
+            p1.Value = CashfreeMigrationId;
+            var p2 = insertCmd.CreateParameter();
+            p2.ParameterName = "@ver";
+            p2.Value = MigrationProductVersion;
+            insertCmd.Parameters.Add(p1);
+            insertCmd.Parameters.Add(p2);
+            await insertCmd.ExecuteNonQueryAsync(ct);
+        }
+    }
+
+    private static async Task ExecuteNonQueryAsync(DbConnection connection, string sql, CancellationToken ct)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandTimeout = 120;
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private sealed class ValueTupleComparer : IEqualityComparer<(string, string)>
+    {
+        public static readonly ValueTupleComparer OrdinalIgnoreCase = new();
+        public bool Equals((string, string) x, (string, string) y) =>
+            string.Equals(x.Item1, y.Item1, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(x.Item2, y.Item2, StringComparison.OrdinalIgnoreCase);
+        public int GetHashCode((string, string) obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Item1),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Item2));
+    }
+}

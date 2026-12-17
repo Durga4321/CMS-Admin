@@ -20,14 +20,20 @@ public class SubscriptionController : ControllerBase
     private readonly IWebHostEnvironment _environment;
     private readonly IConfiguration _configuration;
     private readonly PaymentMerchantRouter _merchantRouter;
+    private readonly ILogger<SubscriptionController>? _logger;
 
-    public SubscriptionController(AppDbContext context, IWebHostEnvironment environment, IConfiguration configuration,
-        PaymentMerchantRouter? merchantRouter = null)
+    public SubscriptionController(
+        AppDbContext context,
+        IWebHostEnvironment environment,
+        IConfiguration configuration,
+        PaymentMerchantRouter? merchantRouter = null,
+        ILogger<SubscriptionController>? logger = null)
     {
         _context = context;
         _environment = environment;
         _configuration = configuration;
         _merchantRouter = merchantRouter ?? new PaymentMerchantRouter(context);
+        _logger = logger;
     }
 
     // Subscription dashboard alerts are exclusively targeted at SuperAdmin.
@@ -98,6 +104,13 @@ public class SubscriptionController : ControllerBase
         {
             // Missing, disabled, unverified or conflicting merchant configuration
             // must fail closed. Do not disclose internal configuration publicly.
+            return null;
+        }
+        catch (CryptographicException ex)
+        {
+            // Previously encrypted credentials can become unreadable if Data Protection
+            // keys rotate across hosts; fail closed instead of returning HTTP 500.
+            _logger?.LogWarning(ex, "Unable to decrypt CMS owner Cashfree credentials while checking payment methods.");
             return null;
         }
     }
