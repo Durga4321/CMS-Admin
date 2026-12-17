@@ -311,10 +311,20 @@ function AdminClinicSetup() {
               </div>
               <div className="sa-form-field">
                 <label>Area</label>
-                <select value={form.addressParts?.area || ""} onChange={(event) => handleAddressChange("area", event.target.value)} className={fieldErrors["address.area"] ? "is-invalid" : ""} disabled={!visibleAreaOptions.length} required>
-                  <option value="">Select Area</option>
-                  {visibleAreaOptions.map((area) => <option key={area} value={area}>{area}</option>)}
-                </select>
+                {visibleAreaOptions.length ? (
+                  <select value={form.addressParts?.area || ""} onChange={(event) => handleAddressChange("area", event.target.value)} className={fieldErrors["address.area"] ? "is-invalid" : ""} required>
+                    <option value="">Select Area</option>
+                    {visibleAreaOptions.map((area) => <option key={area} value={area}>{area}</option>)}
+                  </select>
+                ) : (
+                  <input
+                    value={form.addressParts?.area || ""}
+                    onChange={(event) => handleAddressChange("area", event.target.value)}
+                    placeholder="Enter area / locality"
+                    className={fieldErrors["address.area"] ? "is-invalid" : ""}
+                    required
+                  />
+                )}
                 {fieldErrors["address.area"] ? <span className="sa-field-error">{fieldErrors["address.area"]}</span> : null}
               </div>
               <div className="sa-form-field">

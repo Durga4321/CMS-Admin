@@ -164,7 +164,15 @@ function Sidebar({ collapsed = false }) {
 
       {/* NAV ITEMS LIST WITH COLORFUL NAMES */}
       <div className="nav">
-        {!collapsed && isAdmin && !hasAnySavedModulePermissions(profile) && <p role="status" style={{ padding: 12 }}>{permissionsLoading ? "Loading permissions..." : "Module permissions unavailable. Contact your administrator."}</p>}
+        {!collapsed && isAdmin && !hasAnySavedModulePermissions(profile) && (
+          <p role="status" style={{ padding: 12 }}>
+            {permissionsLoading
+              ? "Loading permissions..."
+              : !clinicId
+                ? "Complete clinic setup to unlock modules."
+                : "Module permissions unavailable. Contact your administrator."}
+          </p>
+        )}
         {navItems.map(({ to, label, icon: Icon, tone = "blue" }) => (
           <NavLink
             key={to}

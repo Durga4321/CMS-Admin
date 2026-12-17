@@ -190,8 +190,20 @@ export default function AdminSubscription() {
   }, [subscription, hasSubscriptionHistory]);
   useEffect(() => {
     if (pendingPurchase) return;
-    const eligible = plans.filter(plan => !subscription || (purchaseType === "renewal" ? String(plan.id) === String(subscription.subscriptionPlanId) : String(plan.id) !== String(subscription.subscriptionPlanId)));
-    setRenewalPlanId(current => eligible.some(plan => String(plan.id) === String(current)) ? current : String(eligible[0]?.id || ""));
+    const currentPlanId = subscription?.subscriptionPlanId || subscription?.planId || subscription?.previousSubscription?.planId || "";
+    const matching = plans.filter((plan) =>
+      !subscription ||
+      !currentPlanId ||
+      (purchaseType === "renewal"
+        ? String(plan.id) === String(currentPlanId)
+        : String(plan.id) !== String(currentPlanId))
+    );
+    const eligible = matching.length ? matching : plans;
+    setRenewalPlanId((current) =>
+      eligible.some((plan) => String(plan.id) === String(current))
+        ? current
+        : String(eligible[0]?.id || "")
+    );
   }, [plans, subscription, purchaseType, pendingPurchase]);
   const pendingInitialPurchase = purchaseHistory.find((purchase) =>
     !isSubscriptionChangePurchase(purchase) && isPendingPurchase(purchase) && purchase.id &&
@@ -452,7 +464,20 @@ export default function AdminSubscription() {
               <label htmlFor="renewal-plan">Plan</label>
               <select id="renewal-plan" required value={renewalPlanId} onChange={(event) => setRenewalPlanId(event.target.value)} disabled={Boolean(renewalAction) || Boolean(pendingPurchase) || !plans.length || !canSubmitCheckout}>
                 <option value="">Select plan</option>
-                {plans.filter(plan => !subscription || (purchaseType === "renewal" ? String(plan.id) === String(subscription.subscriptionPlanId) : String(plan.id) !== String(subscription.subscriptionPlanId))).map((plan) => <option key={plan.id} value={plan.id}>{plan.name} - {currency(plan.price)}</option>)}
+                {(() => {
+                  const currentPlanId = subscription?.subscriptionPlanId || subscription?.planId || subscription?.previousSubscription?.planId || "";
+                  const matching = plans.filter((plan) =>
+                    !subscription ||
+                    !currentPlanId ||
+                    (purchaseType === "renewal"
+                      ? String(plan.id) === String(currentPlanId)
+                      : String(plan.id) !== String(currentPlanId))
+                  );
+                  const visiblePlans = matching.length ? matching : plans;
+                  return visiblePlans.map((plan) => (
+                    <option key={plan.id} value={plan.id}>{plan.name} - {currency(plan.price)}</option>
+                  ));
+                })()}
               </select>
             </div>
             <div className="sa-form-field">
