@@ -1,15 +1,15 @@
 using AuthDemo.Data;
 using AuthDemo.DTOs;
+using AuthDemo.Helpers;
 using AuthDemo.Models;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using System;
 using System.ComponentModel.DataAnnotations;
 using System.Data;
 using System.Linq;
-using System.Net.Http;
-using System.Text.Json;
 using System.Security.Claims;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -22,9 +22,13 @@ namespace AuthDemo.Controllers;
 public class ClinicController : ControllerBase
 {
     private readonly AppDbContext _context;
-    private static readonly HttpClient PostalClient = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
+    private readonly ILogger<ClinicController>? _logger;
 
-    public ClinicController(AppDbContext context) => _context = context;
+    public ClinicController(AppDbContext context, ILogger<ClinicController>? logger = null)
+    {
+        _context = context;
+        _logger = logger;
+    }
 
     private int UserId =>
         int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ? id : 0;
@@ -36,59 +40,22 @@ public class ClinicController : ControllerBase
             .Where(x => !string.IsNullOrWhiteSpace(x))
             .Select(x => x!.Trim()));
 
-    // Resolve postal details server-side as well; clients must not be trusted to
-    // supply the correct state/district for a given PIN.
     private sealed record PostalLocation(string City, string District, string State, string Country);
 
-    private static async Task<(PostalLocation? Location, string? Error, int Status)> LookupPostalAsync(string? pin)
+    private async Task<(PostalLocation? Location, string? Error, int Status)> LookupPostalAsync(CreateClinicDto dto)
     {
-        if (string.IsNullOrWhiteSpace(pin) || !Regex.IsMatch(pin.Trim(), @"^[1-9]\d{5}$"))
-            return (null, "Enter a valid 6-digit Indian PIN code.", 400);
+        var lookup = await PostalLookupHelper.LookupAsync(
+            dto.PostalCode,
+            _logger,
+            HttpContext.RequestAborted,
+            dto.City,
+            dto.District);
 
-        try
-        {
-            using var response = await PostalClient.GetAsync(
-                $"https://api.postalpincode.in/pincode/{pin.Trim()}");
-            if (!response.IsSuccessStatusCode)
-                return (null, "Postal lookup service is temporarily unavailable.", 503);
+        if (lookup.Location == null)
+            return (null, lookup.ErrorMessage, lookup.StatusCode);
 
-            await using var stream = await response.Content.ReadAsStreamAsync();
-            using var json = await JsonDocument.ParseAsync(stream);
-            if (json.RootElement.ValueKind != JsonValueKind.Array ||
-                json.RootElement.GetArrayLength() == 0)
-                return (null, "Unexpected postal lookup response.", 503);
-
-            var result = json.RootElement[0];
-            if (!result.TryGetProperty("Status", out var status) ||
-                !string.Equals(status.GetString(), "Success", StringComparison.OrdinalIgnoreCase) ||
-                !result.TryGetProperty("PostOffice", out var offices) ||
-                offices.ValueKind != JsonValueKind.Array || offices.GetArrayLength() == 0)
-                return (null, "No location found for this PIN code.", 400);
-
-            var office = offices[0];
-            static string Read(JsonElement element, string name) =>
-                element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
-                    ? value.GetString()?.Trim() ?? string.Empty : string.Empty;
-
-            var district = Read(office, "District");
-            var state = Read(office, "State");
-            var country = Read(office, "Country");
-            var block = Read(office, "Block");
-            var city = !string.IsNullOrWhiteSpace(block) &&
-                       !string.Equals(block, "NA", StringComparison.OrdinalIgnoreCase) &&
-                       !string.Equals(block, "Not Available", StringComparison.OrdinalIgnoreCase)
-                ? block : district;
-
-            if (string.IsNullOrWhiteSpace(district) || string.IsNullOrWhiteSpace(state))
-                return (null, "Postal lookup did not provide sufficient location details.", 503);
-
-            return (new PostalLocation(city, district, state,
-                string.IsNullOrWhiteSpace(country) ? "India" : country), null, 200);
-        }
-        catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException || ex is JsonException)
-        {
-            return (null, "Postal lookup service is temporarily unavailable. Try again.", 503);
-        }
+        var loc = lookup.Location;
+        return (new PostalLocation(loc.City, loc.District, loc.State, loc.Country), null, 200);
     }
 
     private Task<User?> CurrentAdminAsync() => _context.Users
@@ -129,7 +96,7 @@ public class ClinicController : ControllerBase
 
         if (UserId <= 0) return Unauthorized();
 
-        var (postal, postalError, postalStatus) = await LookupPostalAsync(dto.PostalCode);
+        var (postal, postalError, postalStatus) = await LookupPostalAsync(dto);
         if (postalError != null)
             return StatusCode(postalStatus, new { message = postalError });
 
@@ -269,7 +236,7 @@ public class ClinicController : ControllerBase
         if (validationError != null)
             return BadRequest(new { message = validationError });
 
-        var (postal, postalError, postalStatus) = await LookupPostalAsync(dto.PostalCode);
+        var (postal, postalError, postalStatus) = await LookupPostalAsync(dto);
         if (postalError != null)
             return StatusCode(postalStatus, new { message = postalError });
 

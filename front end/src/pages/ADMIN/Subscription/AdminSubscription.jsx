@@ -188,23 +188,46 @@ export default function AdminSubscription() {
   useEffect(() => {
     if (subscription && hasSubscriptionHistory) loadRenewals();
   }, [subscription, hasSubscriptionHistory]);
+  const getSelectablePlans = () => {
+    const currentPlanId =
+      subscription?.subscriptionPlanId ||
+      subscription?.planId ||
+      subscription?.previousSubscription?.planId ||
+      "";
+    const isCurrentActive = currentStatus === "active";
+
+    if (purchaseType === "upgrade") {
+      const upgraded = plans.filter(
+        (plan) => !currentPlanId || String(plan.id) !== String(currentPlanId)
+      );
+      return upgraded.length ? upgraded : plans;
+    }
+
+    // Expired subscribers can renew into any active plan (e.g., higher MaxBranches).
+    if (!subscription || !isCurrentActive) {
+      return [...plans].sort((a, b) => {
+        const aCurrent = currentPlanId && String(a.id) === String(currentPlanId) ? 0 : 1;
+        const bCurrent = currentPlanId && String(b.id) === String(currentPlanId) ? 0 : 1;
+        if (aCurrent !== bCurrent) return aCurrent - bCurrent;
+        return Number(a.price || 0) - Number(b.price || 0);
+      });
+    }
+
+    const samePlan = currentPlanId
+      ? plans.filter((plan) => String(plan.id) === String(currentPlanId))
+      : [];
+    return samePlan.length ? samePlan : plans;
+  };
+
   useEffect(() => {
     if (pendingPurchase) return;
-    const currentPlanId = subscription?.subscriptionPlanId || subscription?.planId || subscription?.previousSubscription?.planId || "";
-    const matching = plans.filter((plan) =>
-      !subscription ||
-      !currentPlanId ||
-      (purchaseType === "renewal"
-        ? String(plan.id) === String(currentPlanId)
-        : String(plan.id) !== String(currentPlanId))
-    );
-    const eligible = matching.length ? matching : plans;
+    const eligible = getSelectablePlans();
     setRenewalPlanId((current) =>
       eligible.some((plan) => String(plan.id) === String(current))
         ? current
         : String(eligible[0]?.id || "")
     );
-  }, [plans, subscription, purchaseType, pendingPurchase]);
+  }, [plans, subscription, purchaseType, pendingPurchase, currentStatus]);
   const pendingInitialPurchase = purchaseHistory.find((purchase) =>
     !isSubscriptionChangePurchase(purchase) && isPendingPurchase(purchase) && purchase.id &&
     (!subscription || !hasSubscriptionHistory || currentStatus !== "active")
@@ -464,20 +487,12 @@ export default function AdminSubscription() {
               <label htmlFor="renewal-plan">Plan</label>
               <select id="renewal-plan" required value={renewalPlanId} onChange={(event) => setRenewalPlanId(event.target.value)} disabled={Boolean(renewalAction) || Boolean(pendingPurchase) || !plans.length || !canSubmitCheckout}>
                 <option value="">Select plan</option>
-                {(() => {
-                  const currentPlanId = subscription?.subscriptionPlanId || subscription?.planId || subscription?.previousSubscription?.planId || "";
-                  const matching = plans.filter((plan) =>
-                    !subscription ||
-                    !currentPlanId ||
-                    (purchaseType === "renewal"
-                      ? String(plan.id) === String(currentPlanId)
-                      : String(plan.id) !== String(currentPlanId))
-                  );
-                  const visiblePlans = matching.length ? matching : plans;
-                  return visiblePlans.map((plan) => (
-                    <option key={plan.id} value={plan.id}>{plan.name} - {currency(plan.price)}</option>
-                  ));
-                })()}
+                {getSelectablePlans().map((plan) => (
+                  <option key={plan.id} value={plan.id}>
+                    {plan.name} - {currency(plan.price)}
+                    {plan.maxBranches ? ` (Up to ${plan.maxBranches} branch${plan.maxBranches === 1 ? "" : "es"})` : ""}
+                  </option>
+                ))}
               </select>
             </div>
             <div className="sa-form-field">

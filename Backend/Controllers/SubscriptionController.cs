@@ -1295,8 +1295,17 @@ public class SubscriptionController : ControllerBase
             .OrderByDescending(x => x.EndDate).ThenByDescending(x => x.Id).FirstOrDefaultAsync();
         if (previous == null || !plan.CanRenewFrom(previous, now))
             return Conflict(new { message = "Renewal requires an eligible active or expired subscription and compatible plan." });
-        if (await _context.Branches.CountAsync(x => x.HospitalId == admin.HospitalId && x.IsActive) > plan.MaxBranches)
-            return Conflict(new { message = "Selected plan cannot accommodate the current active branches." });
+        var activeBranchCount = await _context.Branches
+            .CountAsync(x => x.HospitalId == admin.HospitalId && x.IsActive);
+        if (activeBranchCount > plan.MaxBranches)
+        {
+            return Conflict(new
+            {
+                message =
+                    $"Selected plan allows up to {plan.MaxBranches} active branch(es), " +
+                    $"but your clinic currently has {activeBranchCount} active branch(es). Choose a plan with a higher branch limit."
+            });
+        }
 
         // Reject new checkout when the saved merchant cannot accept payments.
         // Existing purchases remain recoverable through their original payment APIs.

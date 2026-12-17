@@ -43,53 +43,30 @@ public class PatientController
         var pin = dto.PostalCode?.Trim();
         // Backward compatibility: existing patients can still be saved with just Address.
         if (string.IsNullOrWhiteSpace(pin)) return (street, null);
-        if (!Regex.IsMatch(pin, @"^[1-9]\d{5}$"))
-            return (null, "Enter a valid 6-digit Indian PIN code.");
-        try
+
+        var lookup = await PostalLookupHelper.LookupAsync(
+            pin,
+            null,
+            HttpContext.RequestAborted);
+
+        if (lookup.Location == null)
         {
-            using var response = await _httpClientFactory.CreateClient()
-                .GetAsync($"https://api.postalpincode.in/pincode/{pin}", HttpContext.RequestAborted);
-            if (!response.IsSuccessStatusCode)
-                return (null, "Postal lookup service is unavailable. Please try again.");
-            await using var stream = await response.Content.ReadAsStreamAsync();
-            using var json = await JsonDocument.ParseAsync(stream, cancellationToken: HttpContext.RequestAborted);
-            if (json.RootElement.ValueKind != JsonValueKind.Array || json.RootElement.GetArrayLength() == 0)
-                return (null, "Postal service returned no results.");
-            var item = json.RootElement[0];
-            if (!item.TryGetProperty("Status", out var status) || status.GetString() != "Success" ||
-                !item.TryGetProperty("PostOffice", out var offices) ||
-                offices.ValueKind != JsonValueKind.Array || offices.GetArrayLength() == 0)
-                return (null, "PIN code not found.");
-            static string Read(JsonElement obj, string key) =>
-                obj.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
-                    ? value.GetString()?.Trim() ?? "" : "";
-            var first = offices[0];
-            var district = Read(first, "District");
-            var block = Read(first, "Block");
-            var city = string.IsNullOrWhiteSpace(block) || block.Equals("NA", StringComparison.OrdinalIgnoreCase)
-                ? district : block;
-            var area = dto.Area?.Trim();
-            if (!string.IsNullOrWhiteSpace(area) &&
-                !offices.EnumerateArray().Any(x => string.Equals(Read(x, "Name"), area, StringComparison.OrdinalIgnoreCase)))
-                return (null, "Selected area does not belong to this PIN code.");
-            // Area is optional because a PIN can have multiple post offices.
-            var parts = new[] { street, area, city, district, Read(first, "State"),
-                Read(first, "Country"), pin };
-            return (string.Join(", ", parts.Where(x => !string.IsNullOrWhiteSpace(x))
-                .Distinct(StringComparer.OrdinalIgnoreCase)), null);
+            return (null, lookup.ErrorMessage ?? "Postal lookup service is unavailable. Please try again.");
         }
-        catch (OperationCanceledException) when (!HttpContext.RequestAborted.IsCancellationRequested)
+
+        var loc = lookup.Location;
+        var area = dto.Area?.Trim();
+        if (loc.IsAuthoritativeAreaList &&
+            !string.IsNullOrWhiteSpace(area) &&
+            loc.Areas.Length > 0 &&
+            !loc.Areas.Any(x => string.Equals(x, area, StringComparison.OrdinalIgnoreCase)))
         {
-            return (null, "Postal lookup timed out. Please try again.");
+            return (null, "Selected area does not belong to this PIN code.");
         }
-        catch (HttpRequestException)
-        {
-            return (null, "Could not contact postal lookup service. Please try again.");
-        }
-        catch (JsonException)
-        {
-            return (null, "Postal lookup returned invalid data.");
-        }
+
+        var parts = new[] { street, area, loc.City, loc.District, loc.State, loc.Country, pin };
+        return (string.Join(", ", parts.Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)), null);
     }
 
     // =====================================================
