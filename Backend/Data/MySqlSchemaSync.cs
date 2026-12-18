@@ -984,6 +984,7 @@ public static class MySqlSchemaSync
             }
 
             appliedChanges += await EnsureNullableColumnsAsync(connection, existingTables, cancellationToken);
+            appliedChanges += await EnsureMissingColumnDefaultsAsync(connection, existingTables, cancellationToken);
 
             await EnsureMigrationRecordedAsync(connection, cancellationToken);
 
@@ -1059,6 +1060,76 @@ public static class MySqlSchemaSync
                 await ExecuteNonQueryAsync(
                     connection,
                     $"ALTER TABLE `{table}` MODIFY COLUMN `{column}` {nullableDefinition}",
+                    ct);
+                changes++;
+            }
+        }
+        return changes;
+    }
+
+    // Databases imported from CMSDB_MySQL_Converted.sql omit some NOT NULL
+    // column DEFAULT clauses that EF Core relies on when omitting sentinel values
+    // (for example, Users.EmailVerified = true). Restore them idempotently.
+    private static async Task<int> EnsureMissingColumnDefaultsAsync(
+        DbConnection connection,
+        HashSet<string> existingTables,
+        CancellationToken ct)
+    {
+        var targets = new (string Table, string Column, string DefaultSql)[]
+        {
+            ("Users", "EmailVerified", "1"),
+            ("OtpVerifications", "Purpose", "'PasswordReset'"),
+            ("Medicines", "RequiresPrescription", "1"),
+            ("SubscriptionPlans", "PlanType", "'Basic'"),
+            ("SubscriptionPlans", "MaxBranches", "1"),
+            ("SubscriptionPlans", "DailyAppointmentLimit", "20"),
+            ("SubscriptionPurchases", "PurchaseType", "'Initial'"),
+            ("SubscriptionPurchases", "PurchasedMaxBranches", "1"),
+            ("SubscriptionPurchases", "PurchasedDailyAppointmentLimit", "20"),
+            ("SubscriptionPurchases", "PaymentAttemptCount", "0"),
+            ("ClinicSubscriptions", "PurchasedMaxBranches", "1"),
+            ("ClinicSubscriptions", "PurchasedDailyAppointmentLimit", "20"),
+            ("Billings", "TaxType", "'None'"),
+            ("CmsOwnerMerchantSettings", "KycStatus", "'NotStarted'"),
+            ("HospitalMerchantSettings", "KycStatus", "'NotStarted'"),
+            ("HospitalPaymentTransactions", "PaymentSource", "'Order'"),
+            ("HospitalPaymentTransactions", "SettlementReconciliationStatus", "'Pending'"),
+            ("HospitalPaymentRefunds", "SettlementReconciliationStatus", "'Pending'"),
+            ("HospitalSettlementRecords", "ReconciliationStatus", "'Pending'"),
+            ("HospitalSettlementRecords", "Mode", "'Test'"),
+            ("HospitalSettlementRecords", "Currency", "'INR'"),
+            ("HospitalSettlementRecords", "ReconciliationAttemptCount", "0"),
+            ("HospitalSettlementRecords", "RequiresManualReview", "0"),
+            ("HospitalGatewaySettlements", "ReconciliationStatus", "'Pending'"),
+            ("HospitalGatewaySettlements", "MatchedPaymentCount", "0"),
+            ("HospitalGatewaySettlements", "MatchedRefundCount", "0"),
+            ("HospitalGatewaySettlements", "UnmatchedTransactionCount", "0"),
+            ("HospitalGatewaySettlements", "ReconciliationAttemptCount", "0"),
+            ("HospitalGatewaySettlements", "RequiresManualReview", "0"),
+            ("HospitalGatewaySettlements", "GatewayTransactionCount", "0"),
+            ("HospitalGatewaySettlements", "UnmatchedGatewayTransactionCount", "0"),
+            ("HospitalGatewaySettlements", "UnmatchedLocalTransactionCount", "0"),
+        };
+
+        var missingDefaults = new HashSet<(string Table, string Column)>(ValueTupleComparer.OrdinalIgnoreCase);
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = "SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND IS_NULLABLE = 'NO' AND COLUMN_DEFAULT IS NULL";
+            using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                missingDefaults.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        var changes = 0;
+        foreach (var (table, column, defaultSql) in targets)
+        {
+            if (existingTables.Contains(table) && missingDefaults.Contains((table, column)))
+            {
+                await ExecuteNonQueryAsync(
+                    connection,
+                    $"ALTER TABLE `{table}` ALTER COLUMN `{column}` SET DEFAULT {defaultSql}",
                     ct);
                 changes++;
             }
