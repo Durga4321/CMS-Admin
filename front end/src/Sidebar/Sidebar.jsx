@@ -91,11 +91,21 @@ function Sidebar({ collapsed = false }) {
   const [subscription, setSubscription] = useState(null);
   useEffect(() => {
     let active = true;
-    setSubscription(null);
-    if (isAdmin) {
-      fetchMySubscription().then((value) => { if (active) setSubscription(value); }).catch(() => { if (active) setSubscription(null); });
-    }
-    return () => { active = false; };
+    const loadSubscription = () => {
+      if (!isAdmin) {
+        setSubscription(null);
+        return;
+      }
+      fetchMySubscription()
+        .then((value) => { if (active) setSubscription(value); })
+        .catch(() => { if (active) setSubscription(null); });
+    };
+    loadSubscription();
+    window.addEventListener("subscriptionUpdated", loadSubscription);
+    return () => {
+      active = false;
+      window.removeEventListener("subscriptionUpdated", loadSubscription);
+    };
   }, [isAdmin, profile.hospitalId, profile.userId]);
   const labEntitled = subscription?.includesLab === true && String(subscription.status).toLowerCase() === "active";
   const moduleScopedItems = labEntitled ? items : items.filter((item) => !["Lab Technicians", "Lab Files"].includes(item.label));
