@@ -1014,7 +1014,14 @@ public static class MySqlSchemaSync
             return;
         }
 
-        var connection = context.Database.GetDbConnection();
+        await EnsureCashfreeSchemaAsync(context.Database.GetDbConnection(), logger, cancellationToken);
+    }
+
+    public static async Task EnsureCashfreeSchemaAsync(
+        DbConnection connection,
+        ILogger logger,
+        CancellationToken cancellationToken = default)
+    {
         var shouldClose = connection.State != ConnectionState.Open;
         if (shouldClose)
         {
@@ -1198,8 +1205,6 @@ public static class MySqlSchemaSync
             ("CashfreeMerchantCredentials", "Version", "1"),
             ("CashfreeMerchantCredentials", "IsActive", "0"),
             ("CashfreeMerchantCredentials", "IsVerified", "0"),
-            ("HospitalPaymentDisputes", "EvidenceDocumentIdsJson", "''"),
-            ("CmsSubscriptionDisputes", "EvidenceDocumentIdsJson", "''"),
             ("CmsOwnerMerchantSettings", "KycStatus", "'NotStarted'"),
             ("HospitalMerchantSettings", "KycStatus", "'NotStarted'"),
             ("HospitalPaymentTransactions", "PaymentSource", "'Order'"),
@@ -1224,7 +1229,14 @@ public static class MySqlSchemaSync
         var missingDefaults = new HashSet<(string Table, string Column)>(ValueTupleComparer.OrdinalIgnoreCase);
         using (var cmd = connection.CreateCommand())
         {
-            cmd.CommandText = "SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND IS_NULLABLE = 'NO' AND COLUMN_DEFAULT IS NULL";
+            // MySQL rejects literal DEFAULT clauses on BLOB, TEXT, GEOMETRY, and JSON columns (Error 1101).
+            cmd.CommandText = @"
+                SELECT TABLE_NAME, COLUMN_NAME
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND IS_NULLABLE = 'NO'
+                  AND COLUMN_DEFAULT IS NULL
+                  AND DATA_TYPE NOT IN ('tinytext', 'text', 'mediumtext', 'longtext', 'tinyblob', 'blob', 'mediumblob', 'longblob', 'geometry', 'json')";
             using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
