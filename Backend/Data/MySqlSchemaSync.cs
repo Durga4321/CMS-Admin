@@ -16,6 +16,276 @@ public static class MySqlSchemaSync
 
     private static readonly (string Table, string Sql)[] Tables = new[]
     {
+        (@"RazorpayMerchantCredentials", @"CREATE TABLE IF NOT EXISTS `RazorpayMerchantCredentials` (
+    `Id` int NOT NULL AUTO_INCREMENT,
+    `MerchantType` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `HospitalId` int NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `KeyId` varchar(200) CHARACTER SET utf8mb4 NOT NULL,
+    `EncryptedKeySecret` longtext CHARACTER SET utf8mb4 NOT NULL,
+    `EncryptedWebhookSecret` longtext CHARACTER SET utf8mb4 NOT NULL,
+    `IsActive` tinyint(1) NOT NULL DEFAULT FALSE,
+    `CreatedAt` datetime(6) NOT NULL,
+    `RetiredAt` datetime(6) NULL,
+    CONSTRAINT `PK_RazorpayMerchantCredentials` PRIMARY KEY (`Id`)
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalMerchantSettings", @"CREATE TABLE IF NOT EXISTS `HospitalMerchantSettings` (
+    `Id` int NOT NULL AUTO_INCREMENT,
+    `HospitalId` int NOT NULL,
+    `Provider` varchar(100) CHARACTER SET utf8mb4 NOT NULL,
+    `MerchantName` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `IsEnabled` tinyint(1) NOT NULL DEFAULT FALSE,
+    `CredentialReference` varchar(200) CHARACTER SET utf8mb4 NULL,
+    `UpdatedAt` datetime(6) NOT NULL,
+    `KycStatus` varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'NotStarted',
+    `ProviderMerchantAccountId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `KycNotes` varchar(500) CHARACTER SET utf8mb4 NULL,
+    `KycSubmittedAt` datetime(6) NULL,
+    `KycReviewedAt` datetime(6) NULL,
+    CONSTRAINT `PK_HospitalMerchantSettings` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalMerchantSettings_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalPaymentOrders", @"CREATE TABLE IF NOT EXISTS `HospitalPaymentOrders` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `LocalOrderId` varchar(80) CHARACTER SET utf8mb4 NOT NULL,
+    `HospitalId` int NOT NULL,
+    `BillingId` int NOT NULL,
+    `PatientId` int NOT NULL,
+    `BranchId` int NULL,
+    `Amount` decimal(18,2) NOT NULL,
+    `Currency` varchar(3) CHARACTER SET utf8mb4 NOT NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayOrderId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `GatewayPaymentId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `Status` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `IdempotencyKey` varchar(100) CHARACTER SET utf8mb4 NULL,
+    `CreatedAt` datetime(6) NOT NULL,
+    `PaidAt` datetime(6) NULL,
+    `ExpiresAt` datetime(6) NULL,
+    `RazorpayCredentialId` int NULL,
+    CONSTRAINT `PK_HospitalPaymentOrders` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalPaymentOrders_Billings_BillingId` FOREIGN KEY (`BillingId`) REFERENCES `Billings` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalPaymentOrders_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalPaymentQrs", @"CREATE TABLE IF NOT EXISTS `HospitalPaymentQrs` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `LocalReference` varchar(80) CHARACTER SET utf8mb4 NOT NULL,
+    `HospitalId` int NOT NULL,
+    `BillingId` int NOT NULL,
+    `BranchId` int NULL,
+    `Amount` decimal(18,2) NOT NULL,
+    `Currency` varchar(3) CHARACTER SET utf8mb4 NOT NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `RazorpayCredentialId` int NULL,
+    `GatewayQrId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `ImageUrl` varchar(2048) CHARACTER SET utf8mb4 NULL,
+    `GatewayPaymentId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `Status` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `CreatedAtUtc` datetime(6) NOT NULL,
+    `ExpiresAtUtc` datetime(6) NOT NULL,
+    `PaidAtUtc` datetime(6) NULL,
+    `ClosedAtUtc` datetime(6) NULL,
+    `CreatedByUserId` int NULL,
+    CONSTRAINT `PK_HospitalPaymentQrs` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalPaymentQrs_Billings_BillingId` FOREIGN KEY (`BillingId`) REFERENCES `Billings` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalPaymentQrs_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalPaymentTransactions", @"CREATE TABLE IF NOT EXISTS `HospitalPaymentTransactions` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `HospitalPaymentOrderId` bigint NULL,
+    `HospitalId` int NOT NULL,
+    `BillingId` int NOT NULL,
+    `BillingPaymentTransactionId` int NOT NULL,
+    `GatewayPaymentId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayOrderId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `Amount` decimal(18,2) NOT NULL,
+    `RefundedAmount` decimal(18,2) NOT NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `Status` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `CapturedAt` datetime(6) NOT NULL,
+    `HospitalPaymentQrId` bigint NULL,
+    `PaymentSource` varchar(10) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Order',
+    `GatewaySettledAtUtc` datetime(6) NULL,
+    `GatewaySettlementId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `SettlementFeeAmount` decimal(18,2) NULL,
+    `SettlementNetAmount` decimal(18,2) NULL,
+    `SettlementReconciledAtUtc` datetime(6) NULL,
+    `SettlementReconciliationNotes` varchar(1000) CHARACTER SET utf8mb4 NULL,
+    `SettlementReconciliationStatus` varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Pending',
+    `SettlementTaxAmount` decimal(18,2) NULL,
+    CONSTRAINT `PK_HospitalPaymentTransactions` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalPaymentTransactions_Billings_BillingId` FOREIGN KEY (`BillingId`) REFERENCES `Billings` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalPaymentTransactions_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalPaymentRefunds", @"CREATE TABLE IF NOT EXISTS `HospitalPaymentRefunds` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `HospitalPaymentTransactionId` bigint NOT NULL,
+    `HospitalId` int NOT NULL,
+    `BillingId` int NOT NULL,
+    `GatewayRefundId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `Amount` decimal(18,2) NOT NULL,
+    `Status` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `Reason` varchar(300) CHARACTER SET utf8mb4 NULL,
+    `CreatedAt` datetime(6) NOT NULL,
+    `CompletedAt` datetime(6) NULL,
+    `GatewaySettledAtUtc` datetime(6) NULL,
+    `GatewaySettlementId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `SettlementAdjustmentAmount` decimal(18,2) NULL,
+    `SettlementFeeAmount` decimal(18,2) NULL,
+    `SettlementReconciledAtUtc` datetime(6) NULL,
+    `SettlementReconciliationNotes` varchar(1000) CHARACTER SET utf8mb4 NULL,
+    `SettlementReconciliationStatus` varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Pending',
+    `SettlementTaxAmount` decimal(18,2) NULL,
+    CONSTRAINT `PK_HospitalPaymentRefunds` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalPaymentRefunds_HospitalPaymentTransactions_HospitalPaymentTransactionId` FOREIGN KEY (`HospitalPaymentTransactionId`) REFERENCES `HospitalPaymentTransactions` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalPaymentRefunds_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalPaymentWebhookEvents", @"CREATE TABLE IF NOT EXISTS `HospitalPaymentWebhookEvents` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `EventId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `EventType` varchar(100) CHARACTER SET utf8mb4 NOT NULL,
+    `HospitalId` int NOT NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayOrderId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `ProcessingStatus` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `LastError` varchar(1000) CHARACTER SET utf8mb4 NULL,
+    `PayloadJson` longtext CHARACTER SET utf8mb4 NOT NULL,
+    `ReceivedAt` datetime(6) NOT NULL,
+    `ProcessedAt` datetime(6) NULL,
+    CONSTRAINT `PK_HospitalPaymentWebhookEvents` PRIMARY KEY (`Id`)
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalPaymentLinks", @"CREATE TABLE IF NOT EXISTS `HospitalPaymentLinks` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `HospitalId` int NOT NULL,
+    `BillingId` int NOT NULL,
+    `TokenHash` varchar(64) CHARACTER SET utf8mb4 NOT NULL,
+    `CreatedAtUtc` datetime(6) NOT NULL,
+    `ExpiresAtUtc` datetime(6) NOT NULL,
+    `RevokedAtUtc` datetime(6) NULL,
+    `CreatedByUserId` int NULL,
+    CONSTRAINT `PK_HospitalPaymentLinks` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalPaymentLinks_Billings_BillingId` FOREIGN KEY (`BillingId`) REFERENCES `Billings` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalPaymentDisputes", @"CREATE TABLE IF NOT EXISTS `HospitalPaymentDisputes` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `HospitalId` int NOT NULL,
+    `HospitalPaymentTransactionId` bigint NOT NULL,
+    `GatewayDisputeId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayPaymentId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `Amount` decimal(18,2) NOT NULL,
+    `Currency` varchar(10) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'INR',
+    `Reason` varchar(300) CHARACTER SET utf8mb4 NULL,
+    `Status` varchar(40) CHARACTER SET utf8mb4 NOT NULL,
+    `EvidenceDueBy` datetime(6) NULL,
+    `PayloadJson` longtext CHARACTER SET utf8mb4 NOT NULL,
+    `EvidenceDocumentIdsJson` longtext CHARACTER SET utf8mb4 NOT NULL,
+    `CreatedAt` datetime(6) NOT NULL,
+    `UpdatedAt` datetime(6) NOT NULL,
+    `ClosedAt` datetime(6) NULL,
+    CONSTRAINT `PK_HospitalPaymentDisputes` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalPaymentDisputes_HospitalPaymentTransactions_HospitalPaymentTransactionId` FOREIGN KEY (`HospitalPaymentTransactionId`) REFERENCES `HospitalPaymentTransactions` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalPaymentDisputes_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalPaymentRecoveryAttempts", @"CREATE TABLE IF NOT EXISTS `HospitalPaymentRecoveryAttempts` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `HospitalId` int NOT NULL,
+    `PaymentSource` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `GatewayPaymentId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `HospitalPaymentOrderId` bigint NULL,
+    `HospitalPaymentQrId` bigint NULL,
+    `AttemptNumber` int NOT NULL,
+    `Status` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `ErrorMessage` varchar(2000) CHARACTER SET utf8mb4 NULL,
+    `StartedAtUtc` datetime(6) NOT NULL,
+    `CompletedAtUtc` datetime(6) NULL,
+    `NextRetryAtUtc` datetime(6) NULL,
+    CONSTRAINT `PK_HospitalPaymentRecoveryAttempts` PRIMARY KEY (`Id`)
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalGatewaySettlements", @"CREATE TABLE IF NOT EXISTS `HospitalGatewaySettlements` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `HospitalId` int NOT NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `SettlementId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `Status` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `Amount` decimal(18,2) NOT NULL,
+    `FeeAmount` decimal(18,2) NOT NULL,
+    `TaxAmount` decimal(18,2) NOT NULL,
+    `Utr` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `SettledAt` datetime(6) NOT NULL,
+    `SyncedAt` datetime(6) NOT NULL,
+    `ExpectedNetAmount` decimal(18,2) NOT NULL DEFAULT 0.0,
+    `GatewayEvidenceFetchedAtUtc` datetime(6) NULL,
+    `GatewayTransactionCount` int NOT NULL DEFAULT 0,
+    `LastReconciliationAttemptAtUtc` datetime(6) NULL,
+    `MatchedPaymentAmount` decimal(18,2) NOT NULL DEFAULT 0.0,
+    `MatchedPaymentCount` int NOT NULL DEFAULT 0,
+    `MatchedRefundAmount` decimal(18,2) NOT NULL DEFAULT 0.0,
+    `MatchedRefundCount` int NOT NULL DEFAULT 0,
+    `ReconciledAtUtc` datetime(6) NULL,
+    `ReconciliationAttemptCount` int NOT NULL DEFAULT 0,
+    `ReconciliationNotes` varchar(1000) CHARACTER SET utf8mb4 NULL,
+    `ReconciliationStatus` varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Pending',
+    `RequiresManualReview` tinyint(1) NOT NULL DEFAULT FALSE,
+    `SettlementDifference` decimal(18,2) NOT NULL DEFAULT 0.0,
+    `UnmatchedGatewayTransactionCount` int NOT NULL DEFAULT 0,
+    `UnmatchedLocalTransactionCount` int NOT NULL DEFAULT 0,
+    `UnmatchedTransactionCount` int NOT NULL DEFAULT 0,
+    `UpdatedAtUtc` datetime(6) NULL,
+    CONSTRAINT `PK_HospitalGatewaySettlements` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalGatewaySettlements_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"HospitalSettlementRecords", @"CREATE TABLE IF NOT EXISTS `HospitalSettlementRecords` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `HospitalId` int NOT NULL,
+    `HospitalPaymentTransactionId` bigint NOT NULL,
+    `SettlementId` varchar(150) CHARACTER SET utf8mb4 NOT NULL,
+    `GrossAmount` decimal(18,2) NOT NULL,
+    `FeeAmount` decimal(18,2) NOT NULL,
+    `TaxAmount` decimal(18,2) NOT NULL,
+    `NetAmount` decimal(18,2) NOT NULL,
+    `SettledAt` datetime(6) NOT NULL,
+    `ReconciliationStatus` varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Pending',
+    `CreatedAt` datetime(6) NOT NULL,
+    `Currency` varchar(3) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'INR',
+    `ExpectedGrossAmount` decimal(18,2) NULL,
+    `ExpectedNetAmount` decimal(18,2) NULL,
+    `GatewayPaymentId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `GatewaySettlementTransactionId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `GatewayTransactionType` varchar(30) CHARACTER SET utf8mb4 NULL,
+    `GrossDifference` decimal(18,2) NULL,
+    `LastReconciliationAttemptAtUtc` datetime(6) NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Test',
+    `NetDifference` decimal(18,2) NULL,
+    `ReconciledAtUtc` datetime(6) NULL,
+    `ReconciliationAttemptCount` int NOT NULL DEFAULT 0,
+    `ReconciliationNotes` varchar(1000) CHARACTER SET utf8mb4 NULL,
+    `RequiresManualReview` tinyint(1) NOT NULL DEFAULT FALSE,
+    `UpdatedAtUtc` datetime(6) NULL,
+    CONSTRAINT `PK_HospitalSettlementRecords` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_HospitalSettlementRecords_HospitalPaymentTransactions_HospitalPaymentTransactionId` FOREIGN KEY (`HospitalPaymentTransactionId`) REFERENCES `HospitalPaymentTransactions` (`Id`) ON DELETE RESTRICT,
+    CONSTRAINT `FK_HospitalSettlementRecords_Hospitals_HospitalId` FOREIGN KEY (`HospitalId`) REFERENCES `Hospitals` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
+        (@"PatientAppointmentPayments", @"CREATE TABLE IF NOT EXISTS `PatientAppointmentPayments` (
+    `Id` bigint NOT NULL AUTO_INCREMENT,
+    `AppointmentId` int NOT NULL,
+    `PatientId` int NOT NULL,
+    `HospitalId` int NOT NULL,
+    `Amount` decimal(18,2) NOT NULL,
+    `Currency` varchar(3) CHARACTER SET utf8mb4 NOT NULL,
+    `Mode` varchar(20) CHARACTER SET utf8mb4 NOT NULL,
+    `LocalOrderId` varchar(80) CHARACTER SET utf8mb4 NOT NULL,
+    `RazorpayOrderId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `RazorpayPaymentId` varchar(150) CHARACTER SET utf8mb4 NULL,
+    `RazorpayCredentialId` int NULL,
+    `Status` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
+    `IdempotencyKey` varchar(100) CHARACTER SET utf8mb4 NULL,
+    `CreatedAt` datetime(6) NOT NULL,
+    `ExpiresAt` datetime(6) NULL,
+    `CapturedAt` datetime(6) NULL,
+    CONSTRAINT `PK_PatientAppointmentPayments` PRIMARY KEY (`Id`),
+    CONSTRAINT `FK_PatientAppointmentPayments_Appointments_AppointmentId` FOREIGN KEY (`AppointmentId`) REFERENCES `Appointments` (`Id`) ON DELETE RESTRICT
+) CHARACTER SET=utf8mb4"),
         (@"CashfreeMerchantCredentials", @"CREATE TABLE IF NOT EXISTS `CashfreeMerchantCredentials` (
     `Id` int NOT NULL AUTO_INCREMENT,
     `Provider` varchar(30) CHARACTER SET utf8mb4 NOT NULL,
@@ -137,6 +407,19 @@ public static class MySqlSchemaSync
 
     private static readonly (string Table, string Column, string Definition)[] Columns = new[]
     {
+        (@"HospitalPaymentOrders", @"RazorpayCredentialId", @"int NULL"),
+        (@"HospitalPaymentTransactions", @"HospitalPaymentQrId", @"bigint NULL"),
+        (@"HospitalPaymentTransactions", @"PaymentSource", @"varchar(10) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Order'"),
+        (@"HospitalMerchantSettings", @"KycStatus", @"varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'NotStarted'"),
+        (@"HospitalMerchantSettings", @"ProviderMerchantAccountId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalMerchantSettings", @"KycNotes", @"varchar(500) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalMerchantSettings", @"KycSubmittedAt", @"datetime(6) NULL"),
+        (@"HospitalMerchantSettings", @"KycReviewedAt", @"datetime(6) NULL"),
+        (@"CmsOwnerMerchantSettings", @"KycStatus", @"varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'NotStarted'"),
+        (@"CmsOwnerMerchantSettings", @"ProviderMerchantAccountId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsOwnerMerchantSettings", @"KycNotes", @"varchar(500) CHARACTER SET utf8mb4 NULL"),
+        (@"CmsOwnerMerchantSettings", @"KycSubmittedAt", @"datetime(6) NULL"),
+        (@"CmsOwnerMerchantSettings", @"KycReviewedAt", @"datetime(6) NULL"),
         (@"SubscriptionPurchases", @"CashfreeCredentialId", @"int NULL"),
         (@"SubscriptionPurchases", @"CfOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
         (@"SubscriptionPurchases", @"PaymentIdempotencyKey", @"char(36) COLLATE ascii_general_ci NULL"),
@@ -647,9 +930,6 @@ public static class MySqlSchemaSync
                 return;
             }
 
-            var existingColumns = await LoadExistingColumnsAsync(connection, cancellationToken);
-            var existingIndexes = await LoadExistingIndexesAsync(connection, cancellationToken);
-
             var appliedChanges = 0;
 
             foreach (var (table, sql) in Tables)
@@ -661,6 +941,9 @@ public static class MySqlSchemaSync
                     appliedChanges++;
                 }
             }
+
+            var existingColumns = await LoadExistingColumnsAsync(connection, cancellationToken);
+            var existingIndexes = await LoadExistingIndexesAsync(connection, cancellationToken);
 
             foreach (var group in Columns.GroupBy(c => c.Table, StringComparer.OrdinalIgnoreCase))
             {
@@ -692,13 +975,16 @@ public static class MySqlSchemaSync
 
             foreach (var (table, indexName, sql) in Indexes)
             {
-                if (!existingIndexes.Contains((table, indexName)))
+                if (existingTables.Contains(table) && !existingIndexes.Contains((table, indexName)))
                 {
                     await ExecuteNonQueryAsync(connection, sql, cancellationToken);
                     existingIndexes.Add((table, indexName));
                     appliedChanges++;
                 }
             }
+
+            appliedChanges += await EnsureNullableColumnsAsync(connection, existingTables, cancellationToken);
+            appliedChanges += await EnsureMissingColumnDefaultsAsync(connection, existingTables, cancellationToken);
 
             await EnsureMigrationRecordedAsync(connection, cancellationToken);
 
@@ -740,6 +1026,115 @@ public static class MySqlSchemaSync
             result.Add((reader.GetString(0), reader.GetString(1)));
         }
         return result;
+    }
+
+    private static async Task<int> EnsureNullableColumnsAsync(
+        DbConnection connection,
+        HashSet<string> existingTables,
+        CancellationToken ct)
+    {
+        var targets = new (string Table, string Column, string NullableDefinition)[]
+        {
+            ("HospitalPaymentOrders", "RazorpayCredentialId", "int NULL"),
+            ("HospitalPaymentQrs", "RazorpayCredentialId", "int NULL"),
+            ("PatientAppointmentPayments", "RazorpayCredentialId", "int NULL"),
+            ("SubscriptionPurchases", "RazorpayCredentialId", "int NULL"),
+        };
+
+        var nonNullable = new HashSet<(string Table, string Column)>(ValueTupleComparer.OrdinalIgnoreCase);
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = "SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND IS_NULLABLE = 'NO'";
+            using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                nonNullable.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        var changes = 0;
+        foreach (var (table, column, nullableDefinition) in targets)
+        {
+            if (existingTables.Contains(table) && nonNullable.Contains((table, column)))
+            {
+                await ExecuteNonQueryAsync(
+                    connection,
+                    $"ALTER TABLE `{table}` MODIFY COLUMN `{column}` {nullableDefinition}",
+                    ct);
+                changes++;
+            }
+        }
+        return changes;
+    }
+
+    // Databases imported from CMSDB_MySQL_Converted.sql omit some NOT NULL
+    // column DEFAULT clauses that EF Core relies on when omitting sentinel values
+    // (for example, Users.EmailVerified = true). Restore them idempotently.
+    private static async Task<int> EnsureMissingColumnDefaultsAsync(
+        DbConnection connection,
+        HashSet<string> existingTables,
+        CancellationToken ct)
+    {
+        var targets = new (string Table, string Column, string DefaultSql)[]
+        {
+            ("Users", "EmailVerified", "1"),
+            ("OtpVerifications", "Purpose", "'PasswordReset'"),
+            ("Medicines", "RequiresPrescription", "1"),
+            ("SubscriptionPlans", "PlanType", "'Basic'"),
+            ("SubscriptionPlans", "MaxBranches", "1"),
+            ("SubscriptionPlans", "DailyAppointmentLimit", "20"),
+            ("SubscriptionPurchases", "PurchaseType", "'Initial'"),
+            ("SubscriptionPurchases", "PurchasedMaxBranches", "1"),
+            ("SubscriptionPurchases", "PurchasedDailyAppointmentLimit", "20"),
+            ("SubscriptionPurchases", "PaymentAttemptCount", "0"),
+            ("ClinicSubscriptions", "PurchasedMaxBranches", "1"),
+            ("ClinicSubscriptions", "PurchasedDailyAppointmentLimit", "20"),
+            ("Billings", "TaxType", "'None'"),
+            ("CmsOwnerMerchantSettings", "KycStatus", "'NotStarted'"),
+            ("HospitalMerchantSettings", "KycStatus", "'NotStarted'"),
+            ("HospitalPaymentTransactions", "PaymentSource", "'Order'"),
+            ("HospitalPaymentTransactions", "SettlementReconciliationStatus", "'Pending'"),
+            ("HospitalPaymentRefunds", "SettlementReconciliationStatus", "'Pending'"),
+            ("HospitalSettlementRecords", "ReconciliationStatus", "'Pending'"),
+            ("HospitalSettlementRecords", "Mode", "'Test'"),
+            ("HospitalSettlementRecords", "Currency", "'INR'"),
+            ("HospitalSettlementRecords", "ReconciliationAttemptCount", "0"),
+            ("HospitalSettlementRecords", "RequiresManualReview", "0"),
+            ("HospitalGatewaySettlements", "ReconciliationStatus", "'Pending'"),
+            ("HospitalGatewaySettlements", "MatchedPaymentCount", "0"),
+            ("HospitalGatewaySettlements", "MatchedRefundCount", "0"),
+            ("HospitalGatewaySettlements", "UnmatchedTransactionCount", "0"),
+            ("HospitalGatewaySettlements", "ReconciliationAttemptCount", "0"),
+            ("HospitalGatewaySettlements", "RequiresManualReview", "0"),
+            ("HospitalGatewaySettlements", "GatewayTransactionCount", "0"),
+            ("HospitalGatewaySettlements", "UnmatchedGatewayTransactionCount", "0"),
+            ("HospitalGatewaySettlements", "UnmatchedLocalTransactionCount", "0"),
+        };
+
+        var missingDefaults = new HashSet<(string Table, string Column)>(ValueTupleComparer.OrdinalIgnoreCase);
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = "SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND IS_NULLABLE = 'NO' AND COLUMN_DEFAULT IS NULL";
+            using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                missingDefaults.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        var changes = 0;
+        foreach (var (table, column, defaultSql) in targets)
+        {
+            if (existingTables.Contains(table) && missingDefaults.Contains((table, column)))
+            {
+                await ExecuteNonQueryAsync(
+                    connection,
+                    $"ALTER TABLE `{table}` ALTER COLUMN `{column}` SET DEFAULT {defaultSql}",
+                    ct);
+                changes++;
+            }
+        }
+        return changes;
     }
 
     private static async Task<HashSet<(string Table, string Index)>> LoadExistingIndexesAsync(DbConnection connection, CancellationToken ct)

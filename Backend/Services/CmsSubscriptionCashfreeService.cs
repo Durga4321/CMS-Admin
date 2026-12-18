@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 
 namespace AuthDemo.Services;
 
@@ -22,15 +23,18 @@ public sealed class CmsSubscriptionCashfreeService
     private readonly AppDbContext _db;
     private readonly CashfreeCredentialStore _store;
     private readonly PaymentMerchantRouter _merchantRouter;
+    private readonly IConfiguration? _configuration;
 
     public CmsSubscriptionCashfreeService(IHttpClientFactory factory,
         AppDbContext db, CashfreeCredentialStore store,
-        PaymentMerchantRouter? merchantRouter = null)
+        PaymentMerchantRouter? merchantRouter = null,
+        IConfiguration? configuration = null)
     {
         _factory = factory;
         _db = db;
         _store = store;
         _merchantRouter = merchantRouter ?? new PaymentMerchantRouter(db, store);
+        _configuration = configuration;
     }
 
     // New payments use the enabled, verified CMS owner configuration.
@@ -134,13 +138,9 @@ public sealed class CmsSubscriptionCashfreeService
             string.IsNullOrWhiteSpace(customerId) || string.IsNullOrWhiteSpace(customerPhone))
             throw new ArgumentException("Valid order and customer details are required.");
         var c = await ResolveAsync(mode, credentialId, true, ct);
-        var result = await SendAsync(c, HttpMethod.Post, "orders", new
-        {
-            order_id = orderId,
-            order_amount = amount,
-            order_currency = "INR",
-            customer_details = new { customer_id = customerId, customer_phone = customerPhone }
-        }, idempotencyKey, ct);
+        var payload = PaymentModePolicy.BuildCashfreeOrderPayload(
+            orderId, amount, customerId, customerPhone, _configuration);
+        var result = await SendAsync(c, HttpMethod.Post, "orders", payload, idempotencyKey, ct);
         if (Text(result, "order_id") != orderId || result.GetProperty("order_amount").GetDecimal() != amount ||
             Text(result, "order_currency") != "INR")
             throw new InvalidOperationException("Order response mismatch; reconcile before retrying.");

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import DatePickerField from "../../components/DatePickerField";
 import { useNavigate, Link } from "react-router-dom";
 import { apiUrl, PATIENT_API } from "../../config/api";
@@ -8,13 +8,25 @@ import { buildAddress, emptyAddressParts, onlyPincodeValue } from "../../utils/a
 import { INDIA_COUNTRY } from "../../utils/indianLocations";
 import { fetchPincodeLocation } from "../../utils/pincodeLocation";
 import { formatTitleCase } from "../../utils/format";
-import { validateStrongPassword, validateEmail, validateMobile, validateName, validateText } from "../../utils/validation";
-import { validateUniqueMobileNumber } from "../../utils/mobileUniqueness";
+import { validateStrongPassword, validateGmail, validateMobile, validateName, validateText } from "../../utils/validation";
 import { ChevronRight, ChevronLeft, Check, Heart } from "lucide-react";
 import clinicBg from '../../assests/clinic-bg.jpg';
 import "../../Login/styles/Auth.css";
 
 const REGISTER_API = apiUrl(PATIENT_API.register);
+const CHECK_AVAILABILITY_API = apiUrl(PATIENT_API.checkAvailability);
+const PUBLIC_CLINICS_API = apiUrl(PATIENT_API.publicClinics);
+
+const extractApiErrorMessage = (data, fallback = "Registration failed. Try again.") => {
+  if (!data || typeof data !== "object") return fallback;
+  if (data.message) return data.message;
+  if (data.error) return data.error;
+  if (data.errors && typeof data.errors === "object") {
+    const first = Object.values(data.errors).flat().find(Boolean);
+    if (first) return String(first);
+  }
+  return data.title || fallback;
+};
 
 const DOB_REGEX = /^(\d{2})\/(\d{2})\/(\d{2,4})$/;
 const MAX_DOB_AGE = 100;
@@ -89,8 +101,10 @@ function PatientRegister() {
 
   const [errors, setErrors] = useState({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isCheckingAvailability, setIsCheckingAvailability] = useState(false);
   const [areaOptions, setAreaOptions] = useState([]);
   const [clinics, setClinics] = useState([]);
+  const [clinicLoadError, setClinicLoadError] = useState("");
 
   const normalizeDobInput = (value) => {
     const input = String(value || "").trim();
@@ -121,7 +135,7 @@ function PatientRegister() {
   const [loadingClinics, setLoadingClinics] = useState(true);
 
   const visibleAreaOptions = Array.from(
-    [form.addressParts?.area, ...areaOptions].filter(Boolean)
+    new Set([form.addressParts?.area, ...areaOptions].filter(Boolean))
   );
 
   const extractArrayFromResponse = (value) => {
@@ -154,61 +168,62 @@ function PatientRegister() {
   const fetchClinicList = async (url, headers, signal) => {
     try {
       const response = await fetch(url, { headers, signal });
-      console.debug("loadClinics: fetching", url, { status: response?.status });
       if (!response?.ok) {
-        console.warn("loadClinics: non-ok status", response?.status, url);
         return null;
       }
       const data = await response.json().catch(() => null);
-      console.debug("loadClinics: response data", { url, data });
       const list = extractArrayFromResponse(data) || [];
       return Array.isArray(list) ? list : [];
-    } catch (err) {
-      if (err && err.name === "AbortError") {
-        console.warn("loadClinics: request aborted (timeout)");
-      } else {
-        console.error("loadClinics: fetch error", err, url);
-      }
+    } catch {
       return null;
     }
   };
 
-  // Fetch clinics on mount
-  useEffect(() => {
-    let mounted = true;
-    const loadClinics = async () => {
-      setLoadingClinics(true);
-      const headers = { "ngrok-skip-browser-warning": "true" };
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s timeout
+  const loadClinics = useCallback(async (isMounted = () => true) => {
+    setLoadingClinics(true);
+    setClinicLoadError("");
+    const headers = { "ngrok-skip-browser-warning": "true" };
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s timeout
 
-      try {
-        const list = await fetchClinicList(
-          apiUrl("public/clinics"),
-          headers,
-          controller.signal
-        );
+    try {
+      const list = await fetchClinicList(
+        PUBLIC_CLINICS_API,
+        headers,
+        controller.signal
+      );
 
-        if (!mounted) return;
+      if (!isMounted()) return;
 
-        const normalized = (list || []).map((c) => {
+      if (list === null) {
+        setClinics([]);
+        setClinicLoadError("Unable to load clinics. Please try again.");
+        return;
+      }
+
+      const normalized = list
+        .map((c) => {
           const id = c?.id || c?.clinicId || c?.hospitalId || c?.branchId || c?._id || "";
           const name = c?.name || c?.clinicName || c?.hospitalName || c?.branchName || c?.label || "Clinic";
           return { id: String(id), name };
-        }).filter((x) => x && x.id);
+        })
+        .filter((x) => x && x.id);
 
-        setClinics(normalized);
-      } finally {
-        clearTimeout(timeoutId);
-        if (mounted) setLoadingClinics(false);
-      }
-    };
+      setClinics(normalized);
+    } finally {
+      clearTimeout(timeoutId);
+      if (isMounted()) setLoadingClinics(false);
+    }
+  }, []);
 
-    loadClinics();
+  // Fetch clinics on mount
+  useEffect(() => {
+    let mounted = true;
+    loadClinics(() => mounted);
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [loadClinics]);
 
   // Fetch location from pincode
   useEffect(() => {
@@ -295,7 +310,7 @@ function PatientRegister() {
       delete next.api;
 
       if (name === "email") {
-        const emailError = validateEmail(value.trim(), "Email");
+        const emailError = validateGmail(value.trim(), "Email");
         if (emailError) {
           next.email = emailError;
         }
@@ -335,7 +350,7 @@ function PatientRegister() {
   const handleBlur = (event) => {
     const { name, value } = event.target;
     if (name === "email") {
-      const emailError = validateEmail(value, "Email");
+      const emailError = validateGmail(value, "Email");
       setErrors((current) => {
         const next = { ...current };
         if (emailError) {
@@ -404,7 +419,7 @@ function PatientRegister() {
         nextErrors.pincode = "Pincode must be exactly 6 digits.";
       }
       if (form.email) {
-        const emailError = validateEmail(form.email.trim(), "Email");
+        const emailError = validateGmail(form.email.trim(), "Email");
         if (emailError) nextErrors.email = emailError;
       }
       if (form.addressParts?.streetVillage?.trim()) {
@@ -432,12 +447,69 @@ function PatientRegister() {
     return Object.keys(nextErrors).length === 0;
   };
 
-  const handleNext = () => {
-    if (validateStep(currentStep)) {
-      setCurrentStep((prev) => prev + 1);
-    } else {
+  const handleNext = async () => {
+    if (isCheckingAvailability || isSubmitting) return;
+
+    if (!validateStep(currentStep)) {
       toast.error("Please fill in all details correctly.");
+      return;
     }
+
+    if (currentStep === 2) {
+      setIsCheckingAvailability(true);
+      try {
+        const response = await fetch(CHECK_AVAILABILITY_API, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "ngrok-skip-browser-warning": "true",
+          },
+          body: JSON.stringify({
+            mobileNumber: form.mobile.trim(),
+            email: form.email.trim(),
+          }),
+        });
+
+        if (response.status !== 404) {
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            const message = extractApiErrorMessage(
+              data,
+              "Unable to verify email and mobile availability."
+            );
+            setErrors((current) => ({ ...current, api: message }));
+            toast.error(message);
+            return;
+          }
+
+          if (data?.mobileExists || data?.emailExists || data?.available === false) {
+            const nextFieldErrors = {};
+            if (data?.mobileExists) {
+              nextFieldErrors.mobile = data?.message || "Mobile number already exists.";
+            }
+            if (data?.emailExists) {
+              nextFieldErrors.email =
+                (!data?.mobileExists && data?.message) || "Email address already exists.";
+            }
+            if (!Object.keys(nextFieldErrors).length) {
+              nextFieldErrors.api = data?.message || "Email or mobile number already exists.";
+            }
+            setErrors((current) => ({ ...current, ...nextFieldErrors }));
+            toast.error(
+              nextFieldErrors.mobile || nextFieldErrors.email || nextFieldErrors.api
+            );
+            return;
+          }
+        }
+      } catch {
+        // If availability pre-check is temporarily unreachable, proceed to Step 3
+        // and let authoritative registration submission validate cleanly.
+      } finally {
+        setIsCheckingAvailability(false);
+      }
+    }
+
+    setCurrentStep((prev) => prev + 1);
   };
 
   const handleBack = () => {
@@ -452,8 +524,44 @@ function PatientRegister() {
     navigate("/login/patient");
   };
 
+  const applyServerErrorToStep = (data, message) => {
+    const field = String(data?.field || "").trim();
+    if (["hospitalId", "gender", "bloodGroup", "dob"].includes(field)) {
+      setErrors({ [field]: message });
+      setCurrentStep(1);
+      return;
+    }
+
+    if (field === "mobile" || field === "email") {
+      setErrors({ [field]: message });
+      setCurrentStep(2);
+      return;
+    }
+
+    const lower = String(message || "").toLowerCase();
+    if (lower.includes("gmail") || lower.includes("email")) {
+      setErrors({ email: message });
+      setCurrentStep(2);
+      return;
+    }
+    if (lower.includes("mobile")) {
+      setErrors({ mobile: message });
+      setCurrentStep(2);
+      return;
+    }
+    if (lower.includes("hospital")) {
+      setErrors({ hospitalId: message });
+      setCurrentStep(1);
+      return;
+    }
+
+    setErrors({ api: message });
+  };
+
   const handleSubmit = async (event) => {
     event.preventDefault();
+    if (isSubmitting || isCheckingAvailability) return;
+
     if (!validateStep(3)) {
       toast.error("Please check your passwords.");
       return;
@@ -468,7 +576,7 @@ function PatientRegister() {
       gender: form.gender,
       bloodGroup: form.bloodGroup,
       dateOfBirth: getDobPayloadValue(form.dob),
-      mobileNumber: form.mobile,
+      mobileNumber: form.mobile.trim(),
       email: form.email.trim(),
       address: form.address.trim(),
       hospitalId: Number(form.hospitalId) || 0,
@@ -477,21 +585,11 @@ function PatientRegister() {
     };
 
     try {
-      const duplicateMobileMessage = await validateUniqueMobileNumber(payload.mobileNumber, {
-        localSource: "Patient",
-      });
-      if (duplicateMobileMessage) {
-        setErrors({ mobile: duplicateMobileMessage });
-        toast.error(duplicateMobileMessage);
-        setIsSubmitting(false);
-        setCurrentStep(2);
-        return;
-      }
-
       const response = await fetch(REGISTER_API, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          "ngrok-skip-browser-warning": "true",
         },
         body: JSON.stringify(payload),
       });
@@ -499,8 +597,8 @@ function PatientRegister() {
       const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        const message = data.message || data.error || "Registration failed. Try again.";
-        setErrors({ api: message });
+        const message = extractApiErrorMessage(data, "Registration failed. Try again.");
+        applyServerErrorToStep(data, message);
         toast.error(message);
         return;
       }
@@ -508,7 +606,10 @@ function PatientRegister() {
       toast.success("Account created successfully! Please login.");
       navigate("/login/patient", {
         replace: true,
-        state: { message: "Registration successful. Please login.", email: form.email },
+        state: {
+          message: "Registration successful. Please login.",
+          email: payload.email.toLowerCase(),
+        },
       });
     } catch (err) {
       const message = err?.message || "Unable to reach server. Try again later.";
@@ -553,9 +654,22 @@ function PatientRegister() {
                       ))}
                     </>
                   ) : (
-                    <option value="">No clinics available</option>
+                    <option value="">{clinicLoadError ? "Failed to load clinics" : "No clinics available"}</option>
                   )}
                 </select>
+                {clinicLoadError && (
+                  <div className="api-error-banner" role="alert">
+                    <span>{clinicLoadError}</span>{" "}
+                    <button
+                      type="button"
+                      className="create-account-link"
+                      onClick={() => loadClinics()}
+                      disabled={loadingClinics}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
                 {errors.hospitalId && <span className="error-message">{errors.hospitalId}</span>}
               </div>
 
@@ -652,9 +766,13 @@ function PatientRegister() {
                 {errors.address && <span className="error-message">{errors.address}</span>}
               </div>
 
+              {errors.api && <div className="api-error-banner">{errors.api}</div>}
+
               <div className="form-actions-row">
-                <button type="button" className="back-button" onClick={handleBack} disabled={isSubmitting}>Back</button>
-                <button type="button" className="submit-btn submit-btn--block" onClick={handleNext}>Next Step</button>
+                <button type="button" className="back-button" onClick={handleBack} disabled={isSubmitting || isCheckingAvailability}>Back</button>
+                <button type="button" className="submit-btn submit-btn--block" onClick={handleNext} disabled={isSubmitting || isCheckingAvailability}>
+                  {isCheckingAvailability ? "Checking..." : "Next Step"}
+                </button>
               </div>
             </div>
           )}

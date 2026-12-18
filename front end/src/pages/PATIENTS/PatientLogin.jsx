@@ -33,12 +33,10 @@ const getClaim = (claims, ...keys) => {
   return "";
 };
 
-const loginRequestBodies = (email, password) => [
-  { email, password, role: "Patient" },
-  { Email: email, Password: password, Role: "Patient" },
-  { email, password },
-  { Email: email, Password: password },
-];
+const buildLoginRequestBody = (email, password) => ({
+  email,
+  password,
+});
 
 /* ─── Twinkling stars ─── */
 const StarsBackground = () => {
@@ -176,18 +174,12 @@ function PatientLogin() {
 
     try {
       const trimmedEmail = email.trim();
-      let response = null;
-      let data = {};
-
-      for (const body of loginRequestBodies(trimmedEmail, password)) {
-        response = await fetch(LOGIN_API, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        });
-        data = await response.json().catch(() => ({}));
-        if (response.ok) break;
-      }
+      const response = await fetch(LOGIN_API, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildLoginRequestBody(trimmedEmail, password)),
+      });
+      const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
         const errorMsg = data.message || data.error || "Invalid email or password.";

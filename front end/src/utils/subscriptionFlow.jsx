@@ -3377,6 +3377,37 @@ export const createUpgradeCheckout = async ({
 };
 
 
+export const SUBSCRIPTION_PURCHASE_TYPES = Object.freeze({
+  RENEWAL: "Renewal",
+  UPGRADE: "Upgrade",
+});
+
+export const resolveSubscriptionPurchaseType = (record) => {
+  const rawType =
+    typeof record === "string"
+      ? record
+      : record?.purchaseType ??
+        record?.PurchaseType ??
+        record?.raw?.purchaseType ??
+        record?.raw?.PurchaseType ??
+        record?.purchase?.purchaseType ??
+        record?.purchase?.PurchaseType ??
+        "";
+  const normalized = String(rawType || "").trim().toLowerCase();
+  if (normalized === "renewal") return SUBSCRIPTION_PURCHASE_TYPES.RENEWAL;
+  if (normalized === "upgrade") return SUBSCRIPTION_PURCHASE_TYPES.UPGRADE;
+  return null;
+};
+
+export const notifySubscriptionUpdated = (subscription = null) => {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent("subscriptionUpdated", {
+      detail: subscription,
+    })
+  );
+};
+
 // Activate subscription upgrade.
 // Payment verification and authorization
 // must be enforced by the backend.
@@ -3384,7 +3415,10 @@ export const createUpgradeCheckout = async ({
 export const activateSubscriptionUpgrade = async (
   purchaseId
 ) => {
-  if (!purchaseId) {
+  if (
+    purchaseId == null ||
+    String(purchaseId).trim() === ""
+  ) {
     throw new Error(
       "An upgrade purchase ID is required."
     );
@@ -3400,5 +3434,50 @@ export const activateSubscriptionUpgrade = async (
     await requestJson(path, {
       method: "POST",
     })
+  );
+};
+
+// Activate a paid Renewal or Upgrade purchase based strictly
+// on the individual purchase record's purchaseType.
+export const activateSubscriptionPurchase = async (
+  purchase
+) => {
+  const purchaseId =
+    typeof purchase === "object" && purchase !== null
+      ? getSubscriptionPurchaseId(purchase) ||
+        purchase.id ||
+        purchase.Id ||
+        ""
+      : "";
+
+  if (
+    purchaseId == null ||
+    String(purchaseId).trim() === ""
+  ) {
+    throw new Error(
+      "A valid subscription purchase ID is required for activation."
+    );
+  }
+
+  const resolvedType = resolveSubscriptionPurchaseType(purchase);
+  if (resolvedType === SUBSCRIPTION_PURCHASE_TYPES.UPGRADE) {
+    return activateSubscriptionUpgrade(purchaseId);
+  }
+  if (resolvedType === SUBSCRIPTION_PURCHASE_TYPES.RENEWAL) {
+    return activateSubscriptionRenewal(purchaseId);
+  }
+
+  const rawType =
+    purchase?.purchaseType ??
+    purchase?.PurchaseType ??
+    purchase?.raw?.purchaseType ??
+    purchase?.raw?.PurchaseType ??
+    "";
+  throw new Error(
+    `Cannot activate purchase ${purchaseId}: ${
+      String(rawType || "").trim()
+        ? `unsupported purchaseType "${String(rawType).trim()}"`
+        : "purchaseType is missing"
+    }.`
   );
 };

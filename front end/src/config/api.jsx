@@ -89,6 +89,8 @@ export const getBillingApiPath = (type = "op") => {
 };
 
 export const PATIENT_API = {
+  publicClinics: "public/clinics",
+  checkAvailability: "patient-portal/check-availability",
   register: "patient-portal/register",
   dashboard: "patient-portal/dashboard",
   profile: "patient-portal/profile",
@@ -428,6 +430,7 @@ export const createApiFetch = (fetchImpl, context = globalThis.window) => {
     "/api/auth/login", "/api/auth/forgot-password", "/api/auth/verify-otp",
     "/api/auth/reset-password", "/api/auth/admin/register",
     "/api/auth/admin/verify-otp", "/api/auth/admin/resend-otp",
+    "/api/patient-portal/check-availability",
     "/api/patient-portal/register",
     "/api/subscriptions/demo/payments/confirm",
   ]);
@@ -444,7 +447,10 @@ export const createApiFetch = (fetchImpl, context = globalThis.window) => {
     const relativePath = `/api/${url.pathname.slice(apiRoot.pathname.length)}`.toLowerCase().replace(/\/+$/, "");
     const method = String(init.method || request?.method || "GET").toUpperCase();
     const isPublic = publicAuthPaths.has(relativePath) || relativePath.startsWith("/api/public/") ||
-      (method === "GET" && ["/api/subscriptions/public/plans", "/api/subscriptions/payment-methods"].includes(relativePath));
+      (method === "GET" && (
+        relativePath.startsWith("/api/location/pincode/") ||
+        ["/api/subscriptions/public/plans", "/api/subscriptions/payment-methods"].includes(relativePath)
+      ));
     if (isPublic) {
       headers.delete("Authorization");
     } else if (!headers.has("Authorization")) {

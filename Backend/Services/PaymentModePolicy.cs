@@ -392,4 +392,64 @@ public static class PaymentModePolicy
             ? $"Sandbox payment. No real money transferred. {message.Trim()}"
             : message.Trim();
     }
+
+    public static string? GetConfiguredCashfreeWebhookUrl(IConfiguration? configuration)
+    {
+        var configured = configuration?["Payments:Cashfree:WebhookUrl"]?.Trim();
+        if (string.IsNullOrWhiteSpace(configured))
+            return null;
+
+        if (Uri.TryCreate(configured, UriKind.Absolute, out var uri) &&
+            string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return uri.AbsoluteUri;
+        }
+
+        return null;
+    }
+
+    public static string? GetConfiguredCashfreeWebhookMode(IConfiguration? configuration)
+    {
+        var mode = configuration?["Payments:Cashfree:WebhookMode"]
+            ?? configuration?["Payments:CmsOwner:WebhookMode"];
+        return NormalizeMode(mode);
+    }
+
+    public static object BuildCashfreeOrderPayload(
+        string orderId,
+        decimal amount,
+        string customerId,
+        string customerPhone,
+        IConfiguration? configuration)
+    {
+        var customerDetails = new
+        {
+            customer_id = customerId,
+            customer_phone = customerPhone
+        };
+
+        var notifyUrl = GetConfiguredCashfreeWebhookUrl(configuration);
+        if (!string.IsNullOrWhiteSpace(notifyUrl))
+        {
+            return new
+            {
+                order_id = orderId,
+                order_amount = amount,
+                order_currency = "INR",
+                customer_details = customerDetails,
+                order_meta = new
+                {
+                    notify_url = notifyUrl
+                }
+            };
+        }
+
+        return new
+        {
+            order_id = orderId,
+            order_amount = amount,
+            order_currency = "INR",
+            customer_details = customerDetails
+        };
+    }
 }

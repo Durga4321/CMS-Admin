@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 
 namespace AuthDemo.Services;
 
@@ -22,13 +23,16 @@ public sealed class HospitalCashfreeGatewayService
     private readonly IHttpClientFactory _factory;
     private readonly AppDbContext _db;
     private readonly CashfreeCredentialStore _store;
+    private readonly IConfiguration? _configuration;
 
     public HospitalCashfreeGatewayService(IHttpClientFactory factory,
-        AppDbContext db, CashfreeCredentialStore store)
+        AppDbContext db, CashfreeCredentialStore store,
+        IConfiguration? configuration = null)
     {
         _factory = factory;
         _db = db;
         _store = store;
+        _configuration = configuration;
     }
 
     private async Task<CashfreeMerchantCredential> ResolveAsync(int hospitalId,
@@ -43,8 +47,13 @@ public sealed class HospitalCashfreeGatewayService
             x.Mode == mode);
         if (newPayment)
         {
-            var m = await _db.HospitalMerchantSettings.AsNoTracking()
-                .SingleOrDefaultAsync(x => x.HospitalId == hospitalId, ct);
+            var settings = await _db.HospitalMerchantSettings.AsNoTracking()
+                .Where(x => x.HospitalId == hospitalId)
+                .Take(2)
+                .ToListAsync(ct);
+            if (settings.Count > 1)
+                throw new InvalidOperationException("Multiple hospital merchant settings exist; reconcile settings.");
+            var m = settings.FirstOrDefault();
             if (m == null || m.Provider != "Cashfree" || !m.IsEnabled || !m.IsCredentialVerified || m.Mode != mode)
                 throw new InvalidOperationException("Hospital merchant is not enabled for this mode.");
             query = query.Where(x => x.IsActive && x.IsVerified && x.RetiredAt == null);
@@ -52,7 +61,10 @@ public sealed class HospitalCashfreeGatewayService
         else if (credentialId is null or <= 0)
             throw new InvalidOperationException("Original credential ID is required.");
         if (credentialId.HasValue) query = query.Where(x => x.Id == credentialId.Value);
-        var c = await query.SingleOrDefaultAsync(ct);
+        var credentials = await query.Take(2).ToListAsync(ct);
+        if (credentials.Count > 1)
+            throw new InvalidOperationException("Multiple matching Cashfree credentials found; reconcile credentials.");
+        var c = credentials.FirstOrDefault();
         if (c == null || !c.IsVerified || !c.HasStoredCredentials() ||
             !c.MatchesMerchant("Hospital", hospitalId, mode))
             throw new InvalidOperationException("Matching verified hospital credential not found.");
@@ -159,13 +171,9 @@ public sealed class HospitalCashfreeGatewayService
             string.IsNullOrWhiteSpace(customerId) || string.IsNullOrWhiteSpace(customerPhone))
             throw new ArgumentException("Valid order and customer details are required.");
         var c = await ResolveAsync(hospitalId, mode, credentialId, true, ct);
-        var result = await SendAsync(c, HttpMethod.Post, "orders", new
-        {
-            order_id = orderId,
-            order_amount = amount,
-            order_currency = "INR",
-            customer_details = new { customer_id = customerId, customer_phone = customerPhone }
-        }, idempotencyKey, ct);
+        var payload = PaymentModePolicy.BuildCashfreeOrderPayload(
+            orderId, amount, customerId, customerPhone, _configuration);
+        var result = await SendAsync(c, HttpMethod.Post, "orders", payload, idempotencyKey, ct);
         if (Text(result, "order_id") != orderId || result.GetProperty("order_amount").GetDecimal() != amount ||
             Text(result, "order_currency") != "INR")
             throw new InvalidOperationException("Order response mismatch; reconcile before retrying.");

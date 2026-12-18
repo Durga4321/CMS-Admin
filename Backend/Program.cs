@@ -139,6 +139,7 @@ builder.Services.AddScoped<HospitalPaymentRecoveryExecutor>();
 
 builder.Services.AddScoped<CmsSubscriptionCashfreeService>();
 builder.Services.AddScoped<CmsCashfreeWebhookVerifier>();
+builder.Services.AddScoped<CmsSubscriptionWebhookProcessor>();
 builder.Services.AddScoped<CmsCashfreePaymentReconciliationService>();
 builder.Services.AddScoped<CmsCashfreeReconciliationService>();
 builder.Services.AddScoped<CmsSettlementReconciliationService>();
@@ -326,6 +327,17 @@ builder.Services.AddRateLimiter(options =>
             _ => new FixedWindowRateLimiterOptions
             {
                 PermitLimit = 5,
+                Window = TimeSpan.FromMinutes(10),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            }));
+
+    options.AddPolicy("patient-registration", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 30,
                 Window = TimeSpan.FromMinutes(10),
                 QueueLimit = 0,
                 AutoReplenishment = true

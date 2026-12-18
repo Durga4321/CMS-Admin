@@ -1,4 +1,4 @@
-import { apiUrl } from "../config/api";
+import { apiUrl, getApiSessionToken } from "../config/api";
 
 export const MOBILE_DUPLICATE_MESSAGE = "Mobile number already exists.";
 
@@ -85,14 +85,16 @@ const hasDuplicateInRecords = (records = [], phone, source, current = {}) =>
 
 const fetchSourceRecords = async ({ path }) => {
   const token =
+    getApiSessionToken() ||
     localStorage.getItem("token") ||
     localStorage.getItem("adminToken") ||
     localStorage.getItem("superAdminToken") ||
     localStorage.getItem("patientToken");
+  if (!token) return [];
   const response = await fetch(apiUrl(path), {
     headers: {
       "ngrok-skip-browser-warning": "true",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      Authorization: `Bearer ${token}`,
     },
   });
 

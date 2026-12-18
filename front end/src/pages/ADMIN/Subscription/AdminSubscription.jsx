@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import "./AdminSubscription.css";
 import "../../../Landing/LandingPage.css";
@@ -10,6 +10,7 @@ import { useToast } from "../../../components/ToastProvider";
 import { formatIndianCurrency } from "../../../utils/format";
 import { formatUtcDateIST, formatUtcDateTimeIST } from "../../../utils/dateTimeFormat";
 import {
+  SUBSCRIPTION_PURCHASE_TYPES,
   activateSubscriptionUpgrade,
   createUpgradeCheckout,
   activateSubscriptionRenewal,
@@ -24,6 +25,8 @@ import {
   fetchSubscriptionPlans,
   getSubscriptionPurchaseId,
   initiateSubscriptionPayment,
+  notifySubscriptionUpdated,
+  resolveSubscriptionPurchaseType,
   resumeSubscriptionPayment,
 } from "../../../utils/subscriptionFlow";
 
@@ -40,9 +43,17 @@ const normalizeRenewal = (renewal) => {
   const activatedAt = readRenewalValue(renewal, "activatedAt", "ActivatedAt");
   const status = readRenewalValue(renewal, "status", "Status", "activationStatus", "ActivationStatus") ||
     (activatedAt ? "Activated" : paymentStatus);
+  const rawPurchaseType = readRenewalValue(
+    renewal,
+    "purchaseType",
+    "PurchaseType",
+    "purchase.purchaseType",
+    "purchase.PurchaseType"
+  );
+  const resolvedPurchaseType = resolveSubscriptionPurchaseType(rawPurchaseType);
   return {
     id: readRenewalValue(renewal, "purchaseId", "PurchaseId", "id", "Id", "subscriptionPurchaseId", "SubscriptionPurchaseId"),
-    purchaseType: readRenewalValue(renewal, "purchaseType", "PurchaseType") || "Renewal",
+    purchaseType: resolvedPurchaseType || String(rawPurchaseType || "").trim(),
     planName: readRenewalValue(renewal, "planName", "PlanName", "subscriptionPlan.name", "SubscriptionPlan.Name"),
     amount: readRenewalValue(renewal, "amount", "Amount", "price", "Price"),
     paymentMethod: readRenewalValue(renewal, "paymentMethod", "PaymentMethod"),
@@ -53,6 +64,29 @@ const normalizeRenewal = (renewal) => {
     activatedAt,
     createdAt: readRenewalValue(renewal, "createdAt", "CreatedAt", "purchaseDate", "PurchaseDate", "date", "Date"),
     raw: renewal,
+  };
+};
+
+const mergePaymentRow = (existing, incoming) => {
+  if (!existing) return incoming;
+  const pick = (a, b) => (String(a ?? "").trim() !== "" ? a : b);
+  return {
+    ...existing,
+    ...incoming,
+    id: pick(incoming.id, existing.id),
+    purchaseType: resolveSubscriptionPurchaseType(incoming.purchaseType) ||
+      resolveSubscriptionPurchaseType(existing.purchaseType) ||
+      pick(incoming.purchaseType, existing.purchaseType),
+    planName: pick(incoming.planName, existing.planName),
+    amount: pick(incoming.amount, existing.amount),
+    paymentMethod: pick(incoming.paymentMethod, existing.paymentMethod),
+    paymentStatus: pick(incoming.paymentStatus, existing.paymentStatus),
+    paymentReference: pick(incoming.paymentReference, existing.paymentReference),
+    status: pick(incoming.status, existing.status),
+    paidAt: pick(incoming.paidAt, existing.paidAt),
+    activatedAt: pick(incoming.activatedAt, existing.activatedAt),
+    createdAt: pick(incoming.createdAt, existing.createdAt),
+    raw: incoming.raw || existing.raw,
   };
 };
 
@@ -111,11 +145,55 @@ export default function AdminSubscription() {
   const [pendingPurchase, setPendingPurchase] = useState(null);
   const [upgradePurchases, setUpgradePurchases] = useState([]);
   const [renewalAction, setRenewalAction] = useState("");
+  const actionInFlightRef = useRef(false);
   const hasPurchaseHistory = purchaseHistory.length > 0;
   const currentStatus = String(subscription?.status || "").trim().toLowerCase().replace(/[_-]+/g, " ");
   const hasExplicitSubscriptionStatus = ["active", "expired", "past due", "overdue", "renewal due", "cancelled", "canceled", "suspended"].includes(currentStatus);
   const hasSubscriptionHistory = hasPurchaseHistory || hasExplicitSubscriptionStatus;
-  const loadRenewals = async () => {
+
+  const loadSubscriptionOverview = useCallback(async ({ showRefreshToast = false, isActiveCheck } = {}) => {
+    setLoading(true);
+    setError("");
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const [subscriptionResult, historyResult] = await Promise.allSettled([
+        fetchMySubscription(),
+        fetchSubscriptionHistory(),
+      ]);
+      if (isActiveCheck && !isActiveCheck()) return null;
+
+      let nextSubscription = null;
+      if (subscriptionResult.status === "fulfilled") {
+        nextSubscription = subscriptionResult.value;
+        setSubscription(nextSubscription);
+      } else if (subscriptionResult.reason?.status === 404) {
+        setSubscription(null);
+      } else {
+        setSubscription(null);
+        const message = subscriptionResult.reason?.message || "Unable to load subscription.";
+        setError(message);
+        toast.error(message);
+      }
+
+      if (historyResult.status === "fulfilled") {
+        setPurchaseHistory(historyResult.value.map(normalizeHistoryPurchase));
+      } else {
+        setPurchaseHistory([]);
+        setHistoryError(historyResult.reason?.message || "Unable to load subscription purchase history.");
+      }
+
+      if (showRefreshToast) toast.success("Subscription refreshed.");
+      return nextSubscription;
+    } finally {
+      if (!isActiveCheck || isActiveCheck()) {
+        setLoading(false);
+        setHistoryLoading(false);
+      }
+    }
+  }, [toast]);
+
+  const loadRenewals = useCallback(async () => {
     setRenewalLoading(true);
     setRenewalError("");
     const [plansResult, methodsResult, historyResult] = await Promise.allSettled([
@@ -157,37 +235,20 @@ export default function AdminSubscription() {
     }
     setRenewalError(failures.join(" "));
     setRenewalLoading(false);
-  };
+  }, []);
+
   useEffect(() => {
     let active = true;
-    setLoading(true); setError("");
-    setHistoryLoading(true); setHistoryError("");
-    Promise.allSettled([fetchMySubscription(), fetchSubscriptionHistory()]).then(([subscriptionResult, historyResult]) => {
-      if (!active) return;
-      if (subscriptionResult.status === "fulfilled") {
-        setSubscription(subscriptionResult.value);
-      } else if (subscriptionResult.reason?.status === 404) {
-        setSubscription(null);
-      } else {
-        setSubscription(null);
-        const message = subscriptionResult.reason?.message || "Unable to load subscription.";
-        setError(message); toast.error(message);
-      }
-      if (historyResult.status === "fulfilled") {
-        setPurchaseHistory(historyResult.value.map(normalizeHistoryPurchase));
-      } else {
-        setPurchaseHistory([]);
-        setHistoryError(historyResult.reason?.message || "Unable to load subscription purchase history.");
-      }
-      if (refresh) toast.success("Subscription refreshed.");
-    }).finally(() => {
-      if (active) { setLoading(false); setHistoryLoading(false); }
+    loadSubscriptionOverview({
+      showRefreshToast: Boolean(refresh),
+      isActiveCheck: () => active,
     });
     return () => { active = false; };
-  }, [refresh, toast]);
+  }, [refresh, loadSubscriptionOverview]);
+
   useEffect(() => {
     if (subscription && hasSubscriptionHistory) loadRenewals();
-  }, [subscription, hasSubscriptionHistory]);
+  }, [subscription, hasSubscriptionHistory, loadRenewals]);
   const getSelectablePlans = () => {
     const currentPlanId =
       subscription?.subscriptionPlanId ||
@@ -233,11 +294,12 @@ export default function AdminSubscription() {
     (!subscription || !hasSubscriptionHistory || currentStatus !== "active")
   );
   const resumeInitialPurchase = async () => {
-    if (!pendingInitialPurchase?.id || initialResumeAction) return;
+    if (!pendingInitialPurchase?.id || initialResumeAction || actionInFlightRef.current) return;
     if (!gatewayConfigured) {
       setHistoryError("Online payment is currently unavailable. Please contact the platform administrator.");
       return;
     }
+    actionInFlightRef.current = true;
     setInitialResumeAction(true);
     setInitialPurchaseNotice("");
     setHistoryError("");
@@ -253,38 +315,56 @@ export default function AdminSubscription() {
       if (isPaymentConfirmed(latestLifecycle) || isPaymentConfirmed(resumed)) {
         setInitialPurchaseNotice("Payment verified. Subscription activation status is refreshing.");
         toast.success("Payment verified.");
-        setRefresh((value) => value + 1);
+        const refreshed = await loadSubscriptionOverview();
+        notifySubscriptionUpdated(refreshed);
       } else {
         setInitialPurchaseNotice(`Payment for purchase ${pendingInitialPurchase.id} is ${paymentStatus || "pending"}.`);
       }
     } catch (failure) {
       setHistoryError(failure.message || "Unable to resume this subscription payment.");
     } finally {
+      actionInFlightRef.current = false;
       setInitialResumeAction(false);
     }
   };
   const checkoutRenewal = async (event) => {
     event.preventDefault();
-    if (renewalAction) return;
+    if (renewalAction || actionInFlightRef.current) return;
     if (!gatewayConfigured) {
       setRenewalError("Online payment is currently unavailable. Please contact the platform administrator.");
       return;
     }
+    actionInFlightRef.current = true;
     setRenewalAction("checkout");
     setRenewalError("");
     setRenewalNotice("");
     try {
+      if (pendingPurchase?.id) {
+        const existingRow = paymentRows.find((row) => String(row.id) === String(pendingPurchase.id));
+        if (existingRow && isPaidRenewal(existingRow)) {
+          setPendingPurchase(null);
+          setRenewalNotice(`Purchase #${pendingPurchase.id} is already paid. Activate it from Renewal and upgrade payments below.`);
+          return;
+        }
+      }
       const purchase = pendingPurchase?.purchase || await (purchaseType === "upgrade" ? createUpgradeCheckout : createRenewalCheckout)({
         subscriptionPlanId: renewalPlanId,
         paymentMethod: renewalPaymentMethod,
       });
       const purchaseId = getSubscriptionPurchaseId(purchase);
       if (!purchaseId) {
-        throw new Error("The renewal checkout was created, but the API response did not include a purchase ID. Contact support before retrying.");
+        throw new Error("The checkout was created, but the API response did not include a purchase ID. Contact support before retrying.");
       }
+      const createdType = resolveSubscriptionPurchaseType(purchase) ||
+        (purchaseType === "upgrade" ? SUBSCRIPTION_PURCHASE_TYPES.UPGRADE : SUBSCRIPTION_PURCHASE_TYPES.RENEWAL);
       if (!pendingPurchase) {
-        setPendingPurchase({ purchase, id: purchaseId, type: purchaseType, method: renewalPaymentMethod });
-        if (purchaseType === "upgrade") setUpgradePurchases(current => [{ ...normalizeRenewal(purchase), id: purchaseId, purchaseType: "upgrade" }, ...current]);
+        setPendingPurchase({ purchase, id: purchaseId, type: createdType.toLowerCase(), method: renewalPaymentMethod });
+        if (createdType === SUBSCRIPTION_PURCHASE_TYPES.UPGRADE) {
+          setUpgradePurchases((current) => [
+            { ...normalizeRenewal(purchase), id: purchaseId, purchaseType: SUBSCRIPTION_PURCHASE_TYPES.UPGRADE },
+            ...current,
+          ]);
+        }
         setRenewalNotice("Checkout created. Review the server-calculated amount, then continue to payment.");
         return;
       }
@@ -298,27 +378,35 @@ export default function AdminSubscription() {
         paymentStatus = readPaymentStatus(initiated);
         statusCheckMessage = statusFailure.message || "Status check failed.";
       }
-      if (purchaseType === "upgrade") setUpgradePurchases(current => current.map(row => String(row.id) === String(purchaseId) ? { ...row, paymentStatus } : row));
-      const normalizedStatus = String(paymentStatus || "").trim().toLowerCase();
-      if (statusCheckMessage) {
-        setRenewalNotice(`Renewal purchase ${purchaseId} was initiated, but its payment status could not be confirmed: ${statusCheckMessage}`);
-      } else if (["paid", "success", "successful", "succeeded", "completed", "verified", "approved"].includes(normalizedStatus)) {
-        toast.success("Renewal payment confirmed. Activate it from payment history when ready.");
-      } else if (["failed", "failure", "rejected", "declined", "cancelled", "canceled"].includes(normalizedStatus)) {
-        setRenewalNotice(`Payment for renewal purchase ${purchaseId} was ${paymentStatus}.`);
-      } else {
-        setRenewalNotice(`Renewal purchase ${purchaseId} payment status: ${paymentStatus || "Unconfirmed"}. Refresh or check the status before activating.`);
+      if (createdType === SUBSCRIPTION_PURCHASE_TYPES.UPGRADE) {
+        setUpgradePurchases((current) => current.map((row) =>
+          String(row.id) === String(purchaseId) ? { ...row, paymentStatus } : row
+        ));
       }
-      await loadRenewals();
-      setRefresh((value) => value + 1);
+      const normalizedStatus = String(paymentStatus || "").trim().toLowerCase();
+      if (["paid", "success", "successful", "succeeded", "completed", "verified", "approved"].includes(normalizedStatus)) {
+        setPendingPurchase(null);
+      }
+      if (statusCheckMessage) {
+        setRenewalNotice(`${createdType} purchase ${purchaseId} was initiated, but its payment status could not be confirmed: ${statusCheckMessage}`);
+      } else if (["paid", "success", "successful", "succeeded", "completed", "verified", "approved"].includes(normalizedStatus)) {
+        toast.success(`${createdType} payment confirmed. Activate it from payment history when ready.`);
+      } else if (["failed", "failure", "rejected", "declined", "cancelled", "canceled"].includes(normalizedStatus)) {
+        setRenewalNotice(`Payment for ${createdType.toLowerCase()} purchase ${purchaseId} was ${paymentStatus}.`);
+      } else {
+        setRenewalNotice(`${createdType} purchase ${purchaseId} payment status: ${paymentStatus || "Unconfirmed"}. Refresh or check the status before activating.`);
+      }
+      await loadSubscriptionOverview();
     } catch (failure) {
-      setRenewalError(failure.message || "Unable to create the renewal checkout.");
+      setRenewalError(failure.message || "Unable to create the checkout.");
     } finally {
+      actionInFlightRef.current = false;
       setRenewalAction("");
     }
   };
   const checkRenewalPaymentStatus = async (renewal) => {
-    if (!renewal.id || renewalAction) return;
+    if (!renewal?.id || renewalAction || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setRenewalAction(String(renewal.id));
     setRenewalError("");
     setRenewalNotice("");
@@ -326,32 +414,72 @@ export default function AdminSubscription() {
       const result = await fetchSubscriptionPaymentStatus(renewal.id);
       const paymentStatus = readPaymentStatus(result);
       if (!paymentStatus) throw new Error("The payment status response did not include a status.");
-      const updateRows = renewal.purchaseType === "upgrade" ? setUpgradePurchases : setRenewals;
-      updateRows((current) => current.map((row) =>
-        String(row.id) === String(renewal.id) ? { ...row, paymentStatus, rawPaymentStatus: result } : row
-      ));
-      setRenewalNotice(`Renewal purchase ${renewal.id} payment status: ${paymentStatus}.`);
+      const rowType = resolveSubscriptionPurchaseType(renewal);
+      const label = rowType ? rowType.toLowerCase() : "subscription";
+      if (rowType === SUBSCRIPTION_PURCHASE_TYPES.UPGRADE) {
+        setUpgradePurchases((current) => current.map((row) =>
+          String(row.id) === String(renewal.id) ? { ...row, paymentStatus, rawPaymentStatus: result } : row
+        ));
+      } else if (rowType === SUBSCRIPTION_PURCHASE_TYPES.RENEWAL) {
+        setRenewals((current) => current.map((row) =>
+          String(row.id) === String(renewal.id) ? { ...row, paymentStatus, rawPaymentStatus: result } : row
+        ));
+      }
+      setRenewalNotice(`Purchase ${renewal.id} (${label}) payment status: ${paymentStatus}.`);
+      await loadSubscriptionOverview();
     } catch (failure) {
-      setRenewalError(failure.message || `Unable to check payment status for renewal ${renewal.id}.`);
+      setRenewalError(failure.message || `Unable to check payment status for purchase ${renewal.id}.`);
     } finally {
+      actionInFlightRef.current = false;
       setRenewalAction("");
     }
   };
   const activateRenewal = async (renewal) => {
-    if (!renewal.id || renewalAction || !isPaidRenewal(renewal) || isActivatedRenewal(renewal)) return;
-    if (!window.confirm(`Activate paid renewal ${renewal.id}?`)) return;
+    if (!renewal?.id || renewalAction || actionInFlightRef.current || !isPaidRenewal(renewal) || isActivatedRenewal(renewal)) return;
+
+    const resolvedType = resolveSubscriptionPurchaseType(renewal);
+    if (!resolvedType) {
+      const rawType = String(renewal.purchaseType || "").trim();
+      const message = `Cannot activate purchase ${renewal.id}: ${
+        rawType ? `unknown purchaseType "${rawType}"` : "purchaseType is missing"
+      }. Refresh payment history or contact support.`;
+      setRenewalError(message);
+      toast.error(message);
+      return;
+    }
+
+    if (!window.confirm(`Activate paid ${resolvedType.toLowerCase()} ${renewal.id}?`)) return;
+    actionInFlightRef.current = true;
     setRenewalAction(String(renewal.id));
     setRenewalError("");
+    setRenewalNotice("");
     try {
-      await (renewal.purchaseType === "upgrade" ? activateSubscriptionUpgrade : activateSubscriptionRenewal)(renewal.id);
-      if (renewal.purchaseType === "upgrade") setUpgradePurchases(current => current.map(row => row.id === renewal.id ? { ...row, status: "Activated" } : row));
+      if (resolvedType === SUBSCRIPTION_PURCHASE_TYPES.UPGRADE) {
+        await activateSubscriptionUpgrade(renewal.id);
+        setUpgradePurchases((current) => current.map((row) =>
+          String(row.id) === String(renewal.id)
+            ? { ...row, purchaseType: SUBSCRIPTION_PURCHASE_TYPES.UPGRADE, status: "Activated" }
+            : row
+        ));
+      } else {
+        await activateSubscriptionRenewal(renewal.id);
+        setRenewals((current) => current.map((row) =>
+          String(row.id) === String(renewal.id)
+            ? { ...row, purchaseType: SUBSCRIPTION_PURCHASE_TYPES.RENEWAL, status: "Activated" }
+            : row
+        ));
+      }
+
       if (String(pendingPurchase?.id) === String(renewal.id)) setPendingPurchase(null);
-      toast.success("Paid renewal activated.");
-      await loadRenewals();
-      setRefresh((value) => value + 1);
+      toast.success(`Paid ${resolvedType.toLowerCase()} activated.`);
+      const refreshedSubscription = await loadSubscriptionOverview();
+      notifySubscriptionUpdated(refreshedSubscription);
     } catch (failure) {
-      setRenewalError(failure.message || "Unable to activate this renewal.");
+      const message = failure.message || `Unable to activate this ${resolvedType.toLowerCase()}.`;
+      setRenewalError(message);
+      toast.error(message);
     } finally {
+      actionInFlightRef.current = false;
       setRenewalAction("");
     }
   };
@@ -374,18 +502,45 @@ export default function AdminSubscription() {
   const hasAllowedActions = Boolean(allowedActions && typeof allowedActions === "object");
   const canRenewAction = hasAllowedActions ? Boolean(allowedActions.renew) : true;
   const canUpgradeAction = hasAllowedActions ? Boolean(allowedActions.upgrade) : true;
-  const canSubmitCheckout = Boolean(pendingPurchase) || (purchaseType === "upgrade" ? canUpgradeAction : canRenewAction);
-  const persistedUpgradeRows = purchaseHistory
-    .filter((purchase) => /upgrade/i.test(String(purchase.purchaseType || purchase.PurchaseType || "")))
-    .map(normalizeRenewal);
-  const paymentRows = [];
-  const seenPaymentIds = new Set();
-  for (const row of [...upgradePurchases, ...persistedUpgradeRows, ...renewals]) {
-    const key = row.id ? String(row.id) : "";
-    if (key && seenPaymentIds.has(key)) continue;
-    if (key) seenPaymentIds.add(key);
-    paymentRows.push(row);
-  }
+  const serverPendingPurchaseRaw = subscription?.raw?.pendingPurchase ?? subscription?.pendingPurchase ?? null;
+  const serverPendingPurchaseRow = useMemo(() => {
+    if (!serverPendingPurchaseRaw || typeof serverPendingPurchaseRaw !== "object") return null;
+    const normalized = normalizeRenewal(serverPendingPurchaseRaw);
+    if (!normalized.id) return null;
+    if (String(normalized.purchaseType || "").trim().toLowerCase() === "initial") return null;
+    return normalized;
+  }, [serverPendingPurchaseRaw]);
+  const paymentRows = useMemo(() => {
+    const persistedUpgradeRows = purchaseHistory
+      .filter((purchase) => {
+        const type = resolveSubscriptionPurchaseType(purchase);
+        return type === SUBSCRIPTION_PURCHASE_TYPES.UPGRADE ||
+          Boolean(purchase.isUpgrade || purchase.IsUpgrade);
+      })
+      .map(normalizeRenewal);
+    const mergedById = new Map();
+    const unkeyed = [];
+    for (const row of [
+      ...persistedUpgradeRows,
+      ...renewals,
+      ...(serverPendingPurchaseRow ? [serverPendingPurchaseRow] : []),
+      ...upgradePurchases,
+    ]) {
+      const key = row.id ? String(row.id) : "";
+      if (!key) {
+        unkeyed.push(row);
+        continue;
+      }
+      mergedById.set(key, mergePaymentRow(mergedById.get(key), row));
+    }
+    return [...mergedById.values(), ...unkeyed];
+  }, [purchaseHistory, renewals, serverPendingPurchaseRow, upgradePurchases]);
+  const hasPaidServerPendingPurchase = Boolean(
+    pendingPurchase?.id &&
+    paymentRows.some((row) => String(row.id) === String(pendingPurchase.id) && isPaidRenewal(row))
+  );
+  const canSubmitCheckout = (Boolean(pendingPurchase) && !hasPaidServerPendingPurchase) ||
+    (purchaseType === "upgrade" ? canUpgradeAction : canRenewAction);
   const details = subscription ? [
     ["Plan", subscription.planName],
     ["Plan ID", subscription.subscriptionPlanId],
@@ -436,7 +591,9 @@ export default function AdminSubscription() {
     !canRenewAction && !canUpgradeAction
       ? scheduledSubscription
         ? `A renewal is already scheduled (${formatUtcDateIST(scheduledSubscription.startDate, "-")} to ${formatUtcDateIST(scheduledSubscription.endDate, "-")}). Another renewal or upgrade cannot be queued until it becomes active.`
-        : "Renewals and upgrades are currently unavailable for this subscription."
+        : serverPendingPurchaseRow
+          ? `${serverPendingPurchaseRow.purchaseType || "Subscription"} purchase #${serverPendingPurchaseRow.id} (${serverPendingPurchaseRow.paymentStatus || serverPendingPurchaseRow.status || "Pending"}) is already open in Renewal and upgrade payments below. Complete or activate it before starting another checkout.`
+          : "Renewals and upgrades are currently unavailable for this subscription."
       : purchaseType === "upgrade" && !canUpgradeAction
         ? "Upgrade requires a higher plan tier and no active scheduled renewal. Choose Renew current plan to extend your subscription."
         : purchaseType === "renewal" && !canRenewAction
@@ -515,13 +672,13 @@ export default function AdminSubscription() {
     <section className="sa-subscription-table-section" style={{ marginTop: 16 }}>
       <div className="sa-subscription-panel-head">
         <h3>Renewal and upgrade payments</h3>
-        <button type="button" className="sa-btn" onClick={loadRenewals} disabled={renewalLoading || Boolean(renewalAction)}>
+        <button type="button" className="sa-btn" onClick={() => Promise.all([loadSubscriptionOverview(), loadRenewals()])} disabled={renewalLoading || Boolean(renewalAction)}>
           <RefreshCw size={16} />Refresh
         </button>
       </div>
       <DataTable columns={[
         { key: "id", label: "Purchase", width: "90px" },
-        { key: "purchaseType", label: "Type", width: "100px", render: (row) => row.purchaseType || "-" },
+        { key: "purchaseType", label: "Type", width: "100px", render: (row) => resolveSubscriptionPurchaseType(row) || row.purchaseType || "Unknown" },
         { key: "planName", label: "Plan", width: "minmax(180px, 1fr)", render: (row) => row.planName || "-" },
         { key: "amount", label: "Amount", width: "120px", render: (row) => row.amount === "" ? "-" : currency(row.amount) },
         { key: "paymentMethod", label: "Payment Method", width: "130px", render: (row) => row.paymentMethod || "-" },

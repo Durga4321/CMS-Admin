@@ -7311,7 +7311,13 @@ ALTER TABLE `SubscriptionPurchases` ALTER COLUMN `GrossNewPlanAmount` SET DEFAUL
 ALTER TABLE `SubscriptionPurchases` ALTER COLUMN `OriginalPaidAmount` SET DEFAULT 0.0;
 ALTER TABLE `SubscriptionPurchases` ALTER COLUMN `PurchasedDailyAppointmentLimit` SET DEFAULT 20;
 ALTER TABLE `SubscriptionPurchases` ALTER COLUMN `PurchasedMaxBranches` SET DEFAULT 1;
+ALTER TABLE `Billings` ALTER COLUMN `TaxType` SET DEFAULT 'None';
+ALTER TABLE `Medicines` ALTER COLUMN `RequiresPrescription` SET DEFAULT 1;
+ALTER TABLE `OtpVerifications` ALTER COLUMN `Purpose` SET DEFAULT 'PasswordReset';
+ALTER TABLE `SubscriptionPlans` ALTER COLUMN `PlanType` SET DEFAULT 'Basic';
+ALTER TABLE `SubscriptionPurchases` ALTER COLUMN `PurchaseType` SET DEFAULT 'Initial';
 ALTER TABLE `SubscriptionPurchases` ALTER COLUMN `UnusedCreditAmount` SET DEFAULT 0.0;
+ALTER TABLE `Users` ALTER COLUMN `EmailVerified` SET DEFAULT 1;
 ALTER TABLE `AppointmentDocuments` ADD CONSTRAINT `FK_AppointmentDocuments_Appointments_AppointmentId` FOREIGN KEY (`AppointmentId`) REFERENCES `Appointments` (`Id`) ON DELETE CASCADE;
 ALTER TABLE `Appointments` ADD CONSTRAINT `FK_Appointments_Branches_BranchId` FOREIGN KEY (`BranchId`) REFERENCES `Branches` (`Id`);
 ALTER TABLE `Appointments` ADD CONSTRAINT `FK_Appointments_Doctors_DoctorId` FOREIGN KEY (`DoctorId`) REFERENCES `Doctors` (`Id`);

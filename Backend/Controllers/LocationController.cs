@@ -2,6 +2,7 @@
 using System.Threading.Tasks;
 using AuthDemo.Data;
 using AuthDemo.Helpers;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -9,6 +10,7 @@ namespace AuthDemo.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[AllowAnonymous]
 public class LocationController : ControllerBase
 {
     private readonly ILogger<LocationController>? _logger;

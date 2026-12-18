@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using System.Globalization;
 using System.Data;
 using System.Security.Claims;
@@ -13,8 +14,9 @@ using AuthDemo.Models;
 using Microsoft.AspNetCore.Authorization;
 
 using Microsoft.AspNetCore.Mvc;
-
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace AuthDemo.Controllers;
 
@@ -106,16 +108,119 @@ public class PatientPortalController : ControllerBase
 
     }
 
-    private async Task<Patient?> GetLoggedInPatient()
-
+    private static readonly string[] AllowedBloodGroups =
     {
+        "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"
+    };
 
-        var email = GetEmail();
+    private static string? NormalizeEmail(string? email) =>
+        string.IsNullOrWhiteSpace(email) ? null : email.Trim().ToLowerInvariant();
 
-        return await _context.Patients
+    private static string? NormalizeMobile(string? mobile) =>
+        string.IsNullOrWhiteSpace(mobile) ? null : mobile.Trim();
 
-            .FirstOrDefaultAsync(x => x.Email == email);
+    private static string? NormalizeBloodGroup(string? bloodGroup)
+    {
+        if (string.IsNullOrWhiteSpace(bloodGroup))
+        {
+            return null;
+        }
 
+        var trimmed = bloodGroup.Trim().ToUpperInvariant();
+        return AllowedBloodGroups.FirstOrDefault(x =>
+            string.Equals(x, trimmed, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsValidGmail(string? email) =>
+        !string.IsNullOrWhiteSpace(email) &&
+        new EmailAddressAttribute().IsValid(email) &&
+        email.EndsWith("@gmail.com", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsValidIndianMobile(string? mobile) =>
+        !string.IsNullOrWhiteSpace(mobile) &&
+        mobile.Length == 10 &&
+        mobile.All(char.IsDigit) &&
+        "6789".Contains(mobile[0]) &&
+        mobile.Distinct().Count() > 1;
+
+    private async Task<bool> HasPatientClinicalOrFinancialActivityAsync(int patientId) =>
+        await _context.Appointments.AnyAsync(x => x.PatientId == patientId) ||
+        await _context.MedicalHistories.AnyAsync(x => x.PatientId == patientId) ||
+        await _context.Prescriptions.AnyAsync(x => x.PatientId == patientId) ||
+        await _context.Billings.AnyAsync(x => x.PatientId == patientId) ||
+        await _context.LabOrders.AnyAsync(x => x.PatientId == patientId) ||
+        await _context.PatientVitals.AnyAsync(x => x.PatientId == patientId) ||
+        await _context.Payments.AnyAsync(x => x.PatientId == patientId) ||
+        await _context.PatientAppointmentPayments.AnyAsync(x => x.PatientId == patientId) ||
+        await _context.Notifications.AnyAsync(x => x.PatientId == patientId);
+
+    private async Task<bool> IsMobileUsedByClinicOrStaffAsync(string mobile) =>
+        await _context.Users.AnyAsync(x => x.MobileNumber == mobile) ||
+        await _context.Doctors.AnyAsync(x => x.Phone == mobile) ||
+        await _context.Receptionists.AnyAsync(x => x.Phone == mobile) ||
+        await _context.Hospitals.AnyAsync(x => x.Phone == mobile) ||
+        await _context.Branches.AnyAsync(x => x.Phone == mobile);
+
+    private async Task<string> GenerateUniquePatientCodeAsync()
+    {
+        for (var attempt = 0; attempt < 20; attempt++)
+        {
+            var candidate = $"P-{Random.Shared.Next(10000, 99999)}";
+            if (!await _context.Patients.AnyAsync(x => x.PatientCode == candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return $"P-{Guid.NewGuid():N}"[..10].ToUpperInvariant();
+    }
+
+    private async Task<bool> HasBlockingPatientConflictAsync(IQueryable<Patient> candidates)
+    {
+        var list = await candidates
+            .AsNoTracking()
+            .Select(x => new { x.Id, x.EmergencyContactName, x.EmergencyContactPhone })
+            .ToListAsync();
+
+        foreach (var candidate in list)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate.EmergencyContactName) ||
+                !string.IsNullOrWhiteSpace(candidate.EmergencyContactPhone) ||
+                await HasPatientClinicalOrFinancialActivityAsync(candidate.Id))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<Patient?> GetLoggedInPatient(bool includeHospital = false)
+    {
+        var email = NormalizeEmail(GetEmail());
+        if (string.IsNullOrWhiteSpace(email))
+        {
+            return null;
+        }
+
+        IQueryable<Patient> query = includeHospital
+            ? _context.Patients.Include(x => x.Hospital)
+            : _context.Patients;
+
+        var hospitalId = GetHospitalId();
+        if (hospitalId > 0)
+        {
+            var hospitalPatient = await query.FirstOrDefaultAsync(x =>
+                x.HospitalId == hospitalId &&
+                x.Email != null &&
+                x.Email.ToLower() == email);
+            if (hospitalPatient != null)
+            {
+                return hospitalPatient;
+            }
+        }
+
+        return await query.FirstOrDefaultAsync(x => x.Email != null && x.Email.ToLower() == email);
     }
 
     private static bool TryParse12HourTime(string? input, out TimeSpan time)
@@ -242,12 +347,63 @@ public class PatientPortalController : ControllerBase
     // =====================================================
 
     [AllowAnonymous]
-    [HttpPost("register")]
-    public async Task<IActionResult> Register(PatientPortalRegisterDto dto)
+    [EnableRateLimiting("patient-registration")]
+    [HttpPost("check-availability")]
+    public async Task<IActionResult> CheckAvailability([FromBody] PatientPortalAvailabilityCheckDto? dto)
     {
-        if (string.IsNullOrWhiteSpace(dto.FirstName) ||
-            string.IsNullOrWhiteSpace(dto.MobileNumber) ||
-            string.IsNullOrWhiteSpace(dto.Email) ||
+        var email = NormalizeEmail(dto?.Email);
+        var mobile = NormalizeMobile(dto?.MobileNumber);
+
+        var emailExists = !string.IsNullOrWhiteSpace(email) && (
+            await _context.Users.AnyAsync(x => x.Email != null && x.Email.ToLower() == email) ||
+            await HasBlockingPatientConflictAsync(
+                _context.Patients.Where(x => x.Email != null && x.Email.ToLower() == email)));
+
+        var mobileExists = !string.IsNullOrWhiteSpace(mobile) && (
+            await IsMobileUsedByClinicOrStaffAsync(mobile) ||
+            await HasBlockingPatientConflictAsync(
+                _context.Patients.Where(x => x.Phone == mobile)));
+
+        var message = mobileExists
+            ? "Mobile number already exists."
+            : emailExists
+                ? "Email address already exists."
+                : null;
+
+        return Ok(new
+        {
+            available = !emailExists && !mobileExists,
+            emailExists,
+            mobileExists,
+            field = mobileExists ? "mobile" : emailExists ? "email" : null,
+            message
+        });
+    }
+
+    [AllowAnonymous]
+    [EnableRateLimiting("patient-registration")]
+    [HttpPost("register")]
+    public async Task<IActionResult> Register([FromBody] PatientPortalRegisterDto? dto)
+    {
+        if (dto == null)
+        {
+            return BadRequest(new
+            {
+                message = "Registration details are required."
+            });
+        }
+
+        var firstName = dto.FirstName?.Trim();
+        var lastName = dto.LastName?.Trim();
+        var mobile = NormalizeMobile(dto.MobileNumber);
+        var email = NormalizeEmail(dto.Email);
+        var gender = dto.Gender?.Trim() ?? string.Empty;
+        var address = dto.Address?.Trim();
+        string? bloodGroup = null;
+
+        if (string.IsNullOrWhiteSpace(firstName) ||
+            string.IsNullOrWhiteSpace(mobile) ||
+            string.IsNullOrWhiteSpace(email) ||
             string.IsNullOrWhiteSpace(dto.Password))
         {
             return BadRequest(new
@@ -260,92 +416,183 @@ public class PatientPortalController : ControllerBase
         {
             return BadRequest(new
             {
-                message = "Password and confirm password do not match."
+                message = "Password and confirm password do not match.",
+                field = "confirmPassword"
             });
         }
 
-        if (!dto.Email.EndsWith("@gmail.com", StringComparison.OrdinalIgnoreCase))
+        if (!IsValidGmail(email))
         {
             return BadRequest(new
             {
-                message = "Only Gmail addresses are allowed."
+                message = "Only Gmail addresses are allowed.",
+                field = "email"
             });
         }
 
-        if (dto.MobileNumber.Length != 10 ||
-            !dto.MobileNumber.All(char.IsDigit) ||
-            !"6789".Contains(dto.MobileNumber[0]))
+        if (!IsValidIndianMobile(mobile))
         {
             return BadRequest(new
             {
-                message = "Enter a valid mobile number."
+                message = "Enter a valid mobile number.",
+                field = "mobile"
             });
+        }
+
+        if (!string.IsNullOrWhiteSpace(dto.BloodGroup))
+        {
+            bloodGroup = NormalizeBloodGroup(dto.BloodGroup);
+            if (bloodGroup == null)
+            {
+                return BadRequest(new
+                {
+                    message = "Select a valid blood group.",
+                    field = "bloodGroup"
+                });
+            }
+        }
+
+        if (dto.DateOfBirth.HasValue)
+        {
+            if (dto.DateOfBirth.Value.Date > DateTime.Today)
+            {
+                return BadRequest(new
+                {
+                    message = "Date of birth cannot be in the future.",
+                    field = "dob"
+                });
+            }
+
+            if (CalculateAge(dto.DateOfBirth) > 120)
+            {
+                return BadRequest(new
+                {
+                    message = "Enter a realistic date of birth.",
+                    field = "dob"
+                });
+            }
         }
 
         // Validate Hospital
         var hospital = await _context.Hospitals
+            .AsNoTracking()
             .FirstOrDefaultAsync(x => x.Id == dto.HospitalId && x.IsActive);
 
         if (hospital == null)
         {
             return BadRequest(new
             {
-                message = "Selected hospital not found."
+                message = "Selected hospital not found.",
+                field = "hospitalId"
             });
         }
 
-        var existingUser = await _context.Users
-            .AnyAsync(x => x.Email == dto.Email ||
-                           x.MobileNumber == dto.MobileNumber);
+        var name = BuildName(firstName, lastName);
 
-        if (existingUser)
+        await using IDbContextTransaction? transaction = _context.Database.IsRelational()
+            ? await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable)
+            : null;
+
+        var emailInUsers = await _context.Users
+            .AnyAsync(x => x.Email != null && x.Email.ToLower() == email);
+        if (emailInUsers)
         {
             return BadRequest(new
             {
-                message = "Email or mobile number already exists."
+                message = "Email or mobile number already exists.",
+                field = "email"
             });
         }
 
-        var name = BuildName(dto.FirstName, dto.LastName);
-
-        var patientCode = $"P-{Random.Shared.Next(10000, 99999)}";
-
-        var patient = new Patient
+        if (await IsMobileUsedByClinicOrStaffAsync(mobile))
         {
-            PatientCode = patientCode,
-            Name = name,
-            Phone = dto.MobileNumber,
-            Age = CalculateAge(dto.DateOfBirth),
-            Gender = dto.Gender ?? string.Empty,
-            Email = dto.Email,
-            Address = dto.Address,
-            DateOfBirth = dto.DateOfBirth,
+            return BadRequest(new
+            {
+                message = "Mobile number already exists.",
+                field = "mobile"
+            });
+        }
 
-            // Store Selected Hospital
-            HospitalId = dto.HospitalId
-        };
+        var matchingPatients = await _context.Patients
+            .Where(x => x.Phone == mobile || (x.Email != null && x.Email.ToLower() == email))
+            .ToListAsync();
 
-        _context.Patients.Add(patient);
-        await _context.SaveChangesAsync();
+        Patient? patient = null;
+        if (matchingPatients.Count > 0)
+        {
+            var canRecoverAbandonedRegistration =
+                matchingPatients.Count == 1 &&
+                matchingPatients[0].HospitalId == dto.HospitalId &&
+                string.Equals(matchingPatients[0].Email, email, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(matchingPatients[0].Phone, mobile, StringComparison.Ordinal) &&
+                string.Equals(matchingPatients[0].Name, name, StringComparison.OrdinalIgnoreCase) &&
+                matchingPatients[0].DateOfBirth?.Date == dto.DateOfBirth?.Date &&
+                string.IsNullOrWhiteSpace(matchingPatients[0].EmergencyContactName) &&
+                string.IsNullOrWhiteSpace(matchingPatients[0].EmergencyContactPhone) &&
+                !await HasPatientClinicalOrFinancialActivityAsync(matchingPatients[0].Id);
+
+            if (!canRecoverAbandonedRegistration)
+            {
+                var mobileConflict = matchingPatients.Any(x => x.Phone == mobile);
+                return BadRequest(new
+                {
+                    message = mobileConflict
+                        ? "Mobile number already exists."
+                        : "Email or mobile number already exists.",
+                    field = mobileConflict ? "mobile" : "email"
+                });
+            }
+
+            patient = matchingPatients[0];
+            patient.Name = name;
+            patient.Phone = mobile;
+            patient.Age = CalculateAge(dto.DateOfBirth);
+            patient.Gender = gender;
+            patient.Email = email;
+            patient.Address = address;
+            patient.BloodGroup = bloodGroup ?? patient.BloodGroup;
+            patient.DateOfBirth = dto.DateOfBirth;
+        }
+        else
+        {
+            var patientCode = await GenerateUniquePatientCodeAsync();
+            patient = new Patient
+            {
+                PatientCode = patientCode,
+                Name = name,
+                Phone = mobile,
+                Age = CalculateAge(dto.DateOfBirth),
+                Gender = gender,
+                Email = email,
+                Address = address,
+                BloodGroup = bloodGroup,
+                DateOfBirth = dto.DateOfBirth,
+                HospitalId = dto.HospitalId
+            };
+
+            _context.Patients.Add(patient);
+        }
 
         var user = new User
         {
             Name = name,
-            MobileNumber = dto.MobileNumber,
-            Email = dto.Email,
+            MobileNumber = mobile,
+            Email = email,
             PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.Password),
             Role = "Patient",
-
-            // Store Selected Hospital
             HospitalId = dto.HospitalId,
-
             MustChangePassword = false,
-            IsActive = true
+            IsActive = true,
+            EmailVerified = true
         };
 
         _context.Users.Add(user);
-
         await _context.SaveChangesAsync();
+
+        if (transaction != null)
+        {
+            await transaction.CommitAsync();
+        }
 
         return Ok(new
         {
@@ -353,7 +600,8 @@ public class PatientPortalController : ControllerBase
             patientId = patient.Id,
             patientCode = patient.PatientCode,
             hospitalId = hospital.Id,
-            hospitalName = hospital.Name
+            hospitalName = hospital.Name,
+            bloodGroup = patient.BloodGroup
         });
     }
 
@@ -469,9 +717,7 @@ public class PatientPortalController : ControllerBase
     [HttpGet("profile")]
     public async Task<IActionResult> GetProfile()
     {
-        var patient = await _context.Patients
-            .Include(x => x.Hospital)
-            .FirstOrDefaultAsync(x => x.Email == GetEmail());
+        var patient = await GetLoggedInPatient(includeHospital: true);
 
         if (patient == null)
         {
@@ -584,9 +830,11 @@ public class PatientPortalController : ControllerBase
         history.CurrentMedications =
             dto.CurrentMedications ?? history.CurrentMedications;
 
+        var currentEmail = NormalizeEmail(GetEmail());
         var user = await _context.Users.FirstOrDefaultAsync(x =>
             x.Role == "Patient" &&
-            x.Email == GetEmail());
+            x.Email != null &&
+            x.Email.ToLower() == currentEmail);
 
         if (user != null)
         {

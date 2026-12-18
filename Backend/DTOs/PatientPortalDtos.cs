@@ -13,6 +13,8 @@ public class PatientPortalRegisterDto
 
     public string? Gender { get; set; }
 
+    public string? BloodGroup { get; set; }
+
     public DateTime? DateOfBirth { get; set; }
 
     public string? MobileNumber { get; set; }
@@ -27,6 +29,13 @@ public class PatientPortalRegisterDto
     public string? Password { get; set; }
 
     public string? ConfirmPassword { get; set; }
+}
+
+public class PatientPortalAvailabilityCheckDto
+{
+    public string? MobileNumber { get; set; }
+
+    public string? Email { get; set; }
 }
 
 // =====================================================
