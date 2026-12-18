@@ -375,7 +375,11 @@ public sealed class HospitalPaymentsController : ControllerBase
         try
         {
             orderResult = await _orderService.CreateAsync(
-                HospitalId, bill, dto.Amount, dto.IdempotencyKey);
+                HospitalId, bill, dto.Amount, dto.IdempotencyKey, HttpContext.RequestAborted);
+        }
+        catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

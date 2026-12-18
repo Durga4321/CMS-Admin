@@ -236,6 +236,16 @@ export const runVerifiedCheckout = async ({ response, verify, load = loadCashfre
     typeof window !== 'undefined' &&
     /^www\.pulseleef\.com$/i.test(window.location?.hostname || '')
   ) {
+    const targetUrl = `https://pulseleef.com${window.location?.pathname || ''}${window.location?.search || ''}${window.location?.hash || ''}`;
+    try {
+      if (typeof window.location?.replace === 'function') {
+        window.location.replace(targetUrl);
+      } else if (window.location) {
+        window.location.href = targetUrl;
+      }
+    } catch {
+      // Fall through to explicit error when navigation is restricted in non-browser runtimes.
+    }
     throw new Error('Cashfree live checkout must open from https://pulseleef.com. Redirecting to the verified domain.');
   }
   const Cashfree = await load();

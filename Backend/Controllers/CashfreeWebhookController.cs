@@ -125,15 +125,26 @@ public sealed class CashfreeWebhookController : ControllerBase
             if (root.ValueKind != JsonValueKind.Object)
                 return WebhookScope.InvalidJson;
 
-            var eventType = ReadText(root, "type");
-            if (string.IsNullOrWhiteSpace(eventType))
+            if (!CashfreeWebhookRequestReader.TryReadEventType(root, out var eventType))
                 return WebhookScope.InvalidJson;
 
             if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
                 return WebhookScope.Cms;
 
             if (string.Equals(eventType, "PAYMENT_LINK_EVENT", StringComparison.Ordinal))
+            {
+                var linkObj = data.TryGetProperty("payment_link", out var nestedLink) &&
+                    nestedLink.ValueKind == JsonValueKind.Object
+                    ? nestedLink
+                    : data;
+                var linkId = ReadText(linkObj, "link_id") ?? ReadText(data, "link_id");
+                if (!string.IsNullOrWhiteSpace(linkId) &&
+                    await _db.HospitalPaymentLinks.AsNoTracking()
+                        .AnyAsync(x => x.Provider == "Cashfree" && x.Mode == mode && x.GatewayLinkId == linkId && x.CashfreeCredentialId > 0, ct))
+                    return WebhookScope.Hospital;
+
                 return WebhookScope.Hospital;
+            }
 
             var orderId = data.TryGetProperty("order", out var orderObj) && orderObj.ValueKind == JsonValueKind.Object
                 ? ReadText(orderObj, "order_id")
@@ -143,19 +154,30 @@ public sealed class CashfreeWebhookController : ControllerBase
             {
                 orderId ??= ReadText(refundObj, "order_id");
                 var refundId = ReadText(refundObj, "refund_id");
-                if (!string.IsNullOrWhiteSpace(orderId) &&
-                    orderId.StartsWith("cms-", StringComparison.OrdinalIgnoreCase))
-                    return WebhookScope.Cms;
 
                 if (!string.IsNullOrWhiteSpace(refundId))
                 {
-                    if (await _db.CmsSubscriptionRefunds.AsNoTracking()
-                        .AnyAsync(x => x.GatewayRefundId == refundId && x.Mode == mode, ct))
-                        return WebhookScope.Cms;
-
                     if (await _db.HospitalPaymentRefunds.AsNoTracking()
                         .AnyAsync(x => x.GatewayRefundId == refundId && x.Mode == mode, ct))
                         return WebhookScope.Hospital;
+
+                    if (await _db.CmsSubscriptionRefunds.AsNoTracking()
+                        .AnyAsync(x => x.GatewayRefundId == refundId && x.Mode == mode, ct))
+                        return WebhookScope.Cms;
+                }
+
+                if (!string.IsNullOrWhiteSpace(orderId))
+                {
+                    if (await _db.HospitalPaymentOrders.AsNoTracking()
+                        .AnyAsync(x => x.GatewayOrderId == orderId && x.Mode == mode && x.CashfreeCredentialId > 0, ct))
+                        return WebhookScope.Hospital;
+
+                    if (await _db.SubscriptionPurchases.AsNoTracking()
+                        .AnyAsync(x => x.GatewayOrderId == orderId && x.GatewayMode == mode, ct))
+                        return WebhookScope.Cms;
+
+                    if (orderId.StartsWith("cms-", StringComparison.OrdinalIgnoreCase))
+                        return WebhookScope.Cms;
                 }
             }
 
@@ -168,10 +190,6 @@ public sealed class CashfreeWebhookController : ControllerBase
                 var disputeOrderId = orderId ?? ReadText(disputeData, "order_id");
                 var paymentId = ReadText(disputeData, "cf_payment_id");
 
-                if (!string.IsNullOrWhiteSpace(disputeOrderId) &&
-                    disputeOrderId.StartsWith("cms-", StringComparison.OrdinalIgnoreCase))
-                    return WebhookScope.Cms;
-
                 if (!string.IsNullOrWhiteSpace(disputeId) &&
                     await _db.HospitalPaymentDisputes.AsNoTracking()
                         .AnyAsync(x => x.Provider == "Cashfree" && x.Mode == mode && x.GatewayDisputeId == disputeId, ct))
@@ -182,20 +200,34 @@ public sealed class CashfreeWebhookController : ControllerBase
                         .AnyAsync(x => x.Mode == mode && x.Status == "Captured" && x.GatewayPaymentId == paymentId, ct))
                     return WebhookScope.Hospital;
 
+                if (!string.IsNullOrWhiteSpace(disputeOrderId))
+                {
+                    if (await _db.HospitalPaymentOrders.AsNoTracking()
+                        .AnyAsync(x => x.GatewayOrderId == disputeOrderId && x.Mode == mode && x.CashfreeCredentialId > 0, ct))
+                        return WebhookScope.Hospital;
+
+                    if (await _db.SubscriptionPurchases.AsNoTracking()
+                        .AnyAsync(x => x.GatewayOrderId == disputeOrderId && x.GatewayMode == mode, ct))
+                        return WebhookScope.Cms;
+
+                    if (disputeOrderId.StartsWith("cms-", StringComparison.OrdinalIgnoreCase))
+                        return WebhookScope.Cms;
+                }
+
                 return WebhookScope.Cms;
             }
 
             if (!string.IsNullOrWhiteSpace(orderId))
             {
-                if (orderId.StartsWith("cms-", StringComparison.OrdinalIgnoreCase))
-                    return WebhookScope.Cms;
-
                 if (await _db.HospitalPaymentOrders.AsNoTracking()
                     .AnyAsync(x => x.GatewayOrderId == orderId && x.Mode == mode && x.CashfreeCredentialId > 0, ct))
                     return WebhookScope.Hospital;
 
                 if (await _db.SubscriptionPurchases.AsNoTracking()
                     .AnyAsync(x => x.GatewayOrderId == orderId && x.GatewayMode == mode, ct))
+                    return WebhookScope.Cms;
+
+                if (orderId.StartsWith("cms-", StringComparison.OrdinalIgnoreCase))
                     return WebhookScope.Cms;
             }
 

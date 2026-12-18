@@ -47,8 +47,12 @@ public sealed class HospitalPaymentOrderService
 
     public Task<IActionResult> CreateAsync(
         int hospitalId, Billing bill, decimal? amount, string? idempotencyKey)
+        => CreateAsync(hospitalId, bill, amount, idempotencyKey, CancellationToken.None);
+
+    public Task<IActionResult> CreateAsync(
+        int hospitalId, Billing bill, decimal? amount, string? idempotencyKey, CancellationToken ct)
         => CreateCoreAsync(hospitalId, bill, amount, idempotencyKey,
-            false, null, null, CancellationToken.None);
+            false, null, null, ct);
 
     // A QR uses the same order and invoice reservation, not a second QR ledger.
     // The caller must authorize the invoice and use a stable idempotency key.
@@ -544,6 +548,20 @@ public sealed class HospitalPaymentOrderService
             _db.ChangeTracker.Clear();
             throw;
         }
+        catch (DbUpdateException ex) when (ex.InnerException is MySqlConnector.MySqlException mySqlEx && mySqlEx.Number is 1205 or 1213)
+        {
+            _db.ChangeTracker.Clear();
+            _logger.LogWarning(ex,
+                "Transient database lock conflict reserving Cashfree payment order. HospitalId={HospitalId}, BillingId={BillingId}, AppointmentId={AppointmentId}, MySqlNumber={MySqlNumber}",
+                hospitalId, bill.Id, appointmentId, mySqlEx.Number);
+            return new ObjectResult(new
+            {
+                message = "Payment reservation is temporarily busy. Please retry creating the payment order."
+            })
+            {
+                StatusCode = 503
+            };
+        }
         catch (MySqlConnector.MySqlException ex) when (ex.Number is 1205 or 1213)
         {
             _db.ChangeTracker.Clear();
@@ -558,12 +576,35 @@ public sealed class HospitalPaymentOrderService
                 StatusCode = 503
             };
         }
+        catch (DbUpdateException ex) when (ex.InnerException is MySqlConnector.MySqlException mySqlEx && mySqlEx.Number == 1062)
+        {
+            _db.ChangeTracker.Clear();
+            if (idempotencyKey != null && !appointmentId.HasValue)
+            {
+                var existing = await _db.HospitalPaymentOrders.AsNoTracking()
+                    .FirstOrDefaultAsync(x => x.HospitalId == hospitalId && x.IdempotencyKey == idempotencyKey, ct);
+                if (existing != null)
+                {
+                    return ReuseExistingOrder(hospitalId, bill, amount, existing, qr);
+                }
+            }
+
+            _logger.LogWarning(ex,
+                "Duplicate constraint conflict reserving hospital Cashfree order. HospitalId={HospitalId}, BillingId={BillingId}, AppointmentId={AppointmentId}, MySqlNumber={MySqlNumber}",
+                hospitalId, bill.Id, appointmentId, mySqlEx.Number);
+            return new ConflictObjectResult(new
+            {
+                message = "A concurrent payment request already exists for this invoice. Refresh payment status before retrying."
+            });
+        }
         catch (Exception ex)
         {
             _db.ChangeTracker.Clear();
+            var inner = ex.InnerException;
+            var mySqlEx = ex as MySqlConnector.MySqlException ?? inner as MySqlConnector.MySqlException;
             _logger.LogError(ex,
-                "Failed to reserve hospital Cashfree payment order before gateway call. HospitalId={HospitalId}, BillingId={BillingId}, AppointmentId={AppointmentId}",
-                hospitalId, bill.Id, appointmentId);
+                "Failed to reserve hospital Cashfree payment order before gateway call. HospitalId={HospitalId}, BillingId={BillingId}, AppointmentId={AppointmentId}, ErrorType={ErrorType}, InnerErrorType={InnerErrorType}, MySqlNumber={MySqlNumber}",
+                hospitalId, bill.Id, appointmentId, ex.GetType().Name, inner?.GetType().Name, mySqlEx?.Number);
             return new ObjectResult(new
             {
                 message = "Unable to reserve hospital payment order. Check server logs before retrying."

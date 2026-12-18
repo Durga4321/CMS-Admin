@@ -1482,12 +1482,11 @@ public class AppDbContext
 
             entity.HasIndex(x => x.BillingId);
 
-            // Change #18: One billing-ledger credit per Razorpay payment ID.
-            // Other payment methods may legitimately reuse a reference.
+            // Preserve non-unique lookup index: manual Cash/Card/UPI notes like
+            // "Cash received at counter" legitimately repeat across invoices, while
+            // Cashfree uniqueness is enforced by HospitalPaymentTransactions.
             entity.HasIndex(x => x.ReferenceNumber)
-                .IsUnique()
-                .HasDatabaseName("UX_BillingPaymentTransactions_RazorpayReference")
-                ;
+                .HasDatabaseName("IX_BillingPaymentTransactions_ReferenceNumber");
 
             entity.HasOne(x => x.Billing)
                 .WithMany(x => x.PaymentTransactions)

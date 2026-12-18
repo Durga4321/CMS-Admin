@@ -101,25 +101,131 @@ public sealed class CmsSubscriptionWebhookProcessor
         var eventId = "cashfree:" + Convert.ToHexString(SHA256.HashData(rawBytes));
 
         string eventType;
+        bool isHospitalOwnedEvent = false;
+        bool isSyntheticTest = false;
+        bool hasCmsEntityMatch = false;
+        string? parsedOrderId = null;
+        string? parsedRefundId = null;
+        string? parsedDisputeId = null;
         try
         {
             using var document = JsonDocument.Parse(rawBody);
-            if (document.RootElement.ValueKind != JsonValueKind.Object ||
-                !document.RootElement.TryGetProperty("type", out var eventElement) ||
-                eventElement.ValueKind != JsonValueKind.String)
+            var root = document.RootElement;
+            if (!CashfreeWebhookRequestReader.TryReadEventType(root, out eventType))
             {
-                return new BadRequestObjectResult(new { message = "Cashfree event type is missing." });
+                return new BadRequestObjectResult(new { message = "Cashfree event type is missing or conflicting." });
             }
 
-            eventType = eventElement.GetString() ?? "";
-            if (string.IsNullOrWhiteSpace(eventType) || eventType.Length > 100)
+            isSyntheticTest = CashfreeWebhookRequestReader.IsSyntheticTestEvent(root, eventType);
+
+            if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
             {
-                return new BadRequestObjectResult(new { message = "Invalid Cashfree event type." });
+                if (data.TryGetProperty("order", out var orderObj) && orderObj.ValueKind == JsonValueKind.Object)
+                    parsedOrderId = ReadJsonString(orderObj, "order_id");
+
+                if (data.TryGetProperty("refund", out var refundObj) && refundObj.ValueKind == JsonValueKind.Object)
+                {
+                    parsedRefundId = ReadJsonString(refundObj, "refund_id");
+                    parsedOrderId ??= ReadJsonString(refundObj, "order_id");
+                }
+
+                if (data.TryGetProperty("dispute", out var disputeObj) && disputeObj.ValueKind == JsonValueKind.Object)
+                {
+                    parsedDisputeId = ReadJsonString(disputeObj, "dispute_id");
+                    parsedOrderId ??= ReadJsonString(disputeObj, "order_id");
+                }
+                else
+                {
+                    parsedDisputeId ??= ReadJsonString(data, "dispute_id");
+                }
+
+                if (string.Equals(eventType, "PAYMENT_LINK_EVENT", StringComparison.Ordinal))
+                {
+                    isHospitalOwnedEvent = true;
+                }
             }
         }
         catch (JsonException)
         {
             return new BadRequestObjectResult(new { message = "Invalid Cashfree webhook JSON." });
+        }
+
+        if (isSyntheticTest)
+        {
+            _logger.LogInformation(
+                "Acknowledged verified Cashfree dashboard test webhook on CMS endpoint. Mode={Mode}, EventType={EventType}, EventId={EventId}",
+                mode, eventType, eventId);
+            return new OkObjectResult(new
+            {
+                received = true,
+                ignored = true,
+                scope = "CmsTestPing",
+                mode,
+                eventId,
+                eventType,
+                message = "Verified Cashfree test webhook acknowledged."
+            });
+        }
+
+        if (!string.IsNullOrWhiteSpace(parsedOrderId))
+        {
+            hasCmsEntityMatch = await _db.SubscriptionPurchases.AsNoTracking()
+                .AnyAsync(x => x.GatewayOrderId == parsedOrderId && x.GatewayMode == mode, ct);
+        }
+
+        if (!hasCmsEntityMatch && !string.IsNullOrWhiteSpace(parsedRefundId))
+        {
+            hasCmsEntityMatch = await _db.CmsSubscriptionRefunds.AsNoTracking()
+                .AnyAsync(x => x.GatewayRefundId == parsedRefundId && x.Mode == mode, ct);
+        }
+
+        if (!hasCmsEntityMatch && !string.IsNullOrWhiteSpace(parsedDisputeId))
+        {
+            hasCmsEntityMatch = await _db.CmsSubscriptionDisputes.AsNoTracking()
+                .AnyAsync(x => x.GatewayDisputeId == parsedDisputeId && x.Mode == mode, ct);
+        }
+
+        if (!hasCmsEntityMatch)
+        {
+            if (!isHospitalOwnedEvent && !string.IsNullOrWhiteSpace(parsedOrderId))
+            {
+                isHospitalOwnedEvent = await _db.HospitalPaymentOrders.AsNoTracking()
+                    .AnyAsync(x => x.GatewayOrderId == parsedOrderId && x.Mode == mode && x.CashfreeCredentialId > 0, ct);
+            }
+
+            if (!isHospitalOwnedEvent && !string.IsNullOrWhiteSpace(parsedRefundId))
+            {
+                isHospitalOwnedEvent = await _db.HospitalPaymentRefunds.AsNoTracking()
+                    .AnyAsync(x => x.GatewayRefundId == parsedRefundId && x.Mode == mode, ct);
+            }
+
+            if (!isHospitalOwnedEvent && !string.IsNullOrWhiteSpace(parsedDisputeId))
+            {
+                isHospitalOwnedEvent = await _db.HospitalPaymentDisputes.AsNoTracking()
+                    .AnyAsync(x => x.Provider == "Cashfree" && x.Mode == mode && x.GatewayDisputeId == parsedDisputeId, ct);
+            }
+
+            if (isHospitalOwnedEvent ||
+                eventType is "PAYMENT_SUCCESS_WEBHOOK" or "PAYMENT_FAILED_WEBHOOK" or "PAYMENT_USER_DROPPED_WEBHOOK" or "REFUND_STATUS_WEBHOOK" ||
+                IsDisputeNotification(eventType))
+            {
+                var scope = isHospitalOwnedEvent ? "Hospital" : "Unmatched";
+                _logger.LogInformation(
+                    "Ignored verified webhook on CMS subscription endpoint without mutating records. Scope={Scope}, Mode={Mode}, EventType={EventType}, EventId={EventId}",
+                    scope, mode, eventType, eventId);
+                return new OkObjectResult(new
+                {
+                    received = true,
+                    ignored = true,
+                    scope,
+                    mode,
+                    eventId,
+                    eventType,
+                    message = isHospitalOwnedEvent
+                        ? "Webhook belongs to hospital payments and was acknowledged without modifying CMS or hospital records."
+                        : "Authenticated webhook did not match any CMS subscription record and was acknowledged safely."
+                });
+            }
         }
 
         var existing = await _db.CmsPaymentWebhookEvents
@@ -266,6 +372,9 @@ public sealed class CmsSubscriptionWebhookProcessor
             };
         }
 
+        if (eventType is "PAYMENT_FAILED_WEBHOOK" or "PAYMENT_USER_DROPPED_WEBHOOK")
+            return await RecordFailedPaymentWebhookAsync(recordId, eventId, eventType, duplicate, ct);
+
         if (eventType != "PAYMENT_SUCCESS_WEBHOOK")
         {
             return new OkObjectResult(new
@@ -372,6 +481,23 @@ public sealed class CmsSubscriptionWebhookProcessor
                 processingStatus = "Processed",
                 reconciliation = result,
                 message = "Cashfree webhook reconciled; check purchase status for payment mode and activation details."
+            });
+        }
+
+        if (result is "PaymentAmountMismatch" or "InvalidPaymentCurrency")
+        {
+            _logger.LogWarning(
+                "CMS Cashfree webhook rejected due to amount or currency mismatch. EventId={EventId}, Result={Result}",
+                eventId,
+                result);
+
+            return new ConflictObjectResult(new
+            {
+                received = false,
+                duplicate,
+                eventId,
+                processingStatus = result,
+                message = "Webhook payment amount or currency does not match the subscription purchase."
             });
         }
 
@@ -895,6 +1021,110 @@ public sealed class CmsSubscriptionWebhookProcessor
             NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out number))
             return number;
         return null;
+    }
+
+    private async Task<IActionResult> RecordFailedPaymentWebhookAsync(
+        long recordId,
+        string eventId,
+        string eventType,
+        bool duplicate,
+        CancellationToken ct)
+    {
+        var webhook = await _db.CmsPaymentWebhookEvents
+            .FirstOrDefaultAsync(x => x.Id == recordId, ct);
+        if (webhook == null)
+        {
+            return new ObjectResult(new { received = false, message = "Webhook record could not be retrieved." })
+            {
+                StatusCode = StatusCodes.Status503ServiceUnavailable
+            };
+        }
+
+        if (webhook.ProcessingStatus == "Processed")
+        {
+            return new OkObjectResult(new
+            {
+                received = true,
+                duplicate = true,
+                eventId,
+                eventType,
+                processingStatus = "Processed",
+                message = "Failed payment webhook already processed."
+            });
+        }
+
+        string? orderId = null;
+        string failureReason = eventType == "PAYMENT_USER_DROPPED_WEBHOOK"
+            ? "Checkout was closed or cancelled before completing payment."
+            : "Payment failed at Cashfree.";
+
+        try
+        {
+            using var document = JsonDocument.Parse(webhook.PayloadJson);
+            if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("data", out var data) &&
+                data.ValueKind == JsonValueKind.Object)
+            {
+                if (data.TryGetProperty("order", out var orderObj) && orderObj.ValueKind == JsonValueKind.Object)
+                    orderId = ReadJsonString(orderObj, "order_id");
+
+                if (data.TryGetProperty("payment", out var paymentObj) && paymentObj.ValueKind == JsonValueKind.Object)
+                {
+                    var message = ReadJsonString(paymentObj, "payment_message");
+                    if (!string.IsNullOrWhiteSpace(message))
+                        failureReason = message.Trim();
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            return new BadRequestObjectResult(new { message = "Invalid Cashfree webhook JSON." });
+        }
+
+        if (failureReason.Length > 500)
+            failureReason = failureReason[..500];
+
+        if (!string.IsNullOrWhiteSpace(orderId))
+        {
+            await using var tx = await _db.Database.BeginTransactionAsync(
+                System.Data.IsolationLevel.Serializable, ct);
+
+            var purchase = await _db.SubscriptionPurchases
+                .FirstOrDefaultAsync(x =>
+                    x.GatewayOrderId == orderId &&
+                    x.GatewayMode == webhook.Mode &&
+                    x.CashfreeCredentialId > 0 &&
+                    x.RazorpayCredentialId == null, ct);
+
+            if (purchase != null && purchase.CanRequestPaymentResume)
+            {
+                purchase.PaymentStatus = "Failed";
+                purchase.PaymentFailureReason = failureReason;
+            }
+
+            webhook.ProcessingStatus = "Processed";
+            webhook.AttemptCount++;
+            webhook.ProcessedAt ??= DateTime.UtcNow;
+            await _db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        else
+        {
+            webhook.ProcessingStatus = "Processed";
+            webhook.AttemptCount++;
+            webhook.ProcessedAt ??= DateTime.UtcNow;
+            await _db.SaveChangesAsync(ct);
+        }
+
+        return new OkObjectResult(new
+        {
+            received = true,
+            duplicate,
+            eventId,
+            eventType,
+            processingStatus = "Processed",
+            message = "Failed payment webhook recorded."
+        });
     }
 
     private static string? ReadJsonString(JsonElement element, string name)

@@ -443,7 +443,11 @@ export function ManualPaymentModal({ invoice, onClose, onSubmit, canPay = true, 
       setBill(fresh);
       const figures = checkoutAmounts(fresh);
       const ordersData = ordersResult.status === 'fulfilled' ? unwrapPaymentData(ordersResult.value) : null;
-      if (ordersData) setBillingOrders(ordersData);
+      if (ordersData) {
+        setBillingOrders(ordersData);
+      } else if (ordersResult.status === 'rejected' && (ordersResult.reason?.status ?? 0) >= 500) {
+        setError(ordersResult.reason?.message || 'Unable to check existing online payment requests. Verify invoice status before recording payment.');
+      }
       const initialAmount = ordersData?.reservedAmount > 0 && ordersData?.availableAmount != null
         ? Math.max(0, Math.min(figures.balance, Number(ordersData.availableAmount)))
         : figures.balance;
@@ -704,7 +708,11 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
       setInstructions(current => current ?? fallbackInstructions);
       const figures = checkoutAmounts(fresh);
       const ordersData = ordersResult.status === 'fulfilled' ? unwrapPaymentData(ordersResult.value) : null;
-      if (ordersData) setBillingOrders(ordersData);
+      if (ordersData) {
+        setBillingOrders(ordersData);
+      } else if (ordersResult.status === 'rejected' && (ordersResult.reason?.status ?? 0) >= 500) {
+        setError(ordersResult.reason?.message || 'Unable to load existing Cashfree payment requests. Refresh or check server logs before retrying.');
+      }
       const initialAmount = ordersData?.availableAmount > 0 && ordersData.availableAmount < figures.balance
         ? Number(ordersData.availableAmount) : figures.balance;
       setAmount(initialAmount.toFixed(2));
