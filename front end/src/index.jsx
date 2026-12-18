@@ -6,6 +6,14 @@ import reportWebVitals from './reportWebVitals';
 import { createApiFetch } from "./config/api";
 import { applySavedTheme, startThemeSync } from "./theme/theme";
 
+if (
+  typeof window !== 'undefined' &&
+  /^www\.pulseleef\.com$/i.test(window.location?.hostname || '')
+) {
+  const canonicalUrl = `https://pulseleef.com${window.location.pathname}${window.location.search}${window.location.hash}`;
+  window.location.replace(canonicalUrl);
+}
+
 window.fetch = createApiFetch(window.fetch.bind(window));
 
 applySavedTheme();

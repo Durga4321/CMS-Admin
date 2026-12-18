@@ -139,6 +139,7 @@ builder.Services.AddScoped<HospitalPaymentRecoveryExecutor>();
 
 builder.Services.AddScoped<CmsSubscriptionCashfreeService>();
 builder.Services.AddScoped<CmsCashfreeWebhookVerifier>();
+builder.Services.AddScoped<CmsSubscriptionWebhookProcessor>();
 builder.Services.AddScoped<CmsCashfreePaymentReconciliationService>();
 builder.Services.AddScoped<CmsCashfreeReconciliationService>();
 builder.Services.AddScoped<CmsSettlementReconciliationService>();

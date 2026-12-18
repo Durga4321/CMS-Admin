@@ -469,4 +469,349 @@ public sealed class HospitalPaymentWebhookService
         await tx.CommitAsync(ct);
         return new("StoredPendingReview", "Authenticated notification stored; financial outcome pending.", row.Id, true);
     }
+
+    /// <summary>
+    /// Processes a signature-verified hospital Cashfree webhook payload for either
+    /// the legacy hospital route or the unified Cashfree webhook endpoint.
+    /// </summary>
+    public async Task<Microsoft.AspNetCore.Mvc.IActionResult> ProcessWebhookAsync(
+        string mode,
+        byte[] raw,
+        string timestamp,
+        string signature,
+        HospitalPaymentLinkService linkService,
+        CancellationToken ct = default)
+    {
+        if (mode is not ("Test" or "Live"))
+            return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+
+        if (!_allocation.IsFinancialEnvironmentAllowed(mode))
+        {
+            return new Microsoft.AspNetCore.Mvc.ObjectResult(new
+            {
+                received = false,
+                message = "Webhook mode does not match the configured financial environment."
+            })
+            {
+                StatusCode = 503
+            };
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            var type = Text(root, "type");
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("data", out var data) ||
+                data.ValueKind != JsonValueKind.Object)
+                return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+
+            if (type != null && (type.StartsWith("DISPUTE_", StringComparison.Ordinal) ||
+                type.StartsWith("CHARGEBACK_", StringComparison.Ordinal)))
+            {
+                var disputeData = data.TryGetProperty("dispute", out var nested) &&
+                    nested.ValueKind == JsonValueKind.Object ? nested : data;
+                var disputeId = Text(disputeData, "dispute_id");
+                var paymentHint = Text(disputeData, "cf_payment_id");
+                if (!ValidId(disputeId))
+                    return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+
+                var matches = await _db.HospitalPaymentDisputes.AsNoTracking().Where(x =>
+                    x.Provider == "Cashfree" && x.Mode == mode &&
+                    x.GatewayDisputeId == disputeId).Take(2).ToListAsync(ct);
+                if (matches.Count > 1)
+                    return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+
+                int candidateHospitalId;
+                if (matches.Count == 1)
+                {
+                    var dispute = matches[0];
+                    if (dispute.CashfreeCredentialId is null or <= 0 ||
+                        (paymentHint != null && paymentHint != dispute.GatewayPaymentId))
+                        return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+                    candidateHospitalId = dispute.HospitalId;
+                }
+                else
+                {
+                    if (!ValidId(paymentHint))
+                        return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+                    var orderHint = Text(disputeData, "order_id");
+                    if (orderHint != null && !ValidId(orderHint))
+                        return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+
+                    var candidates = await (
+                        from capture in _db.HospitalPaymentTransactions.AsNoTracking()
+                        join original in _db.HospitalPaymentOrders.AsNoTracking()
+                            on capture.HospitalPaymentOrderId equals (long?)original.Id
+                        where capture.Mode == mode && capture.Status == "Captured" &&
+                            capture.PaymentSource == "Order" && capture.HospitalPaymentQrId == null &&
+                            capture.GatewayPaymentId == paymentHint &&
+                            original.HospitalId == capture.HospitalId && original.Mode == mode &&
+                            original.Status == "Captured" && original.CashfreeCredentialId > 0 &&
+                            original.GatewayPaymentId == capture.GatewayPaymentId &&
+                            original.GatewayOrderId == capture.GatewayOrderId &&
+                            (orderHint == null || original.GatewayOrderId == orderHint)
+                        select capture.HospitalId).Take(2).ToListAsync(ct);
+                    if (candidates.Count != 1)
+                        return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+                    candidateHospitalId = candidates[0];
+                }
+
+                var receipt = await ReceiveDisputeAsync(
+                    candidateHospitalId, mode, disputeId!, raw, timestamp, signature, ct);
+                if (receipt.Status == "Unauthorized") return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+                if (receipt.Status == "Invalid") return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+                if (!receipt.Persisted || !receipt.EventId.HasValue ||
+                    receipt.Status is not ("StoredPendingReview" or "AlreadyStored"))
+                {
+                    return new Microsoft.AspNetCore.Mvc.ObjectResult(new { received = false, status = receipt.Status })
+                    {
+                        StatusCode = 503
+                    };
+                }
+
+                return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                {
+                    received = true,
+                    stored = true,
+                    duplicate = receipt.Duplicate,
+                    eventId = receipt.EventId,
+                    status = receipt.Status,
+                    financialProcessingConfirmed = false
+                });
+            }
+
+            if (type == "PAYMENT_LINK_EVENT")
+            {
+                var linkPayload = data.TryGetProperty("payment_link", out var nestedLink) &&
+                    nestedLink.ValueKind == JsonValueKind.Object ? nestedLink : data;
+                var linkId = Text(linkPayload, "link_id") ?? Text(data, "link_id");
+                if (!ValidId(linkId))
+                    return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+
+                var links = await _db.HospitalPaymentLinks.AsNoTracking().Where(x =>
+                    x.Provider == "Cashfree" && x.Mode == mode &&
+                    x.GatewayLinkId == linkId && x.CashfreeCredentialId > 0).Take(2).ToListAsync(ct);
+                if (links.Count != 1)
+                    return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+
+                var link = links[0];
+                if (!await _gateway.VerifyWebhookSignatureAsync(link.HospitalId, mode, raw,
+                    timestamp, signature, link.CashfreeCredentialId!.Value, ct))
+                    return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+
+                var cfLinkId = Text(linkPayload, "cf_link_id") ?? Text(data, "cf_link_id");
+                if (link.CfLinkId != null && cfLinkId != link.CfLinkId)
+                    return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+
+                var linkStatus = Text(linkPayload, "link_status") ?? Text(data, "link_status");
+                if (linkStatus is not ("PAID" or "EXPIRED" or "CANCELLED"))
+                {
+                    return new Microsoft.AspNetCore.Mvc.ObjectResult(new { received = false, status = "AwaitingReconciliation" })
+                    {
+                        StatusCode = 503
+                    };
+                }
+
+                var linkEventLog = await RecordOrderOrLinkEventAsync(
+                    link.HospitalId, link.BranchId, link.BillingId, mode, link.CashfreeCredentialId!.Value,
+                    type, HospitalPaymentWebhookEvent.CategoryPaymentLink, link.GatewayOrderId,
+                    link.GatewayPaymentId, link.GatewayLinkId, link.HospitalPaymentOrderId, link.Id,
+                    link.Amount, raw, timestamp, ct);
+
+                var linkResponse = await ReconcileLinkWebhookInternalAsync(link, linkService, ct);
+                if (linkResponse is Microsoft.AspNetCore.Mvc.OkObjectResult)
+                    await MarkOrderOrLinkWebhookProcessedAsync(linkEventLog.EventId, ct);
+                return linkResponse;
+            }
+
+            if (!data.TryGetProperty("order", out var orderData))
+                return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+            var gatewayOrderId = Text(orderData, "order_id");
+            if (!ValidId(gatewayOrderId))
+                return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+
+            var orders = await _db.HospitalPaymentOrders.AsNoTracking().Where(x =>
+                x.GatewayOrderId == gatewayOrderId && x.Mode == mode && x.CashfreeCredentialId > 0).Take(2).ToListAsync(ct);
+            if (orders.Count != 1)
+                return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+
+            var order = orders[0];
+            if (!await _gateway.VerifyWebhookSignatureAsync(order.HospitalId, mode, raw,
+                timestamp, signature, order.CashfreeCredentialId!.Value, ct))
+                return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+
+            if (type is "PAYMENT_FAILED_WEBHOOK" or "PAYMENT_USER_DROPPED_WEBHOOK")
+            {
+                var failedLog = await RecordOrderOrLinkEventAsync(
+                    order.HospitalId, order.BranchId, order.BillingId, mode, order.CashfreeCredentialId!.Value,
+                    type, HospitalPaymentWebhookEvent.CategoryPayment, gatewayOrderId, null, null,
+                    order.Id, null, order.Amount, raw, timestamp, ct);
+                return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                {
+                    received = true,
+                    mode,
+                    duplicate = failedLog.Duplicate,
+                    eventId = failedLog.EventId
+                });
+            }
+
+            if (type != "PAYMENT_SUCCESS_WEBHOOK")
+                return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+            if (!data.TryGetProperty("payment", out var payment))
+                return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+
+            var paymentId = Text(payment, "cf_payment_id");
+            if (!ValidId(paymentId) || Text(payment, "payment_status") != "SUCCESS")
+                return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+
+            var mappedLinks = await _db.HospitalPaymentLinks.AsNoTracking().Where(x =>
+                x.HospitalPaymentOrderId == order.Id).Take(2).ToListAsync(ct);
+            if (mappedLinks.Count > 0)
+            {
+                if (order.IdempotencyKey?.StartsWith("appt:", StringComparison.OrdinalIgnoreCase) == true ||
+                    await _db.PatientAppointmentPayments.AsNoTracking()
+                        .AnyAsync(x => x.HospitalLocalOrderId == order.LocalOrderId, ct))
+                {
+                    return new Microsoft.AspNetCore.Mvc.ObjectResult(new { received = false, status = "ReviewRequired" })
+                    {
+                        StatusCode = 503
+                    };
+                }
+                if (mappedLinks.Count != 1)
+                    return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+                var link = mappedLinks[0];
+                if (link.Provider != "Cashfree" || link.HospitalId != order.HospitalId ||
+                    link.Mode != mode || link.CashfreeCredentialId != order.CashfreeCredentialId ||
+                    link.BillingId != order.BillingId || link.GatewayOrderId != order.GatewayOrderId ||
+                    link.GatewayPaymentId != paymentId || link.Amount != order.Amount)
+                    return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+
+                return await ReconcileLinkWebhookInternalAsync(link, linkService, ct);
+            }
+
+            var appointmentOwned = await _db.PatientAppointmentPayments.AsNoTracking()
+                .AnyAsync(x => x.HospitalLocalOrderId == order.LocalOrderId, ct);
+            if (appointmentOwned || order.IdempotencyKey?.StartsWith("appt:", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                var receipt = await ReceiveAppointmentPaymentAsync(
+                    order.HospitalId, mode, gatewayOrderId!, raw, timestamp, signature, ct);
+                if (receipt.Status == "Unauthorized") return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+                if (receipt.Status == "Invalid") return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+                if (!receipt.Persisted || !receipt.EventId.HasValue)
+                {
+                    return new Microsoft.AspNetCore.Mvc.ObjectResult(new { received = false, status = receipt.Status })
+                    {
+                        StatusCode = 503
+                    };
+                }
+
+                var currentOrder = await _db.HospitalPaymentOrders.AsNoTracking()
+                    .SingleOrDefaultAsync(x => x.Id == order.Id && x.HospitalId == order.HospitalId, ct);
+                if (receipt.Status == "Processed" && currentOrder != null &&
+                    currentOrder.Mode == mode && currentOrder.GatewayPaymentId == paymentId &&
+                    await _allocation.HasExactOrderAllocationAsync(currentOrder, ct))
+                {
+                    return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                    {
+                        received = true,
+                        stored = true,
+                        eventId = receipt.EventId,
+                        duplicate = receipt.Duplicate,
+                        status = receipt.Status,
+                        mode,
+                        isSandbox = mode == "Test",
+                        financialProcessingConfirmed = true,
+                        realPaymentConfirmed = mode == "Live"
+                    });
+                }
+
+                return new Microsoft.AspNetCore.Mvc.ObjectResult(new
+                {
+                    received = false,
+                    stored = true,
+                    eventId = receipt.EventId,
+                    status = receipt.Status,
+                    financialProcessingConfirmed = false
+                })
+                {
+                    StatusCode = 503
+                };
+            }
+
+            var orderEventLog = await RecordOrderOrLinkEventAsync(
+                order.HospitalId, order.BranchId, order.BillingId, mode, order.CashfreeCredentialId!.Value,
+                type, HospitalPaymentWebhookEvent.CategoryPayment, gatewayOrderId, paymentId, null,
+                order.Id, null, order.Amount, raw, timestamp, ct);
+
+            var allocation = await _allocation.VerifyAndAllocateOrderAsync(order, paymentId, ct);
+            if (allocation.StatusCode == 200)
+            {
+                await MarkOrderOrLinkWebhookProcessedAsync(orderEventLog.EventId, ct);
+                return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                {
+                    received = true,
+                    mode,
+                    duplicate = orderEventLog.Duplicate,
+                    eventId = orderEventLog.EventId,
+                    isSandbox = mode == "Test",
+                    financialProcessingConfirmed = true,
+                    realPaymentConfirmed = mode == "Live"
+                });
+            }
+
+            return new Microsoft.AspNetCore.Mvc.ObjectResult(new { received = false, status = "ReviewRequired" })
+            {
+                StatusCode = 503
+            };
+        }
+        catch (JsonException)
+        {
+            return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Cashfree hospital webhook processing failed. Mode={Mode}", mode);
+            return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+        }
+    }
+
+    private static async Task<Microsoft.AspNetCore.Mvc.IActionResult> ReconcileLinkWebhookInternalAsync(
+        HospitalPaymentLink link,
+        HospitalPaymentLinkService service,
+        CancellationToken ct)
+    {
+        var result = await service.ReconcileAsync(link.HospitalId, link.Id, ct);
+        if (result is Microsoft.AspNetCore.Mvc.OkObjectResult ok && ok.Value != null)
+        {
+            var body = JsonSerializer.SerializeToElement(ok.Value);
+            if (body.ValueKind == JsonValueKind.Object)
+            {
+                var isConfirmed = body.TryGetProperty("paymentConfirmed", out var confirmed) &&
+                    confirmed.ValueKind == JsonValueKind.True;
+                var isReleased = body.TryGetProperty("reservationReleased", out var released) &&
+                    released.ValueKind == JsonValueKind.True;
+                if (isConfirmed || isReleased)
+                {
+                    return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                    {
+                        received = true,
+                        mode = link.Mode,
+                        isSandbox = link.Mode == "Test",
+                        financialProcessingConfirmed = isConfirmed,
+                        reservationReleased = isReleased,
+                        realPaymentConfirmed = isConfirmed && link.Mode == "Live"
+                    });
+                }
+            }
+        }
+        return new Microsoft.AspNetCore.Mvc.ObjectResult(new { received = false, status = "ReviewRequired" })
+        {
+            StatusCode = 503
+        };
+    }
 }

@@ -231,6 +231,13 @@ export const readCheckoutOrder = response => {
 };
 export const runVerifiedCheckout = async ({ response, verify, load = loadCashfree }) => {
   const { options } = readCheckoutOrder(response);
+  if (
+    options.mode === 'production' &&
+    typeof window !== 'undefined' &&
+    /^www\.pulseleef\.com$/i.test(window.location?.hostname || '')
+  ) {
+    throw new Error('Cashfree live checkout must open from https://pulseleef.com. Redirecting to the verified domain.');
+  }
   const Cashfree = await load();
   const result = await Cashfree({ mode: options.mode }).checkout({ paymentSessionId: options.paymentSessionId, redirectTarget: '_modal' });
   if (result?.error) throw new Error(result.error.message || 'Checkout was not completed. Check payment status before retrying.');
@@ -276,7 +283,17 @@ export const desktopQrClientContext = (nav = typeof navigator !== 'undefined' ? 
   else if (/linux/i.test(platform) && !/android/i.test(ua)) desktopOs = 'linux';
   return { desktopBrowser, desktopOs };
 };
-export const verifyHospitalPayment = (body) => paymentApi('POST hospital-payments/verify', { body });
+export const verifyHospitalPayment = (body) => {
+  const localOrderId = String(body?.localOrderId || '').trim();
+  if (!localOrderId) {
+    return Promise.reject(
+      new Error('Cashfree payment order has not been created yet. Complete payment first before verifying status.')
+    );
+  }
+  return paymentApi('POST hospital-payments/verify', {
+    body: { ...body, localOrderId },
+  });
+};
 export const reconcileHospitalRefund = (refundId) => paymentApi('POST hospital-payments/refunds/{refundId}/reconcile', { params: { refundId } });
 export const createCmsPaymentOrder = (purchaseId) => paymentApi('POST cms/subscription-payments/create-order/{purchaseId}', { params: { purchaseId } });
 export const resumeCmsSubscriptionPayment = (purchaseId) => paymentApi('POST cms/subscription-payments/{purchaseId}/resume', { params: { purchaseId } });

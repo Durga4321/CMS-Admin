@@ -45,6 +45,7 @@ import { fetchScheduleSettings, getCachedScheduleSlotDuration } from "../../util
 import {
   createHospitalPaymentOrder,
   fetchAppointmentPaymentContext,
+  fetchHospitalBillingOrders,
   readCheckoutOrder,
   runVerifiedCheckout,
   unwrapPaymentData,
@@ -1180,20 +1181,50 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
   };
 
   const verifyOrFinalizeCashfreeAttempt = async (attempt, branchNameForAppointment, vitals) => {
-    const verified = unwrapPaymentData(
-      await verifyHospitalPayment({ localOrderId: attempt.localOrderId })
-    );
-    const gatewayPaymentId = verified?.gatewayPaymentId ?? verified?.GatewayPaymentId ?? "";
-    if (verified?.paymentConfirmed === true && gatewayPaymentId) {
-      finalizeConfirmedBooking({
-        appointmentRecord: attempt.reservationRecord,
-        confirmedMode: verified?.mode ? `Cashfree (${verified.mode})` : "Cashfree",
-        transactionId: gatewayPaymentId,
-        paidAmount: attempt.amount,
-        branchNameForAppointment,
-        vitals,
-      });
-      return true;
+    let targetLocalOrderId = String(attempt?.localOrderId || "").trim();
+
+    if (!targetLocalOrderId && attempt?.billingId) {
+      try {
+        const billingSummary = unwrapPaymentData(
+          await fetchHospitalBillingOrders(Number(attempt.billingId))
+        );
+        const orders = Array.isArray(billingSummary?.orders) ? billingSummary.orders : [];
+        const recoverableOrder = orders.find(
+          (item) => item?.localOrderId && !item?.isQrOrder && item?.canVerify
+        );
+        if (recoverableOrder?.localOrderId) {
+          targetLocalOrderId = String(recoverableOrder.localOrderId).trim();
+          setPendingPayment((prev) =>
+            prev && prev.appointmentId === attempt.appointmentId
+              ? {
+                  ...prev,
+                  localOrderId: targetLocalOrderId,
+                  order: recoverableOrder.canResumeCheckout ? recoverableOrder : prev.order,
+                }
+              : prev
+          );
+        }
+      } catch {
+        // Fall through to appointment payment context check when billing orders lookup is unavailable.
+      }
+    }
+
+    if (targetLocalOrderId) {
+      const verified = unwrapPaymentData(
+        await verifyHospitalPayment({ localOrderId: targetLocalOrderId })
+      );
+      const gatewayPaymentId = verified?.gatewayPaymentId ?? verified?.GatewayPaymentId ?? "";
+      if (verified?.paymentConfirmed === true && gatewayPaymentId) {
+        finalizeConfirmedBooking({
+          appointmentRecord: attempt.reservationRecord,
+          confirmedMode: verified?.mode ? `Cashfree (${verified.mode})` : "Cashfree",
+          transactionId: gatewayPaymentId,
+          paidAmount: attempt.amount,
+          branchNameForAppointment,
+          vitals,
+        });
+        return true;
+      }
     }
 
     const context = unwrapPaymentData(await fetchAppointmentPaymentContext(attempt.appointmentId));
@@ -1229,7 +1260,9 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
         {}
       );
       if (!confirmed) {
-        const text = "Cashfree payment has not been confirmed yet. Complete checkout or try again.";
+        const text = pendingPayment.localOrderId
+          ? "Cashfree payment has not been confirmed yet. Complete checkout or try again."
+          : "Cashfree payment order has not been created yet. Click Complete Cashfree Payment to retry.";
         setMessage(text);
         toast.error(text);
       }
@@ -1396,7 +1429,7 @@ function ReceptionAppointments({ hideActions = false, apiRequest = requestJson, 
         vitals,
       });
     } catch (error) {
-      console.error("Booking failed", { error, selectedDoctor, branchIdForAppointment });
+      console.error("Booking failed:", error?.message || error, { error, selectedDoctor, branchIdForAppointment });
       const text = error.message || "Unable to complete appointment payment.";
       setMessage(text);
       toast.error(text);

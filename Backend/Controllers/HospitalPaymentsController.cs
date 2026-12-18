@@ -84,6 +84,23 @@ public sealed class HospitalPaymentsController : ControllerBase
         });
     }
 
+    private async Task TryPersistHospitalPaymentAuditAsync(string action, string detail, CancellationToken ct)
+    {
+        try
+        {
+            AddHospitalPaymentAudit(action, detail);
+            if (_db.ChangeTracker.HasChanges())
+                await _db.SaveChangesAsync(ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex,
+                "Failed to persist hospital payment audit log. HospitalId={HospitalId}, Action={Action}",
+                HospitalId, action);
+            _db.ChangeTracker.Clear();
+        }
+    }
+
     private static string? Value(JsonElement obj, string name)
     {
         if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out var v)) return null;
@@ -354,17 +371,34 @@ public sealed class HospitalPaymentsController : ControllerBase
 
         // The shared service performs merchant checks, payment balance
         // calculations, reservations, idempotency and gateway order creation.
-        var orderResult = await _orderService.CreateAsync(
-            HospitalId, bill, dto.Amount, dto.IdempotencyKey);
+        IActionResult orderResult;
+        try
+        {
+            orderResult = await _orderService.CreateAsync(
+                HospitalId, bill, dto.Amount, dto.IdempotencyKey);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Unexpected error creating hospital payment order. HospitalId={HospitalId}, BillingId={BillingId}",
+                HospitalId, bill.Id);
+            return StatusCode(500, new
+            {
+                message = "Unable to create hospital payment order. Check server logs before retrying."
+            });
+        }
+
         if (orderResult is OkObjectResult okOrder && okOrder.Value != null)
         {
             var payload = JsonSerializer.SerializeToElement(okOrder.Value);
             if (payload.ValueKind == JsonValueKind.Object &&
                 string.Equals(Value(payload, "mode"), PaymentModePolicy.LiveMode, StringComparison.Ordinal))
             {
-                AddHospitalPaymentAudit("Live Hospital Payment Order Created",
-                    $"BillingId={bill.Id}; LocalOrderId={Value(payload, "localOrderId")}; Reused={payload.TryGetProperty("reused", out var r) && r.ValueKind == JsonValueKind.True}");
-                await _db.SaveChangesAsync();
+                await TryPersistHospitalPaymentAuditAsync(
+                    "Live Hospital Payment Order Created",
+                    $"BillingId={bill.Id}; LocalOrderId={Value(payload, "localOrderId")}; Reused={payload.TryGetProperty("reused", out var r) && r.ValueKind == JsonValueKind.True}",
+                    HttpContext.RequestAborted);
             }
         }
         return orderResult;
@@ -485,10 +519,10 @@ public sealed class HospitalPaymentsController : ControllerBase
         var result = await _allocationService.VerifyAndAllocateOrderAsync(order, paymentId, ct);
         if (result.StatusCode == 200 && string.Equals(order.Mode, PaymentModePolicy.LiveMode, StringComparison.Ordinal))
         {
-            AddHospitalPaymentAudit("Live Hospital Payment Verified",
-                $"BillingId={order.BillingId}; LocalOrderId={order.LocalOrderId}; GatewayPaymentId={result.GatewayPaymentId}");
-            if (_db.ChangeTracker.HasChanges())
-                await _db.SaveChangesAsync(ct);
+            await TryPersistHospitalPaymentAuditAsync(
+                "Live Hospital Payment Verified",
+                $"BillingId={order.BillingId}; LocalOrderId={order.LocalOrderId}; GatewayPaymentId={result.GatewayPaymentId}",
+                ct);
         }
         return result.StatusCode switch
         {
@@ -512,263 +546,24 @@ public sealed class HospitalPaymentsController : ControllerBase
 
     [AllowAnonymous]
     [HttpPost("webhooks/cashfree/{mode}")]
-    [RequestSizeLimit(1024 * 1024)]
+    [RequestSizeLimit(CashfreeWebhookRequestReader.MaxWebhookBodyBytes)]
     public async Task<IActionResult> Webhook(string mode,
         [FromServices] HospitalPaymentLinkService linkService,
         [FromServices] HospitalPaymentWebhookService webhookService, CancellationToken ct)
     {
         if (mode is not ("Test" or "Live")) return BadRequest();
-        if (!_allocationService.IsFinancialEnvironmentAllowed(mode))
-            return StatusCode(503, new { received = false, message = "Webhook mode does not match the configured financial environment." });
-        var timestamps = Request.Headers["x-webhook-timestamp"];
-        var signatures = Request.Headers["x-webhook-signature"];
-        if (timestamps.Count != 1 || signatures.Count != 1 ||
-            string.IsNullOrWhiteSpace(timestamps[0]) || string.IsNullOrWhiteSpace(signatures[0])) return Unauthorized();
-        const int maxBytes = 1024 * 1024;
-        if (Request.ContentLength > maxBytes) return StatusCode(413);
-        using var stream = new MemoryStream();
-        var buffer = new byte[8192];
-        int read;
-        while ((read = await Request.Body.ReadAsync(buffer.AsMemory(), ct)) > 0)
-        {
-            if (stream.Length + read > maxBytes) return StatusCode(413);
-            stream.Write(buffer, 0, read);
-        }
-        var raw = stream.ToArray();
-        try
-        {
-            using var doc = JsonDocument.Parse(raw);
-            var root = doc.RootElement;
-            var type = Value(root, "type");
-            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("data", out var data) ||
-                data.ValueKind != JsonValueKind.Object) return BadRequest();
-            // Persist authenticated dispute notifications before acknowledging receipt.
-            // Receipt is not a verified chargeback outcome or financial allocation.
-            if (type != null && (type.StartsWith("DISPUTE_", StringComparison.Ordinal) ||
-                type.StartsWith("CHARGEBACK_", StringComparison.Ordinal)))
-            {
-                var disputeData = data.TryGetProperty("dispute", out var nested) &&
-                    nested.ValueKind == JsonValueKind.Object ? nested : data;
-                var disputeId = Value(disputeData, "dispute_id");
-                var paymentHint = Value(disputeData, "cf_payment_id");
-                if (!ValidId(disputeId)) return StatusCode(503);
-                var matches = await _db.HospitalPaymentDisputes.AsNoTracking().Where(x =>
-                    x.Provider == "Cashfree" && x.Mode == mode &&
-                    x.GatewayDisputeId == disputeId).Take(2).ToListAsync(ct);
-                if (matches.Count > 1) return StatusCode(503);
-                int candidateHospitalId;
-                if (matches.Count == 1)
-                {
-                    var dispute = matches[0];
-                    if (dispute.CashfreeCredentialId is null or <= 0 ||
-                        (paymentHint != null && paymentHint != dispute.GatewayPaymentId))
-                        return StatusCode(503);
-                    candidateHospitalId = dispute.HospitalId;
-                }
-                else
-                {
-                    // Untrusted IDs select a candidate only. The receipt service
-                    // independently verifies the original merchant and raw signature.
-                    if (!ValidId(paymentHint)) return StatusCode(503);
-                    var orderHint = Value(disputeData, "order_id");
-                    if (orderHint != null && !ValidId(orderHint)) return BadRequest();
-                    var candidates = await (
-                        from capture in _db.HospitalPaymentTransactions.AsNoTracking()
-                        join original in _db.HospitalPaymentOrders.AsNoTracking()
-                            on capture.HospitalPaymentOrderId equals (long?)original.Id
-                        where capture.Mode == mode && capture.Status == "Captured" &&
-                            capture.PaymentSource == "Order" && capture.HospitalPaymentQrId == null &&
-                            capture.GatewayPaymentId == paymentHint &&
-                            original.HospitalId == capture.HospitalId && original.Mode == mode &&
-                            original.Status == "Captured" && original.CashfreeCredentialId > 0 &&
-                            original.GatewayPaymentId == capture.GatewayPaymentId &&
-                            original.GatewayOrderId == capture.GatewayOrderId &&
-                            (orderHint == null || original.GatewayOrderId == orderHint)
-                        select capture.HospitalId).Take(2).ToListAsync(ct);
-                    if (candidates.Count != 1) return StatusCode(503);
-                    candidateHospitalId = candidates[0];
-                }
-                var receipt = await webhookService.ReceiveDisputeAsync(candidateHospitalId,
-                    mode, disputeId!, raw, timestamps[0]!, signatures[0]!, ct);
-                if (receipt.Status == "Unauthorized") return Unauthorized();
-                if (receipt.Status == "Invalid") return BadRequest();
-                if (!receipt.Persisted || !receipt.EventId.HasValue ||
-                    receipt.Status is not ("StoredPendingReview" or "AlreadyStored"))
-                    return StatusCode(503, new { received = false, status = receipt.Status });
-                // HTTP 200 acknowledges durable storage only. Manual review is
-                // required until verified outcome processing is implemented.
-                return Ok(new
-                {
-                    received = true,
-                    stored = true,
-                    duplicate = receipt.Duplicate,
-                    eventId = receipt.EventId,
-                    status = receipt.Status,
-                    financialProcessingConfirmed = false
-                });
-            }
-            // Link events carry link identity either directly under data or under data.payment_link.
-            if (type == "PAYMENT_LINK_EVENT")
-            {
-                var linkPayload = data.TryGetProperty("payment_link", out var nestedLink) &&
-                    nestedLink.ValueKind == JsonValueKind.Object ? nestedLink : data;
-                var linkId = Value(linkPayload, "link_id") ?? Value(data, "link_id");
-                if (!ValidId(linkId)) return BadRequest();
-                var links = await _db.HospitalPaymentLinks.AsNoTracking().Where(x =>
-                    x.Provider == "Cashfree" && x.Mode == mode &&
-                    x.GatewayLinkId == linkId && x.CashfreeCredentialId > 0).Take(2).ToListAsync(ct);
-                if (links.Count != 1) return StatusCode(503);
-                var link = links[0];
-                if (!await _gateway.VerifyWebhookSignatureAsync(link.HospitalId, mode, raw,
-                    timestamps[0]!, signatures[0]!, link.CashfreeCredentialId!.Value, ct)) return Unauthorized();
-                var cfLinkId = Value(linkPayload, "cf_link_id") ?? Value(data, "cf_link_id");
-                if (link.CfLinkId != null && cfLinkId != link.CfLinkId)
-                    return StatusCode(503);
-                // Signed event is a trigger only: the service fetches authoritative gateway evidence.
-                // Non-paid events never release a reservation unless Cashfree confirms EXPIRED/CANCELLED with zero paid/live orders.
-                var linkStatus = Value(linkPayload, "link_status") ?? Value(data, "link_status");
-                if (linkStatus is not ("PAID" or "EXPIRED" or "CANCELLED"))
-                    return StatusCode(503, new { received = false, status = "AwaitingReconciliation" });
-                var linkEventLog = await webhookService.RecordOrderOrLinkEventAsync(
-                    link.HospitalId, link.BranchId, link.BillingId, mode, link.CashfreeCredentialId!.Value,
-                    type, HospitalPaymentWebhookEvent.CategoryPaymentLink, link.GatewayOrderId,
-                    link.GatewayPaymentId, link.GatewayLinkId, link.HospitalPaymentOrderId, link.Id,
-                    link.Amount, raw, timestamps[0]!, ct);
-                var linkResponse = await ReconcileLinkWebhookAsync(link, linkService, ct);
-                if (linkResponse is OkObjectResult)
-                    await webhookService.MarkOrderOrLinkWebhookProcessedAsync(linkEventLog.EventId, ct);
-                return linkResponse;
-            }
-            if (!data.TryGetProperty("order", out var orderData)) return StatusCode(503);
-            var gatewayOrderId = Value(orderData, "order_id");
-            if (!ValidId(gatewayOrderId)) return BadRequest();
-            var orders = await _db.HospitalPaymentOrders.AsNoTracking().Where(x =>
-                x.GatewayOrderId == gatewayOrderId && x.Mode == mode && x.CashfreeCredentialId > 0).Take(2).ToListAsync(ct);
-            if (orders.Count != 1) return StatusCode(503);
-            var order = orders[0];
-            if (!await _gateway.VerifyWebhookSignatureAsync(order.HospitalId, mode, raw,
-                timestamps[0]!, signatures[0]!, order.CashfreeCredentialId!.Value, ct)) return Unauthorized();
-            // Failed or dropped attempts never release the reservation automatically.
-            if (type is "PAYMENT_FAILED_WEBHOOK" or "PAYMENT_USER_DROPPED_WEBHOOK")
-            {
-                var failedLog = await webhookService.RecordOrderOrLinkEventAsync(
-                    order.HospitalId, order.BranchId, order.BillingId, mode, order.CashfreeCredentialId!.Value,
-                    type, HospitalPaymentWebhookEvent.CategoryPayment, gatewayOrderId, null, null,
-                    order.Id, null, order.Amount, raw, timestamps[0]!, ct);
-                return Ok(new { received = true, mode, duplicate = failedLog.Duplicate, eventId = failedLog.EventId });
-            }
-            // Refund/dispute events need their own durable verified handlers.
-            if (type != "PAYMENT_SUCCESS_WEBHOOK") return StatusCode(503);
-            if (!data.TryGetProperty("payment", out var payment)) return BadRequest();
-            var paymentId = Value(payment, "cf_payment_id");
-            if (!ValidId(paymentId) || Value(payment, "payment_status") != "SUCCESS") return BadRequest();
-            // Link-owned orders must finalize through the link service, not independently.
-            var mappedLinks = await _db.HospitalPaymentLinks.AsNoTracking().Where(x =>
-                x.HospitalPaymentOrderId == order.Id).Take(2).ToListAsync(ct);
-            if (mappedLinks.Count > 0)
-            {
-                if (order.IdempotencyKey?.StartsWith("appt:", StringComparison.OrdinalIgnoreCase) == true ||
-                    await _db.PatientAppointmentPayments.AsNoTracking()
-                        .AnyAsync(x => x.HospitalLocalOrderId == order.LocalOrderId, ct))
-                    return StatusCode(503, new { received = false, status = "ReviewRequired" });
-                if (mappedLinks.Count != 1) return StatusCode(503);
-                var link = mappedLinks[0];
-                if (link.Provider != "Cashfree" || link.HospitalId != order.HospitalId ||
-                    link.Mode != mode || link.CashfreeCredentialId != order.CashfreeCredentialId ||
-                    link.BillingId != order.BillingId || link.GatewayOrderId != order.GatewayOrderId ||
-                    link.GatewayPaymentId != paymentId || link.Amount != order.Amount)
-                    return StatusCode(503);
-                return await ReconcileLinkWebhookAsync(link, linkService, ct);
-            }
-            // Appointment checkout shares the hospital order pipeline, but its
-            // success notification must first enter the durable appointment inbox.
-            var appointmentOwned = await _db.PatientAppointmentPayments.AsNoTracking()
-                .AnyAsync(x => x.HospitalLocalOrderId == order.LocalOrderId, ct);
-            if (appointmentOwned || order.IdempotencyKey?.StartsWith("appt:", StringComparison.OrdinalIgnoreCase) == true)
-            {
-                var receipt = await webhookService.ReceiveAppointmentPaymentAsync(
-                    order.HospitalId, mode, gatewayOrderId!, raw, timestamps[0]!, signatures[0]!, ct);
-                if (receipt.Status == "Unauthorized") return Unauthorized();
-                if (receipt.Status == "Invalid") return BadRequest();
-                if (!receipt.Persisted || !receipt.EventId.HasValue)
-                    return StatusCode(503, new { received = false, status = receipt.Status });
-                // A durable receipt is not proof of a completed allocation.
-                // Require both the processed inbox status and the exact ledger.
-                var currentOrder = await _db.HospitalPaymentOrders.AsNoTracking()
-                    .SingleOrDefaultAsync(x => x.Id == order.Id && x.HospitalId == order.HospitalId, ct);
-                if (receipt.Status == "Processed" && currentOrder != null &&
-                    currentOrder.Mode == mode && currentOrder.GatewayPaymentId == paymentId &&
-                    await HasExactAllocationAsync(currentOrder, ct))
-                    return Ok(new
-                    {
-                        received = true,
-                        stored = true,
-                        eventId = receipt.EventId,
-                        duplicate = receipt.Duplicate,
-                        status = receipt.Status,
-                        mode,
-                        isSandbox = mode == "Test",
-                        financialProcessingConfirmed = true,
-                        realPaymentConfirmed = mode == "Live"
-                    });
-                // Retry an unprocessed inbox event rather than acknowledging allocation.
-                return StatusCode(503, new
-                {
-                    received = false,
-                    stored = true,
-                    eventId = receipt.EventId,
-                    status = receipt.Status,
-                    financialProcessingConfirmed = false
-                });
-            }
+        var (payload, error) = await CashfreeWebhookRequestReader.TryReadSignedPayloadAsync(
+            Request, Response, ct);
+        if (error != null)
+            return error;
 
-            var orderEventLog = await webhookService.RecordOrderOrLinkEventAsync(
-                order.HospitalId, order.BranchId, order.BillingId, mode, order.CashfreeCredentialId!.Value,
-                type, HospitalPaymentWebhookEvent.CategoryPayment, gatewayOrderId, paymentId, null,
-                order.Id, null, order.Amount, raw, timestamps[0]!, ct);
-            var result = await VerifyOrderAsync(order, paymentId, ct);
-            if (result is OkObjectResult)
-            {
-                await webhookService.MarkOrderOrLinkWebhookProcessedAsync(orderEventLog.EventId, ct);
-                return Ok(new { received = true, mode, duplicate = orderEventLog.Duplicate, eventId = orderEventLog.EventId, isSandbox = mode == "Test", financialProcessingConfirmed = true, realPaymentConfirmed = mode == "Live" });
-            }
-            return StatusCode(503, new { received = false, status = "ReviewRequired" });
-        }
-        catch (JsonException) { return BadRequest(); }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Cashfree hospital webhook processing failed. Mode={Mode}", mode);
-            return StatusCode(503);
-        }
-    }
-    // Acknowledge only a confirmed allocation or confirmed unpaid link release, not merely an HTTP lookup.
-    private async Task<IActionResult> ReconcileLinkWebhookAsync(HospitalPaymentLink link,
-        HospitalPaymentLinkService service, CancellationToken ct)
-    {
-        var result = await service.ReconcileAsync(link.HospitalId, link.Id, ct);
-        if (result is OkObjectResult ok && ok.Value != null)
-        {
-            var body = JsonSerializer.SerializeToElement(ok.Value);
-            if (body.ValueKind == JsonValueKind.Object)
-            {
-                var isConfirmed = body.TryGetProperty("paymentConfirmed", out var confirmed) &&
-                    confirmed.ValueKind == JsonValueKind.True;
-                var isReleased = body.TryGetProperty("reservationReleased", out var released) &&
-                    released.ValueKind == JsonValueKind.True;
-                if (isConfirmed || isReleased)
-                    return Ok(new
-                    {
-                        received = true,
-                        mode = link.Mode,
-                        isSandbox = link.Mode == "Test",
-                        financialProcessingConfirmed = isConfirmed,
-                        reservationReleased = isReleased,
-                        realPaymentConfirmed = isConfirmed && link.Mode == "Live"
-                    });
-            }
-        }
-        return StatusCode(503, new { received = false, status = "ReviewRequired" });
+        return await webhookService.ProcessWebhookAsync(
+            mode,
+            payload!.RawBytes,
+            payload.Timestamp,
+            payload.Signature,
+            linkService,
+            ct);
     }
 
     // Initiate a full or partial refund against an existing captured payment.
