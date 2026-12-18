@@ -875,6 +875,105 @@ public static class MySqlSchemaSync
         (@"CmsGatewaySettlements", @"UnmatchedGatewayTransactionCount", @"int NOT NULL DEFAULT 0"),
         (@"CmsGatewaySettlements", @"UnmatchedLocalTransactionCount", @"int NOT NULL DEFAULT 0"),
         (@"CmsGatewaySettlements", @"UnmatchedTransactionCount", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentOrders", @"Amount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"HospitalPaymentOrders", @"BillingId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentOrders", @"BranchId", @"int NULL"),
+        (@"HospitalPaymentOrders", @"CreatedAt", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"HospitalPaymentOrders", @"Currency", @"varchar(3) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'INR'"),
+        (@"HospitalPaymentOrders", @"ExpiresAt", @"datetime(6) NULL"),
+        (@"HospitalPaymentOrders", @"GatewayOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentOrders", @"GatewayPaymentId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentOrders", @"HospitalId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentOrders", @"IdempotencyKey", @"varchar(100) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentOrders", @"LocalOrderId", @"varchar(80) CHARACTER SET utf8mb4 NOT NULL DEFAULT ''"),
+        (@"HospitalPaymentOrders", @"Mode", @"varchar(20) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Test'"),
+        (@"HospitalPaymentOrders", @"PaidAt", @"datetime(6) NULL"),
+        (@"HospitalPaymentOrders", @"PatientId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentOrders", @"Status", @"varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Pending'"),
+        (@"HospitalPaymentQrs", @"Amount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"HospitalPaymentQrs", @"BillingId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentQrs", @"BranchId", @"int NULL"),
+        (@"HospitalPaymentQrs", @"ClosedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentQrs", @"CreatedAtUtc", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"HospitalPaymentQrs", @"CreatedByUserId", @"int NULL"),
+        (@"HospitalPaymentQrs", @"Currency", @"varchar(3) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'INR'"),
+        (@"HospitalPaymentQrs", @"ExpiresAtUtc", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"HospitalPaymentQrs", @"GatewayPaymentId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentQrs", @"GatewayQrId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentQrs", @"HospitalId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentQrs", @"ImageUrl", @"varchar(2048) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentQrs", @"LocalReference", @"varchar(80) CHARACTER SET utf8mb4 NOT NULL DEFAULT ''"),
+        (@"HospitalPaymentQrs", @"Mode", @"varchar(20) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Test'"),
+        (@"HospitalPaymentQrs", @"PaidAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentQrs", @"RazorpayCredentialId", @"int NULL"),
+        (@"HospitalPaymentQrs", @"Status", @"varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Active'"),
+        (@"HospitalPaymentTransactions", @"Amount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"HospitalPaymentTransactions", @"BillingId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentTransactions", @"BillingPaymentTransactionId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentTransactions", @"CapturedAt", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"HospitalPaymentTransactions", @"GatewayOrderId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentTransactions", @"GatewayPaymentId", @"varchar(150) CHARACTER SET utf8mb4 NOT NULL DEFAULT ''"),
+        (@"HospitalPaymentTransactions", @"GatewaySettledAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentTransactions", @"GatewaySettlementId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentTransactions", @"HospitalId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentTransactions", @"HospitalPaymentOrderId", @"bigint NULL"),
+        (@"HospitalPaymentTransactions", @"Mode", @"varchar(20) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Test'"),
+        (@"HospitalPaymentTransactions", @"RefundedAmount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"HospitalPaymentTransactions", @"SettlementFeeAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentTransactions", @"SettlementNetAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentTransactions", @"SettlementReconciledAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentTransactions", @"SettlementReconciliationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentTransactions", @"SettlementReconciliationStatus", @"varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Pending'"),
+        (@"HospitalPaymentTransactions", @"SettlementTaxAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentTransactions", @"Status", @"varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Captured'"),
+        (@"HospitalPaymentRefunds", @"Amount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"HospitalPaymentRefunds", @"BillingId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentRefunds", @"CompletedAt", @"datetime(6) NULL"),
+        (@"HospitalPaymentRefunds", @"CreatedAt", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"HospitalPaymentRefunds", @"GatewayRefundId", @"varchar(150) CHARACTER SET utf8mb4 NOT NULL DEFAULT ''"),
+        (@"HospitalPaymentRefunds", @"GatewaySettledAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentRefunds", @"GatewaySettlementId", @"varchar(150) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"HospitalId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentRefunds", @"HospitalPaymentTransactionId", @"bigint NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentRefunds", @"Reason", @"varchar(300) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"SettlementAdjustmentAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentRefunds", @"SettlementFeeAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentRefunds", @"SettlementReconciledAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentRefunds", @"SettlementReconciliationNotes", @"varchar(1000) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentRefunds", @"SettlementReconciliationStatus", @"varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Pending'"),
+        (@"HospitalPaymentRefunds", @"SettlementTaxAmount", @"decimal(18,2) NULL"),
+        (@"HospitalPaymentRefunds", @"Status", @"varchar(30) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Requested'"),
+        (@"HospitalPaymentLinks", @"CreatedAtUtc", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"HospitalPaymentLinks", @"CreatedByUserId", @"int NULL"),
+        (@"HospitalPaymentLinks", @"ExpiresAtUtc", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"HospitalPaymentLinks", @"RevokedAtUtc", @"datetime(6) NULL"),
+        (@"HospitalPaymentLinks", @"TokenHash", @"varchar(64) CHARACTER SET utf8mb4 NOT NULL DEFAULT ''"),
+        (@"HospitalPaymentDisputes", @"Amount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"HospitalPaymentDisputes", @"ClosedAt", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"CreatedAt", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"HospitalPaymentDisputes", @"Currency", @"varchar(10) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'INR'"),
+        (@"HospitalPaymentDisputes", @"EvidenceDocumentIdsJson", @"longtext CHARACTER SET utf8mb4 NOT NULL"),
+        (@"HospitalPaymentDisputes", @"EvidenceDueBy", @"datetime(6) NULL"),
+        (@"HospitalPaymentDisputes", @"GatewayDisputeId", @"varchar(150) CHARACTER SET utf8mb4 NOT NULL DEFAULT ''"),
+        (@"HospitalPaymentDisputes", @"GatewayPaymentId", @"varchar(150) CHARACTER SET utf8mb4 NOT NULL DEFAULT ''"),
+        (@"HospitalPaymentDisputes", @"HospitalId", @"int NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentDisputes", @"HospitalPaymentTransactionId", @"bigint NOT NULL DEFAULT 0"),
+        (@"HospitalPaymentDisputes", @"PayloadJson", @"longtext CHARACTER SET utf8mb4 NOT NULL"),
+        (@"HospitalPaymentDisputes", @"Reason", @"varchar(300) CHARACTER SET utf8mb4 NULL"),
+        (@"HospitalPaymentDisputes", @"Status", @"varchar(40) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'Created'"),
+        (@"HospitalPaymentDisputes", @"UpdatedAt", @"datetime(6) NOT NULL DEFAULT '0001-01-01 00:00:00'"),
+        (@"Billings", @"InvoiceNumber", @"varchar(50) CHARACTER SET utf8mb4 NULL"),
+        (@"Billings", @"CgstAmount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"Billings", @"CgstPercentage", @"decimal(5,2) NOT NULL DEFAULT 0.00"),
+        (@"Billings", @"DiscountAmount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"Billings", @"IgstAmount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"Billings", @"IgstPercentage", @"decimal(5,2) NOT NULL DEFAULT 0.00"),
+        (@"Billings", @"SgstAmount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"Billings", @"SgstPercentage", @"decimal(5,2) NOT NULL DEFAULT 0.00"),
+        (@"Billings", @"TaxType", @"varchar(20) CHARACTER SET utf8mb4 NOT NULL DEFAULT 'None'"),
+        (@"Billings", @"TaxableAmount", @"decimal(18,2) NOT NULL DEFAULT 0.00"),
+        (@"BillingPaymentTransactions", @"BranchId", @"int NULL"),
+        (@"BillingPaymentTransactions", @"PaidAt", @"datetime(6) NULL"),
         (@"CmsGatewaySettlements", @"UnsupportedTransactionCount", @"int NOT NULL DEFAULT 0"),
         (@"CmsGatewaySettlements", @"UpdatedAtUtc", @"datetime(6) NULL"),
     };
@@ -985,6 +1084,12 @@ public static class MySqlSchemaSync
 
             appliedChanges += await EnsureNullableColumnsAsync(connection, existingTables, cancellationToken);
             appliedChanges += await EnsureMissingColumnDefaultsAsync(connection, existingTables, cancellationToken);
+            appliedChanges += await EnsureSafeHospitalPaymentIndexesAndConstraintsAsync(
+                connection,
+                existingTables,
+                existingIndexes,
+                logger,
+                cancellationToken);
 
             await EnsureMigrationRecordedAsync(connection, cancellationToken);
 
@@ -1090,6 +1195,11 @@ public static class MySqlSchemaSync
             ("ClinicSubscriptions", "PurchasedMaxBranches", "1"),
             ("ClinicSubscriptions", "PurchasedDailyAppointmentLimit", "20"),
             ("Billings", "TaxType", "'None'"),
+            ("CashfreeMerchantCredentials", "Version", "1"),
+            ("CashfreeMerchantCredentials", "IsActive", "0"),
+            ("CashfreeMerchantCredentials", "IsVerified", "0"),
+            ("HospitalPaymentDisputes", "EvidenceDocumentIdsJson", "''"),
+            ("CmsSubscriptionDisputes", "EvidenceDocumentIdsJson", "''"),
             ("CmsOwnerMerchantSettings", "KycStatus", "'NotStarted'"),
             ("HospitalMerchantSettings", "KycStatus", "'NotStarted'"),
             ("HospitalPaymentTransactions", "PaymentSource", "'Order'"),
@@ -1134,6 +1244,97 @@ public static class MySqlSchemaSync
                 changes++;
             }
         }
+        return changes;
+    }
+
+    private static async Task<int> EnsureSafeHospitalPaymentIndexesAndConstraintsAsync(
+        DbConnection connection,
+        HashSet<string> existingTables,
+        HashSet<(string Table, string Index)> existingIndexes,
+        ILogger logger,
+        CancellationToken ct)
+    {
+        var changes = 0;
+
+        if (existingTables.Contains("BillingPaymentTransactions"))
+        {
+            var hasUnfilteredUniqueRef = false;
+            using (var cmd = connection.CreateCommand())
+            {
+                cmd.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'BillingPaymentTransactions' AND INDEX_NAME = 'UX_BillingPaymentTransactions_RazorpayReference' AND NON_UNIQUE = 0";
+                hasUnfilteredUniqueRef = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct)) > 0;
+            }
+
+            if (hasUnfilteredUniqueRef)
+            {
+                await ExecuteNonQueryAsync(
+                    connection,
+                    "ALTER TABLE `BillingPaymentTransactions` DROP INDEX `UX_BillingPaymentTransactions_RazorpayReference`",
+                    ct);
+                existingIndexes.Remove(("BillingPaymentTransactions", "UX_BillingPaymentTransactions_RazorpayReference"));
+                changes++;
+                logger.LogInformation("Dropped unfiltered UX_BillingPaymentTransactions_RazorpayReference index so manual cash notes do not collide.");
+            }
+
+            if (!existingIndexes.Contains(("BillingPaymentTransactions", "IX_BillingPaymentTransactions_ReferenceNumber")))
+            {
+                await ExecuteNonQueryAsync(
+                    connection,
+                    "CREATE INDEX `IX_BillingPaymentTransactions_ReferenceNumber` ON `BillingPaymentTransactions` (`ReferenceNumber`)",
+                    ct);
+                existingIndexes.Add(("BillingPaymentTransactions", "IX_BillingPaymentTransactions_ReferenceNumber"));
+                changes++;
+            }
+        }
+
+        if (existingTables.Contains("HospitalPaymentOrders"))
+        {
+            if (!existingIndexes.Contains(("HospitalPaymentOrders", "IX_HospitalPaymentOrders_LocalOrderId")))
+            {
+                using var dupCmd = connection.CreateCommand();
+                dupCmd.CommandText = "SELECT 1 FROM `HospitalPaymentOrders` GROUP BY `LocalOrderId` HAVING COUNT(*) > 1 LIMIT 1";
+                if (await dupCmd.ExecuteScalarAsync(ct) == null)
+                {
+                    await ExecuteNonQueryAsync(
+                        connection,
+                        "CREATE UNIQUE INDEX `IX_HospitalPaymentOrders_LocalOrderId` ON `HospitalPaymentOrders` (`LocalOrderId`)",
+                        ct);
+                    existingIndexes.Add(("HospitalPaymentOrders", "IX_HospitalPaymentOrders_LocalOrderId"));
+                    changes++;
+                }
+            }
+
+            if (!existingIndexes.Contains(("HospitalPaymentOrders", "IX_HospitalPaymentOrders_GatewayOrderId")))
+            {
+                using var dupCmd = connection.CreateCommand();
+                dupCmd.CommandText = "SELECT 1 FROM `HospitalPaymentOrders` WHERE `GatewayOrderId` IS NOT NULL GROUP BY `GatewayOrderId` HAVING COUNT(*) > 1 LIMIT 1";
+                if (await dupCmd.ExecuteScalarAsync(ct) == null)
+                {
+                    await ExecuteNonQueryAsync(
+                        connection,
+                        "CREATE UNIQUE INDEX `IX_HospitalPaymentOrders_GatewayOrderId` ON `HospitalPaymentOrders` (`GatewayOrderId`)",
+                        ct);
+                    existingIndexes.Add(("HospitalPaymentOrders", "IX_HospitalPaymentOrders_GatewayOrderId"));
+                    changes++;
+                }
+            }
+
+            if (!existingIndexes.Contains(("HospitalPaymentOrders", "IX_HospitalPaymentOrders_HospitalId_IdempotencyKey")))
+            {
+                using var dupCmd = connection.CreateCommand();
+                dupCmd.CommandText = "SELECT 1 FROM `HospitalPaymentOrders` WHERE `IdempotencyKey` IS NOT NULL GROUP BY `HospitalId`, `IdempotencyKey` HAVING COUNT(*) > 1 LIMIT 1";
+                if (await dupCmd.ExecuteScalarAsync(ct) == null)
+                {
+                    await ExecuteNonQueryAsync(
+                        connection,
+                        "CREATE UNIQUE INDEX `IX_HospitalPaymentOrders_HospitalId_IdempotencyKey` ON `HospitalPaymentOrders` (`HospitalId`, `IdempotencyKey`)",
+                        ct);
+                    existingIndexes.Add(("HospitalPaymentOrders", "IX_HospitalPaymentOrders_HospitalId_IdempotencyKey"));
+                    changes++;
+                }
+            }
+        }
+
         return changes;
     }
 

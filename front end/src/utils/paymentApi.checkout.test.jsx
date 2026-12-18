@@ -1,0 +1,130 @@
+import { readCheckoutOrder, runVerifiedCheckout } from "./paymentApi";
+import { validateUniqueMobileNumber } from "./mobileUniqueness";
+
+function makeJwtWithRole(role) {
+  const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = btoa(
+    JSON.stringify({
+      "http://schemas.microsoft.com/ws/2008/06/identity/claims/role": role,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    })
+  );
+  return `${header}.${payload}.sig`;
+}
+
+describe("Cashfree checkout domain safety & mobile uniqueness guards", () => {
+  const originalLocation = window.location;
+
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+    jest.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      writable: true,
+      value: originalLocation,
+    });
+    delete global.fetch;
+  });
+
+  it("redirects away from www.pulseleef.com before opening Cashfree production checkout", async () => {
+    const replaceMock = jest.fn();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      writable: true,
+      value: {
+        hostname: "www.pulseleef.com",
+        pathname: "/subscription",
+        search: "?plan=11",
+        hash: "#pay",
+        replace: replaceMock,
+      },
+    });
+
+    const loadMock = jest.fn();
+    const verifyMock = jest.fn();
+
+    await expect(
+      runVerifiedCheckout({
+        response: { localOrderId: "loc-1", paymentSessionId: "sess_live_1", mode: "Live" },
+        verify: verifyMock,
+        load: loadMock,
+      })
+    ).rejects.toThrow(/https:\/\/pulseleef\.com/i);
+
+    expect(replaceMock).toHaveBeenCalledWith("https://pulseleef.com/subscription?plan=11#pay");
+    expect(loadMock).not.toHaveBeenCalled();
+    expect(verifyMock).not.toHaveBeenCalled();
+  });
+
+  it("launches Cashfree production modal on pulseleef.com and calls backend verify without exposing secrets", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      writable: true,
+      value: {
+        hostname: "pulseleef.com",
+        pathname: "/pharmacy/billing",
+        search: "",
+        hash: "",
+        replace: jest.fn(),
+      },
+    });
+
+    const checkoutMock = jest.fn().mockResolvedValue({ paymentDetails: { paymentMessage: "Finished" } });
+    const cashfreeFactory = jest.fn(() => ({ checkout: checkoutMock }));
+    const verifyMock = jest.fn().mockResolvedValue({ verified: true, status: "Paid" });
+
+    const outcome = await runVerifiedCheckout({
+      response: { localOrderId: "loc-live-2", paymentSessionId: "sess_live_2", mode: "Live" },
+      verify: verifyMock,
+      load: async () => cashfreeFactory,
+    });
+
+    expect(cashfreeFactory).toHaveBeenCalledWith({ mode: "production" });
+    expect(checkoutMock).toHaveBeenCalledWith({
+      paymentSessionId: "sess_live_2",
+      redirectTarget: "_modal",
+    });
+    expect(verifyMock).toHaveBeenCalledWith({});
+    expect(outcome).toEqual({ verified: true, status: "Paid" });
+  });
+
+  it("maps Test mode to sandbox Cashfree SDK mode without domain redirect", () => {
+    const parsed = readCheckoutOrder({
+      data: {
+        localOrderId: "loc-sb-1",
+        paymentSessionId: "sess_test_1",
+        mode: "Test",
+      },
+    });
+
+    expect(parsed).toEqual({
+      localOrderId: "loc-sb-1",
+      options: { paymentSessionId: "sess_test_1", mode: "sandbox" },
+    });
+  });
+
+  it("avoids forbidden role-inaccessible mobile uniqueness probes while checking permitted sources", async () => {
+    localStorage.setItem("token", makeJwtWithRole("Patient"));
+    const fetchMock = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => [],
+      text: async () => "[]",
+    });
+    global.fetch = fetchMock;
+
+    await expect(validateUniqueMobileNumber("9876543210")).resolves.toBe("");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fetchMock.mockClear();
+    localStorage.setItem("token", makeJwtWithRole("Pharmacist"));
+    await expect(validateUniqueMobileNumber("9876543210")).resolves.toBe("");
+    const calledUrls = fetchMock.mock.calls.map(([url]) => String(url).toLowerCase());
+    expect(calledUrls.some((url) => url.endsWith("/api/admins"))).toBe(false);
+    expect(calledUrls.some((url) => url.endsWith("/api/users"))).toBe(false);
+  });
+});

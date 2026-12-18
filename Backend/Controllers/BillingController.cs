@@ -2695,97 +2695,128 @@ public class BillingController : ControllerBase
             return BadRequest(new { message = "Payment notes or reference number must be 150 characters or fewer." });
 
         // Serialize concurrent payment requests to prevent duplicate ledger entries.
-        await using var tx = await _context.Database.BeginTransactionAsync(
-            System.Data.IsolationLevel.Serializable);
-
-        var bill = (await _context.Billings
-            .FromSqlInterpolated($"SELECT * FROM Billings WHERE Id = {billId} AND HospitalId = {HospitalId} FOR UPDATE")
-            .ToListAsync())
-            .FirstOrDefault();
-        if (bill == null) return NotFound(new { message = "Bill not found." });
-        await _context.Entry(bill).Reference(x => x.Appointment).LoadAsync();
-        var pharmacyOnlyError = RestrictPharmacistToPharmacy(bill.BillingType);
-        if (pharmacyOnlyError != null) return pharmacyOnlyError;
-        if ((User.IsInRole("Receptionist") || User.IsInRole("Pharmacist")) && bill.BranchId != BranchId)
-            return Forbid();
-        if (bill.TotalAmount <= 0)
-            return BadRequest(new { message = "Bill total must be greater than zero." });
-
-        if (bill.Status is "Cancelled" or "Canceled" or "Voided")
-            return Conflict(new { message = "Cancelled or voided invoice cannot accept payment." });
-
-        var alreadyCollected = await _context.BillingPaymentTransactions
-            .Where(x => x.BillingId == bill.Id && x.HospitalId == HospitalId && x.Status == "Paid")
-            .SumAsync(x => (decimal?)x.Amount) ?? 0m;
-        var refunded = await _context.HospitalPaymentRefunds
-            .Where(x => x.BillingId == bill.Id && x.HospitalId == HospitalId && (x.Status == "processed" || x.Status == "SUCCESS"))
-            .SumAsync(x => (decimal?)x.Amount) ?? 0m;
-        var lostDisputes = await _context.HospitalPaymentDisputes.AsNoTracking()
-            .Where(x => x.HospitalId == HospitalId && x.Transaction.BillingId == bill.Id && x.Status == "Lost")
-            .SumAsync(x => (decimal?)x.Amount) ?? 0m;
-        if (alreadyCollected < 0m || refunded < 0m || lostDisputes < 0m || refunded + lostDisputes > alreadyCollected)
-            return Conflict(new { message = "Invoice ledger requires reconciliation." });
-        var reserved = await GetReservedPaymentAmountAsync(bill.Id);
-        if (!reserved.HasValue)
-            return Conflict(new { message = "Existing payment reservations or ledgers require reconciliation." });
-        var outstanding = Math.Max(0m, bill.TotalAmount - alreadyCollected + refunded + lostDisputes);
-        var available = Math.Max(0m, outstanding - reserved.Value);
-        if (available <= 0m)
-            return Conflict(new { message = "No unreserved invoice balance is available.", outstandingAmount = outstanding, reservedAmount = reserved.Value, availableAmount = available });
-        var amountToCollect = dto.Amount ?? available;
-        if (amountToCollect <= 0m || decimal.Round(amountToCollect, 2) != amountToCollect)
-            return BadRequest(new { message = "Payment amount must be positive with at most two decimal places." });
-        if (amountToCollect > available)
-            return Conflict(new { message = "Payment exceeds unreserved balance. Reconcile existing QR, checkout or payment links first.", outstandingAmount = outstanding, reservedAmount = reserved.Value, availableAmount = available });
-        if (normalizedMethod != "Cash" && !string.IsNullOrEmpty(reference) && await _context.BillingPaymentTransactions.AnyAsync(x =>
-            x.HospitalId == HospitalId && x.PaymentMethod == normalizedMethod && x.ReferenceNumber == reference && x.Status == "Paid"))
-            return Conflict(new { message = "This payment reference has already been recorded." });
-        var mixed = await _context.BillingPaymentTransactions.AnyAsync(x => x.HospitalId == HospitalId &&
-            x.BillingId == bill.Id && x.Status == "Paid" && x.PaymentMethod != normalizedMethod);
-
-        var now = DateTime.UtcNow;
-        var payment = new BillingPaymentTransaction
+        try
         {
-            BillingId = bill.Id,
-            HospitalId = bill.HospitalId,
-            BranchId = bill.BranchId,
-            Amount = amountToCollect,
-            PaymentMethod = normalizedMethod,
-            ReferenceNumber = string.IsNullOrEmpty(reference) ? null : reference,
-            Status = "Paid",
-            PaidAt = now,
-            CreatedAt = now
-        };
-        _context.BillingPaymentTransactions.Add(payment);
-        var newCollected = alreadyCollected + amountToCollect - refunded - lostDisputes;
-        bill.Status = newCollected >= bill.TotalAmount ? "Paid" : "PartiallyPaid";
-        bill.PaymentMode = mixed ? "Mixed" : normalizedMethod;
+            await using var tx = await _context.Database.BeginTransactionAsync(
+                System.Data.IsolationLevel.Serializable);
 
-        if (bill.Status == "Paid" && bill.BillingType == "OP" && bill.Appointment != null)
-        {
-            bill.Appointment.PaymentStatus = "Paid";
-            if (bill.Appointment.Status == "Pending")
-                bill.Appointment.Status = "Confirmed";
+            var bill = (await _context.Billings
+                .FromSqlInterpolated($"SELECT * FROM Billings WHERE Id = {billId} AND HospitalId = {HospitalId} FOR UPDATE")
+                .ToListAsync())
+                .FirstOrDefault();
+            if (bill == null) return NotFound(new { message = "Bill not found." });
+            await _context.Entry(bill).Reference(x => x.Appointment).LoadAsync();
+            var pharmacyOnlyError = RestrictPharmacistToPharmacy(bill.BillingType);
+            if (pharmacyOnlyError != null) return pharmacyOnlyError;
+            if ((User.IsInRole("Receptionist") || User.IsInRole("Pharmacist")) && bill.BranchId != BranchId)
+                return Forbid();
+            if (bill.TotalAmount <= 0)
+                return BadRequest(new { message = "Bill total must be greater than zero." });
+
+            if (bill.Status is "Cancelled" or "Canceled" or "Voided")
+                return Conflict(new { message = "Cancelled or voided invoice cannot accept payment." });
+
+            var alreadyCollected = await _context.BillingPaymentTransactions
+                .Where(x => x.BillingId == bill.Id && x.HospitalId == HospitalId && x.Status == "Paid")
+                .SumAsync(x => (decimal?)x.Amount) ?? 0m;
+            var refunded = await _context.HospitalPaymentRefunds
+                .Where(x => x.BillingId == bill.Id && x.HospitalId == HospitalId && (x.Status == "processed" || x.Status == "SUCCESS"))
+                .SumAsync(x => (decimal?)x.Amount) ?? 0m;
+            var lostDisputes = await _context.HospitalPaymentDisputes.AsNoTracking()
+                .Where(x => x.HospitalId == HospitalId && x.Transaction.BillingId == bill.Id && x.Status == "Lost")
+                .SumAsync(x => (decimal?)x.Amount) ?? 0m;
+            if (alreadyCollected < 0m || refunded < 0m || lostDisputes < 0m || refunded + lostDisputes > alreadyCollected)
+                return Conflict(new { message = "Invoice ledger requires reconciliation." });
+            var reserved = await GetReservedPaymentAmountAsync(bill.Id);
+            if (!reserved.HasValue)
+                return Conflict(new { message = "Existing payment reservations or ledgers require reconciliation." });
+            var outstanding = Math.Max(0m, bill.TotalAmount - alreadyCollected + refunded + lostDisputes);
+            var available = Math.Max(0m, outstanding - reserved.Value);
+            if (available <= 0m)
+                return Conflict(new { message = "No unreserved invoice balance is available.", outstandingAmount = outstanding, reservedAmount = reserved.Value, availableAmount = available });
+            var amountToCollect = dto.Amount ?? available;
+            if (amountToCollect <= 0m || decimal.Round(amountToCollect, 2) != amountToCollect)
+                return BadRequest(new { message = "Payment amount must be positive with at most two decimal places." });
+            if (amountToCollect > available)
+                return Conflict(new { message = "Payment exceeds unreserved balance. Reconcile existing QR, checkout or payment links first.", outstandingAmount = outstanding, reservedAmount = reserved.Value, availableAmount = available });
+            if (normalizedMethod != "Cash" && !string.IsNullOrEmpty(reference) && await _context.BillingPaymentTransactions.AnyAsync(x =>
+                x.HospitalId == HospitalId && x.PaymentMethod == normalizedMethod && x.ReferenceNumber == reference && x.Status == "Paid"))
+                return Conflict(new { message = "This payment reference has already been recorded." });
+            var mixed = await _context.BillingPaymentTransactions.AnyAsync(x => x.HospitalId == HospitalId &&
+                x.BillingId == bill.Id && x.Status == "Paid" && x.PaymentMethod != normalizedMethod);
+
+            var now = DateTime.UtcNow;
+            var payment = new BillingPaymentTransaction
+            {
+                BillingId = bill.Id,
+                HospitalId = bill.HospitalId,
+                BranchId = bill.BranchId,
+                Amount = amountToCollect,
+                PaymentMethod = normalizedMethod,
+                ReferenceNumber = string.IsNullOrEmpty(reference) ? null : reference,
+                Status = "Paid",
+                PaidAt = now,
+                CreatedAt = now
+            };
+            _context.BillingPaymentTransactions.Add(payment);
+            var newCollected = alreadyCollected + amountToCollect - refunded - lostDisputes;
+            bill.Status = newCollected >= bill.TotalAmount ? "Paid" : "PartiallyPaid";
+            bill.PaymentMode = mixed ? "Mixed" : normalizedMethod;
+
+            if (bill.Status == "Paid" && bill.BillingType == "OP" && bill.Appointment != null)
+            {
+                bill.Appointment.PaymentStatus = "Paid";
+                if (bill.Appointment.Status == "Pending")
+                    bill.Appointment.Status = "Confirmed";
+            }
+
+            await _context.SaveChangesAsync();
+            await tx.CommitAsync();
+            return Ok(new
+            {
+                message = "Payment recorded successfully.",
+                billId = bill.Id,
+                paymentId = payment.Id,
+                billingType = bill.BillingType,
+                amount = payment.Amount,
+                totalAmount = bill.TotalAmount,
+                paidAmount = newCollected,
+                outstandingAmount = Math.Max(0m, bill.TotalAmount - newCollected),
+                reservedAmount = reserved.Value,
+                availableAmount = Math.Max(0m, bill.TotalAmount - newCollected - reserved.Value),
+                status = bill.Status,
+                paymentMode = bill.PaymentMode,
+                referenceNumber = payment.ReferenceNumber
+            });
         }
-
-        await _context.SaveChangesAsync();
-        await tx.CommitAsync();
-        return Ok(new
+        catch (DbUpdateException ex) when (ex.InnerException is MySqlConnector.MySqlException mySqlEx && mySqlEx.Number is 1205 or 1213)
         {
-            message = "Payment recorded successfully.",
-            billId = bill.Id,
-            paymentId = payment.Id,
-            billingType = bill.BillingType,
-            amount = payment.Amount,
-            totalAmount = bill.TotalAmount,
-            paidAmount = newCollected,
-            outstandingAmount = Math.Max(0m, bill.TotalAmount - newCollected),
-            reservedAmount = reserved.Value,
-            availableAmount = Math.Max(0m, bill.TotalAmount - newCollected - reserved.Value),
-            status = bill.Status,
-            paymentMode = bill.PaymentMode,
-            referenceNumber = payment.ReferenceNumber
-        });
+            _context.ChangeTracker.Clear();
+            _logger.LogWarning(ex, "Transient database lock conflict recording manual payment. HospitalId={HospitalId}, BillId={BillId}, MySqlNumber={MySqlNumber}", HospitalId, billId, mySqlEx.Number);
+            return StatusCode(503, new { message = "Invoice payment is temporarily busy. Please retry recording the payment." });
+        }
+        catch (MySqlConnector.MySqlException ex) when (ex.Number is 1205 or 1213)
+        {
+            _context.ChangeTracker.Clear();
+            _logger.LogWarning(ex, "Transient database lock conflict recording manual payment. HospitalId={HospitalId}, BillId={BillId}, MySqlNumber={MySqlNumber}", HospitalId, billId, ex.Number);
+            return StatusCode(503, new { message = "Invoice payment is temporarily busy. Please retry recording the payment." });
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is MySqlConnector.MySqlException mySqlEx && mySqlEx.Number == 1062)
+        {
+            _context.ChangeTracker.Clear();
+            _logger.LogWarning(ex, "Duplicate key conflict recording manual payment. HospitalId={HospitalId}, BillId={BillId}, MySqlNumber={MySqlNumber}", HospitalId, billId, mySqlEx.Number);
+            return Conflict(new { message = "This payment reference conflicts with an existing payment record. Verify payment history or omit duplicate reference notes before retrying." });
+        }
+        catch (Exception ex)
+        {
+            _context.ChangeTracker.Clear();
+            var inner = ex.InnerException;
+            var mySqlEx = ex as MySqlConnector.MySqlException ?? inner as MySqlConnector.MySqlException;
+            _logger.LogError(ex,
+                "Unexpected error recording payment for invoice. HospitalId={HospitalId}, BillId={BillId}, ErrorType={ErrorType}, InnerErrorType={InnerErrorType}, MySqlNumber={MySqlNumber}",
+                HospitalId, billId, ex.GetType().Name, inner?.GetType().Name, mySqlEx?.Number);
+            return StatusCode(500, new { message = "An internal server error occurred while recording invoice payment. Please check the backend logs." });
+        }
     }
 
     [HttpGet("{billId:int}/payments")]

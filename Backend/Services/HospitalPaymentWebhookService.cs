@@ -23,16 +23,19 @@ public sealed class HospitalPaymentWebhookService
     private readonly HospitalCashfreeGatewayService _gateway;
     private readonly ILogger<HospitalPaymentWebhookService> _logger;
     private readonly HospitalPaymentAllocationService _allocation;
+    private readonly HospitalRefundReconciliationService? _refundReconciliation;
 
     public HospitalPaymentWebhookService(AppDbContext db,
         HospitalCashfreeGatewayService gateway,
         ILogger<HospitalPaymentWebhookService> logger,
-        HospitalPaymentAllocationService allocation)
+        HospitalPaymentAllocationService allocation,
+        HospitalRefundReconciliationService? refundReconciliation = null)
     {
         _db = db;
         _gateway = gateway;
         _logger = logger;
         _allocation = allocation;
+        _refundReconciliation = refundReconciliation;
     }
 
     public sealed record WebhookResult(string Status, string Message,
@@ -48,6 +51,21 @@ public sealed class HospitalPaymentWebhookService
             return null;
         return value.ValueKind == JsonValueKind.String ? value.GetString() :
             value.ValueKind == JsonValueKind.Number ? value.GetRawText() : null;
+    }
+
+    private static decimal? ReadDecimal(JsonElement obj, string key)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(key, out var value))
+            return null;
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetDecimal(out var numeric))
+            return numeric;
+        if (value.ValueKind == JsonValueKind.String &&
+            decimal.TryParse(value.GetString(),
+                System.Globalization.NumberStyles.Number,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var parsed))
+            return parsed;
+        return null;
     }
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
@@ -67,16 +85,15 @@ public sealed class HospitalPaymentWebhookService
 
         // Permit delayed legitimate retries; deduplication is persistent.
         // Reject malformed and implausibly future timestamps.
-        if (!long.TryParse(timestamp, NumberStyles.None, CultureInfo.InvariantCulture, out var milliseconds) ||
-            milliseconds <= 0 || milliseconds > DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds())
+        if (!CashfreeWebhookRequestReader.TryValidateWebhookTimestamp(timestamp))
             return new("Unauthorized", "Invalid webhook timestamp.");
 
         try
         {
             using var doc = JsonDocument.Parse(rawBody);
             var root = doc.RootElement;
-            var eventType = Text(root, "type");
-            if (eventType == null || eventType.Length > 100 ||
+            if (!CashfreeWebhookRequestReader.TryReadEventType(root, out var eventType) ||
+                eventType.Length > 100 ||
                 !(eventType.StartsWith("DISPUTE_", StringComparison.Ordinal) ||
                   eventType.StartsWith("CHARGEBACK_", StringComparison.Ordinal)) ||
                 !root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
@@ -206,15 +223,15 @@ public sealed class HospitalPaymentWebhookService
             string.IsNullOrWhiteSpace(signature) || signature.Length > 512 ||
             string.IsNullOrWhiteSpace(timestamp) || timestamp.Length > 100)
             return new("Invalid", "Invalid appointment webhook context.");
-        if (!long.TryParse(timestamp, NumberStyles.None, CultureInfo.InvariantCulture, out var ms) ||
-            ms <= 0 || ms > DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds())
+        if (!CashfreeWebhookRequestReader.TryValidateWebhookTimestamp(timestamp))
             return new("Unauthorized", "Invalid webhook timestamp.");
 
         try
         {
             using var doc = JsonDocument.Parse(rawBody);
             var root = doc.RootElement;
-            if (Text(root, "type") != "PAYMENT_SUCCESS_WEBHOOK" ||
+            if (!CashfreeWebhookRequestReader.TryReadEventType(root, out var appointmentEventType) ||
+                appointmentEventType != "PAYMENT_SUCCESS_WEBHOOK" ||
                 !root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object ||
                 !data.TryGetProperty("order", out var orderData) ||
                 Text(orderData, "order_id") != gatewayOrderId ||
@@ -343,7 +360,10 @@ public sealed class HospitalPaymentWebhookService
         decimal? amount,
         byte[] rawBody,
         string timestamp,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        long? refundId = null,
+        string? gatewayRefundId = null,
+        string? cfRefundId = null)
     {
         if (hospitalId <= 0 || credentialId <= 0 || !PaymentModePolicy.IsValidMode(mode) ||
             rawBody == null || rawBody.Length is <= 0 or > 1048576 ||
@@ -358,6 +378,7 @@ public sealed class HospitalPaymentWebhookService
                 order_id = gatewayOrderId,
                 cf_payment_id = gatewayPaymentId,
                 link_id = gatewayLinkId,
+                refund_id = gatewayRefundId,
                 mode
             });
 
@@ -374,8 +395,11 @@ public sealed class HospitalPaymentWebhookService
                 GatewayOrderId = gatewayOrderId,
                 GatewayPaymentId = gatewayPaymentId,
                 GatewayLinkId = gatewayLinkId,
+                GatewayRefundId = gatewayRefundId,
+                CfRefundId = cfRefundId,
                 HospitalPaymentOrderId = hospitalPaymentOrderId,
                 HospitalPaymentLinkId = hospitalPaymentLinkId,
+                HospitalPaymentRefundId = refundId,
                 Amount = amount,
                 Currency = "INR",
                 SignatureVerified = true,
@@ -497,48 +521,82 @@ public sealed class HospitalPaymentWebhookService
             };
         }
 
+        if (!CashfreeWebhookRequestReader.TryValidateWebhookTimestamp(timestamp) ||
+            !CashfreeWebhookRequestReader.TryDecodeCanonicalSignature(signature, out _))
+            return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+
         try
         {
             using var doc = JsonDocument.Parse(raw);
             var root = doc.RootElement;
-            var type = Text(root, "type");
-            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("data", out var data) ||
-                data.ValueKind != JsonValueKind.Object)
+            if (!CashfreeWebhookRequestReader.TryReadEventType(root, out var type))
                 return new Microsoft.AspNetCore.Mvc.BadRequestResult();
 
-            if (type != null && (type.StartsWith("DISPUTE_", StringComparison.Ordinal) ||
-                type.StartsWith("CHARGEBACK_", StringComparison.Ordinal)))
+            if (CashfreeWebhookRequestReader.IsSyntheticTestEvent(root, type))
+            {
+                if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                    return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+
+                _logger.LogInformation(
+                    "Acknowledged verified Cashfree dashboard test webhook on Hospital endpoint. Mode={Mode}, EventType={EventType}",
+                    mode, type);
+                return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                {
+                    received = true,
+                    ignored = true,
+                    scope = "HospitalTestPing",
+                    mode,
+                    eventType = type,
+                    message = "Verified Cashfree test webhook acknowledged."
+                });
+            }
+
+            if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+                return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+
+            if (type.StartsWith("DISPUTE_", StringComparison.Ordinal) ||
+                type.StartsWith("CHARGEBACK_", StringComparison.Ordinal))
             {
                 var disputeData = data.TryGetProperty("dispute", out var nested) &&
                     nested.ValueKind == JsonValueKind.Object ? nested : data;
                 var disputeId = Text(disputeData, "dispute_id");
                 var paymentHint = Text(disputeData, "cf_payment_id");
+                var orderHint = Text(disputeData, "order_id");
+                if (orderHint != null && !ValidId(orderHint))
+                    return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+
                 if (!ValidId(disputeId))
+                {
+                    if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                        return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
                     return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+                }
 
                 var matches = await _db.HospitalPaymentDisputes.AsNoTracking().Where(x =>
                     x.Provider == "Cashfree" && x.Mode == mode &&
                     x.GatewayDisputeId == disputeId).Take(2).ToListAsync(ct);
                 if (matches.Count > 1)
+                {
+                    if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                        return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
                     return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+                }
 
-                int candidateHospitalId;
+                int candidateHospitalId = 0;
                 if (matches.Count == 1)
                 {
                     var dispute = matches[0];
                     if (dispute.CashfreeCredentialId is null or <= 0 ||
                         (paymentHint != null && paymentHint != dispute.GatewayPaymentId))
+                    {
+                        if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                            return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
                         return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+                    }
                     candidateHospitalId = dispute.HospitalId;
                 }
-                else
+                else if (ValidId(paymentHint))
                 {
-                    if (!ValidId(paymentHint))
-                        return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
-                    var orderHint = Text(disputeData, "order_id");
-                    if (orderHint != null && !ValidId(orderHint))
-                        return new Microsoft.AspNetCore.Mvc.BadRequestResult();
-
                     var candidates = await (
                         from capture in _db.HospitalPaymentTransactions.AsNoTracking()
                         join original in _db.HospitalPaymentOrders.AsNoTracking()
@@ -552,9 +610,33 @@ public sealed class HospitalPaymentWebhookService
                             original.GatewayOrderId == capture.GatewayOrderId &&
                             (orderHint == null || original.GatewayOrderId == orderHint)
                         select capture.HospitalId).Take(2).ToListAsync(ct);
-                    if (candidates.Count != 1)
+                    if (candidates.Count > 1)
+                    {
+                        if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                            return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
                         return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
-                    candidateHospitalId = candidates[0];
+                    }
+                    if (candidates.Count == 1)
+                        candidateHospitalId = candidates[0];
+                }
+
+                if (candidateHospitalId <= 0)
+                {
+                    if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                        return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+
+                    _logger.LogInformation(
+                        "Ignored verified dispute webhook with no matching hospital payment record. Mode={Mode}, EventType={EventType}",
+                        mode, type);
+                    return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                    {
+                        received = true,
+                        ignored = true,
+                        scope = "UnmatchedOrOtherFlow",
+                        mode,
+                        eventType = type,
+                        message = "Authenticated webhook did not match any hospital dispute or payment and was acknowledged safely."
+                    });
                 }
 
                 var receipt = await ReceiveDisputeAsync(
@@ -592,8 +674,31 @@ public sealed class HospitalPaymentWebhookService
                 var links = await _db.HospitalPaymentLinks.AsNoTracking().Where(x =>
                     x.Provider == "Cashfree" && x.Mode == mode &&
                     x.GatewayLinkId == linkId && x.CashfreeCredentialId > 0).Take(2).ToListAsync(ct);
-                if (links.Count != 1)
+                if (links.Count == 0)
+                {
+                    if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                        return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+
+                    _logger.LogInformation(
+                        "Ignored verified PAYMENT_LINK_EVENT with no matching hospital payment link. Mode={Mode}",
+                        mode);
+                    return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                    {
+                        received = true,
+                        ignored = true,
+                        scope = "Unmatched",
+                        mode,
+                        eventType = type,
+                        message = "Authenticated payment link webhook did not match any hospital payment link and was acknowledged safely."
+                    });
+                }
+
+                if (links.Count > 1)
+                {
+                    if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                        return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
                     return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+                }
 
                 var link = links[0];
                 if (!await _gateway.VerifyWebhookSignatureAsync(link.HospitalId, mode, raw,
@@ -625,16 +730,218 @@ public sealed class HospitalPaymentWebhookService
                 return linkResponse;
             }
 
-            if (!data.TryGetProperty("order", out var orderData))
-                return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+            if (type == "REFUND_STATUS_WEBHOOK")
+            {
+                if (!data.TryGetProperty("refund", out var refundData) || refundData.ValueKind != JsonValueKind.Object)
+                {
+                    if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                        return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+                    return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+                }
+
+                var refundId = Text(refundData, "refund_id");
+                var refundOrderId = Text(refundData, "order_id");
+                var refundPaymentId = Text(refundData, "cf_payment_id");
+                if (!ValidId(refundId) ||
+                    (refundOrderId != null && !ValidId(refundOrderId)) ||
+                    (refundPaymentId != null && !ValidId(refundPaymentId)))
+                {
+                    if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                        return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+                    return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+                }
+
+                var refunds = await _db.HospitalPaymentRefunds.AsNoTracking()
+                    .Where(x => x.Provider == "Cashfree" &&
+                        x.Mode == mode &&
+                        x.GatewayRefundId == refundId &&
+                        x.CashfreeCredentialId > 0)
+                    .Take(2)
+                    .ToListAsync(ct);
+
+                if (refunds.Count == 0)
+                {
+                    if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                        return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+
+                    var isCmsRefund = await _db.CmsSubscriptionRefunds.AsNoTracking()
+                        .AnyAsync(x => x.GatewayRefundId == refundId && x.Mode == mode, ct) ||
+                        (!string.IsNullOrWhiteSpace(refundOrderId) &&
+                         await _db.SubscriptionPurchases.AsNoTracking()
+                            .AnyAsync(x => x.GatewayOrderId == refundOrderId && x.GatewayMode == mode, ct));
+
+                    var scope = isCmsRefund ? "Cms" : "Unmatched";
+                    _logger.LogInformation(
+                        "Ignored verified refund webhook on Hospital endpoint without mutating records. Scope={Scope}, Mode={Mode}",
+                        scope, mode);
+                    return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                    {
+                        received = true,
+                        ignored = true,
+                        scope,
+                        mode,
+                        eventType = type,
+                        message = isCmsRefund
+                            ? "Refund webhook belongs to CMS subscriptions and was acknowledged without modifying hospital or subscription records."
+                            : "Authenticated refund webhook did not match any hospital refund and was acknowledged safely."
+                    });
+                }
+
+                if (refunds.Count > 1)
+                {
+                    if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                        return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+                    return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+                }
+
+                var refund = refunds[0];
+                if (!await _gateway.VerifyWebhookSignatureAsync(refund.HospitalId, mode, raw,
+                    timestamp, signature, refund.CashfreeCredentialId!.Value, ct))
+                    return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+
+                var refundCurrency = Text(refundData, "refund_currency");
+                if (refundCurrency != null && !string.Equals(refundCurrency, refund.Currency ?? "INR", StringComparison.Ordinal))
+                {
+                    return new Microsoft.AspNetCore.Mvc.ConflictObjectResult(new
+                    {
+                        received = false,
+                        status = "CurrencyMismatch",
+                        message = "Refund currency does not match hospital refund record."
+                    });
+                }
+
+                if ((refundOrderId != null && refund.GatewayOrderId != null && refundOrderId != refund.GatewayOrderId) ||
+                    (refundPaymentId != null && refund.GatewayPaymentId != null && refundPaymentId != refund.GatewayPaymentId))
+                {
+                    return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+                }
+
+                var webhookRefundAmount = ReadDecimal(refundData, "refund_amount");
+                if (webhookRefundAmount.HasValue && webhookRefundAmount.Value != refund.Amount)
+                {
+                    return new Microsoft.AspNetCore.Mvc.ConflictObjectResult(new
+                    {
+                        received = false,
+                        status = "AmountMismatch",
+                        message = "Refund amount does not match hospital refund record."
+                    });
+                }
+
+                var refundLog = await RecordOrderOrLinkEventAsync(
+                    refund.HospitalId, null, refund.BillingId, mode, refund.CashfreeCredentialId!.Value,
+                    type, HospitalPaymentWebhookEvent.CategoryRefund, refund.GatewayOrderId,
+                    refund.GatewayPaymentId, null, null, null,
+                    refund.Amount, raw, timestamp, ct,
+                    refundId: refund.Id,
+                    gatewayRefundId: refund.GatewayRefundId,
+                    cfRefundId: refund.CfRefundId);
+
+                if (_refundReconciliation == null)
+                    return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+
+                var reconciled = await _refundReconciliation.ReconcileAsync(refund.HospitalId, refund.Id, ct);
+                if (reconciled.Outcome == "Reconciled")
+                {
+                    await MarkOrderOrLinkWebhookProcessedAsync(refundLog.EventId, ct);
+                    return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                    {
+                        received = true,
+                        mode,
+                        duplicate = refundLog.Duplicate,
+                        eventId = refundLog.EventId,
+                        refundId = refund.Id,
+                        status = reconciled.Outcome,
+                        isSandbox = mode == "Test",
+                        financialProcessingConfirmed = true,
+                        message = reconciled.Message
+                    });
+                }
+
+                if (reconciled.Outcome == "ReviewRequired")
+                {
+                    return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                    {
+                        received = true,
+                        mode,
+                        duplicate = refundLog.Duplicate,
+                        eventId = refundLog.EventId,
+                        refundId = refund.Id,
+                        status = reconciled.Outcome,
+                        isSandbox = mode == "Test",
+                        financialProcessingConfirmed = false,
+                        message = reconciled.Message
+                    });
+                }
+
+                return new Microsoft.AspNetCore.Mvc.ObjectResult(new
+                {
+                    received = false,
+                    eventId = refundLog.EventId,
+                    refundId = refund.Id,
+                    status = reconciled.Outcome,
+                    message = reconciled.Message
+                })
+                {
+                    StatusCode = 503
+                };
+            }
+
+            if (!data.TryGetProperty("order", out var orderData) || orderData.ValueKind != JsonValueKind.Object)
+            {
+                if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                    return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+
+                return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                {
+                    received = true,
+                    ignored = true,
+                    scope = "Unmatched",
+                    mode,
+                    eventType = type,
+                    message = "Authenticated webhook without hospital order context acknowledged safely."
+                });
+            }
+
             var gatewayOrderId = Text(orderData, "order_id");
             if (!ValidId(gatewayOrderId))
+            {
+                if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                    return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
                 return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+            }
 
             var orders = await _db.HospitalPaymentOrders.AsNoTracking().Where(x =>
                 x.GatewayOrderId == gatewayOrderId && x.Mode == mode && x.CashfreeCredentialId > 0).Take(2).ToListAsync(ct);
-            if (orders.Count != 1)
+            if (orders.Count == 0)
+            {
+                if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                    return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
+
+                var isCmsOrder = await _db.SubscriptionPurchases.AsNoTracking()
+                    .AnyAsync(x => x.GatewayOrderId == gatewayOrderId && x.GatewayMode == mode, ct);
+                var scope = isCmsOrder ? "Cms" : "Unmatched";
+                _logger.LogInformation(
+                    "Ignored verified webhook on Hospital endpoint without mutating records. Scope={Scope}, Mode={Mode}, EventType={EventType}",
+                    scope, mode, type);
+                return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                {
+                    received = true,
+                    ignored = true,
+                    scope,
+                    mode,
+                    eventType = type,
+                    message = isCmsOrder
+                        ? "Webhook belongs to CMS subscriptions and was acknowledged without modifying hospital or subscription records."
+                        : "Authenticated webhook did not match any hospital order and was acknowledged safely."
+                });
+            }
+
+            if (orders.Count > 1)
+            {
+                if (!await _gateway.VerifyWebhookSignatureForModeAsync(mode, raw, timestamp, signature, ct))
+                    return new Microsoft.AspNetCore.Mvc.UnauthorizedResult();
                 return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+            }
 
             var order = orders[0];
             if (!await _gateway.VerifyWebhookSignatureAsync(order.HospitalId, mode, raw,
@@ -647,23 +954,71 @@ public sealed class HospitalPaymentWebhookService
                     order.HospitalId, order.BranchId, order.BillingId, mode, order.CashfreeCredentialId!.Value,
                     type, HospitalPaymentWebhookEvent.CategoryPayment, gatewayOrderId, null, null,
                     order.Id, null, order.Amount, raw, timestamp, ct);
+                await MarkOrderOrLinkWebhookProcessedAsync(failedLog.EventId, ct);
                 return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
                 {
                     received = true,
                     mode,
                     duplicate = failedLog.Duplicate,
-                    eventId = failedLog.EventId
+                    eventId = failedLog.EventId,
+                    eventType = type
                 });
             }
 
             if (type != "PAYMENT_SUCCESS_WEBHOOK")
-                return new Microsoft.AspNetCore.Mvc.StatusCodeResult(503);
+            {
+                _logger.LogInformation(
+                    "Ignored authenticated unsupported event type on Hospital endpoint. Mode={Mode}, EventType={EventType}",
+                    mode, type);
+                return new Microsoft.AspNetCore.Mvc.OkObjectResult(new
+                {
+                    received = true,
+                    ignored = true,
+                    scope = "UnsupportedEventType",
+                    mode,
+                    eventType = type
+                });
+            }
+
+            var orderCurrency = Text(orderData, "order_currency");
+            if (orderCurrency != null && !string.Equals(orderCurrency, order.Currency, StringComparison.Ordinal))
+            {
+                return new Microsoft.AspNetCore.Mvc.ConflictObjectResult(new
+                {
+                    received = false,
+                    status = "CurrencyMismatch",
+                    message = "Webhook order currency does not match hospital order."
+                });
+            }
+
+            var orderAmount = ReadDecimal(orderData, "order_amount");
+            if (orderAmount.HasValue && orderAmount.Value != order.Amount)
+            {
+                return new Microsoft.AspNetCore.Mvc.ConflictObjectResult(new
+                {
+                    received = false,
+                    status = "AmountMismatch",
+                    message = "Webhook order amount does not match hospital order."
+                });
+            }
+
             if (!data.TryGetProperty("payment", out var payment))
                 return new Microsoft.AspNetCore.Mvc.BadRequestResult();
 
             var paymentId = Text(payment, "cf_payment_id");
             if (!ValidId(paymentId) || Text(payment, "payment_status") != "SUCCESS")
                 return new Microsoft.AspNetCore.Mvc.BadRequestResult();
+
+            var paymentAmount = ReadDecimal(payment, "payment_amount");
+            if (paymentAmount.HasValue && paymentAmount.Value != order.Amount)
+            {
+                return new Microsoft.AspNetCore.Mvc.ConflictObjectResult(new
+                {
+                    received = false,
+                    status = "AmountMismatch",
+                    message = "Webhook payment amount does not match hospital order."
+                });
+            }
 
             var mappedLinks = await _db.HospitalPaymentLinks.AsNoTracking().Where(x =>
                 x.HospitalPaymentOrderId == order.Id).Take(2).ToListAsync(ct);

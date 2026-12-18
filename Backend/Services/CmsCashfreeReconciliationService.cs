@@ -166,11 +166,8 @@ public sealed class CmsCashfreeReconciliationService
             if (root.ValueKind != JsonValueKind.Object)
                 return "InvalidPayload";
 
-            var eventType = ReadJsonString(
-                root,
-                "type");
-
-            if (eventType != PaymentSuccessEvent)
+            if (!CashfreeWebhookRequestReader.TryReadEventType(root, out var eventType) ||
+                eventType != PaymentSuccessEvent)
                 return "WebhookEventTypeMismatch";
 
             if (!root.TryGetProperty(

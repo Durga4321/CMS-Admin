@@ -37,14 +37,37 @@ const ID_KEYS = [
 ];
 
 const UNIQUE_PHONE_SOURCES = [
-  { source: "Doctor", path: "Doctor" },
-  { source: "Receptionist", path: "Receptionist" },
-  { source: "Patient", path: "Patient" },
-  { source: "Clinics", path: "Clinics" },
-  { source: "Branch", path: "Branch" },
-  { source: "admins", path: "admins" },
-  { source: "users", path: "users" },
+  { source: "Doctor", path: "Doctor", roles: ["admin", "superadmin", "receptionist"] },
+  { source: "Receptionist", path: "Receptionist", roles: ["admin"] },
+  { source: "Patient", path: "Patient", roles: ["admin", "superadmin", "receptionist", "doctor", "nurse", "pharmacist", "labtechnician"] },
+  { source: "Clinics", path: "Clinics", roles: ["admin"] },
+  { source: "Branch", path: "Branch", roles: ["admin"] },
+  { source: "admins", path: "admins", roles: ["superadmin"] },
+  { source: "users", path: "users", roles: ["admin"] },
 ];
+
+const extractJwtRole = (token) => {
+  try {
+    const parts = String(token || "").split(".");
+    if (parts.length !== 3 || !parts[1]) return "";
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    const json =
+      typeof atob === "function"
+        ? atob(padded)
+        : Buffer.from(padded, "base64").toString("utf8");
+    const claims = JSON.parse(json || "{}");
+    const roleClaim =
+      claims?.role ??
+      claims?.roles ??
+      claims?.["http://schemas.microsoft.com/ws/2008/06/identity/claims/role"] ??
+      "";
+    const resolved = Array.isArray(roleClaim) ? roleClaim[0] : roleClaim;
+    return String(resolved || "").trim().toLowerCase();
+  } catch {
+    return "";
+  }
+};
 
 const parseListResponse = (data) => {
   if (Array.isArray(data)) return data;
@@ -83,7 +106,7 @@ const hasDuplicateInRecords = (records = [], phone, source, current = {}) =>
       getRecordPhones(record).includes(phone)
   );
 
-const fetchSourceRecords = async ({ path }) => {
+const fetchSourceRecords = async ({ path, roles = [] }) => {
   const token =
     getApiSessionToken() ||
     localStorage.getItem("token") ||
@@ -91,6 +114,8 @@ const fetchSourceRecords = async ({ path }) => {
     localStorage.getItem("superAdminToken") ||
     localStorage.getItem("patientToken");
   if (!token) return [];
+  const role = extractJwtRole(token);
+  if (role && roles.length > 0 && !roles.includes(role)) return [];
   const response = await fetch(apiUrl(path), {
     headers: {
       "ngrok-skip-browser-warning": "true",

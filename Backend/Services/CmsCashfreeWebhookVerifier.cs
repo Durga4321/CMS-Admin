@@ -169,33 +169,64 @@ public sealed class CmsCashfreeWebhookVerifier
         // PAYMENTS - LOAD CMS CASHFREE CREDENTIALS
         // =================================================
 
-        // For payment and refund notifications, authenticate the exact credential
-        // pinned to the original purchase, not merely any CMS secret in this mode.
-        // Other event types remain scope-authenticated inbox evidence only.
+        // For payment and refund notifications matching a local CMS purchase,
+        // authenticate against the credential pinned to that purchase (while
+        // allowing unknown/cross-flow/test webhooks to authenticate against
+        // active/grace-period CMS credentials so no pre-signature oracle exists).
         int? pinnedCredentialId = null;
         try
         {
             using var document = JsonDocument.Parse(rawBody);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return false;
-            var type = ReadId(root, "type");
-            if (string.IsNullOrWhiteSpace(type) || type.Length > 100) return false;
+            if (!CashfreeWebhookRequestReader.TryReadEventType(root, out var type)) return false;
             if (type == "PAYMENT_SUCCESS_WEBHOOK" || type == "REFUND_STATUS_WEBHOOK")
             {
-                if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object ||
-                    !data.TryGetProperty(type == "PAYMENT_SUCCESS_WEBHOOK" ? "order" : "refund", out var entity))
-                    return false;
-                var orderId = ReadId(entity, "order_id");
-                if (string.IsNullOrWhiteSpace(orderId) || orderId.Length > 150 || orderId != orderId.Trim())
-                    return false;
-                var purchases = _db.SubscriptionPurchases.AsNoTracking()
-                    .Where(x => x.GatewayOrderId == orderId && x.GatewayMode == mode &&
-                        x.CashfreeCredentialId > 0 && x.RazorpayCredentialId == null)
-                    .Select(x => new { x.GatewayOrderId, x.GatewayMode, x.CashfreeCredentialId })
-                    .Take(2).ToList();
-                if (purchases.Count != 1 || purchases[0].GatewayOrderId != orderId ||
-                    purchases[0].GatewayMode != mode) return false;
-                pinnedCredentialId = purchases[0].CashfreeCredentialId;
+                if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object &&
+                    data.TryGetProperty(type == "PAYMENT_SUCCESS_WEBHOOK" ? "order" : "refund", out var entity) &&
+                    entity.ValueKind == JsonValueKind.Object)
+                {
+                    var orderId = ReadId(entity, "order_id");
+                    if (!string.IsNullOrWhiteSpace(orderId))
+                    {
+                        if (orderId.Length > 150 || orderId != orderId.Trim())
+                            return false;
+
+                        var purchases = _db.SubscriptionPurchases.AsNoTracking()
+                            .Where(x => x.GatewayOrderId == orderId && x.GatewayMode == mode &&
+                                x.CashfreeCredentialId > 0 && x.RazorpayCredentialId == null)
+                            .Select(x => new { x.GatewayOrderId, x.GatewayMode, x.CashfreeCredentialId })
+                            .Take(2).ToList();
+                        if (purchases.Count > 1) return false;
+                        if (purchases.Count == 1)
+                        {
+                            if (purchases[0].GatewayOrderId != orderId || purchases[0].GatewayMode != mode)
+                                return false;
+                            pinnedCredentialId = purchases[0].CashfreeCredentialId;
+                        }
+                    }
+                    else if (type == "REFUND_STATUS_WEBHOOK")
+                    {
+                        var refundId = ReadId(entity, "refund_id");
+                        if (!string.IsNullOrWhiteSpace(refundId))
+                        {
+                            if (refundId.Length > 150 || refundId != refundId.Trim())
+                                return false;
+
+                            var refundMatches = (
+                                from r in _db.CmsSubscriptionRefunds.AsNoTracking()
+                                join p in _db.SubscriptionPurchases.AsNoTracking()
+                                    on r.SubscriptionPurchaseId equals p.Id
+                                where r.GatewayRefundId == refundId && r.Mode == mode &&
+                                      p.CashfreeCredentialId > 0 && p.RazorpayCredentialId == null
+                                select p.CashfreeCredentialId)
+                                .Take(2).ToList();
+                            if (refundMatches.Count > 1) return false;
+                            if (refundMatches.Count == 1)
+                                pinnedCredentialId = refundMatches[0];
+                        }
+                    }
+                }
             }
         }
         catch (JsonException) { return false; }
@@ -310,46 +341,8 @@ public sealed class CmsCashfreeWebhookVerifier
     // =====================================================
 
     private static bool TryValidateTimestamp(
-        string timestamp)
-    {
-        if (string.IsNullOrWhiteSpace(timestamp))
-            return false;
-
-        if (!long.TryParse(
-                timestamp,
-                NumberStyles.None,
-                CultureInfo.InvariantCulture,
-                out var timestampValue))
-        {
-            return false;
-        }
-
-        if (timestampValue <= 0)
-            return false;
-
-        DateTimeOffset webhookTime;
-
-        try
-        {
-            webhookTime =
-                DateTimeOffset.FromUnixTimeMilliseconds(
-                    timestampValue);
-        }
-        catch (ArgumentOutOfRangeException)
-        {
-            return false;
-        }
-
-        var now = DateTimeOffset.UtcNow;
-
-        if (webhookTime > now.AddMinutes(
-                MaximumFutureClockSkewMinutes))
-        {
-            return false;
-        }
-
-        return true;
-    }
+        string timestamp) =>
+        CashfreeWebhookRequestReader.TryValidateWebhookTimestamp(timestamp);
 
     // =====================================================
     // PAYMENTS - CASHFREE HMAC-SHA256 VERIFICATION

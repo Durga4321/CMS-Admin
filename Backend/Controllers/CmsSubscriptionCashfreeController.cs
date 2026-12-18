@@ -338,9 +338,10 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         if (!IsFinancialEnvironmentAllowed(purchase.GatewayMode))
             return Conflict(new { message = "Original order mode does not match the financial database environment." });
         await orderTx.CommitAsync();
-        var mode = purchase.GatewayMode;
+        var mode = purchase.GatewayMode!;
         var orderId = purchase.GatewayOrderId!;
         var credentialId = purchase.CashfreeCredentialId.Value;
+        var idempotencyKey = purchase.PaymentIdempotencyKey.Value;
         string cfId, session;
         try
         {
@@ -350,17 +351,90 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                 var remote = await _gateway.FetchOrderAsync(mode, orderId, credentialId);
                 if (GatewayText(remote, "order_id") != orderId ||
                     remote.GetProperty("order_amount").GetDecimal() != purchase.Amount ||
-                    remote.GetProperty("order_currency").GetString() != "INR" ||
-                    remote.GetProperty("order_status").GetString() != "ACTIVE")
+                    remote.GetProperty("order_currency").GetString() != "INR")
                     return Conflict(new { message = "Order is not payable; verify or reconcile it.", purchaseId, orderId, requiresReconciliation = true });
-                cfId = GatewayText(remote, "cf_order_id");
-                session = GatewayText(remote, "payment_session_id");
+
+                var remoteStatus = GatewayText(remote, "order_status");
+                if (remoteStatus == "ACTIVE")
+                {
+                    cfId = GatewayText(remote, "cf_order_id");
+                    session = GatewayText(remote, "payment_session_id");
+                }
+                else if (remoteStatus is "EXPIRED" or "TERMINATED" or "CANCELLED")
+                {
+                    // Confirm zero captured/pending attempts before replacing a terminal unpaid order.
+                    var remotePayments = await _gateway.FetchOrderPaymentsAsync(mode, orderId, credentialId);
+                    var hasNonTerminalAttempt = remotePayments.ValueKind != JsonValueKind.Array ||
+                        remotePayments.EnumerateArray().Any(p =>
+                            GatewayText(p, "payment_status") is not ("FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID"));
+                    if (hasNonTerminalAttempt)
+                        return Conflict(new { message = "Order is not payable; verify or reconcile it.", purchaseId, orderId, requiresReconciliation = true });
+
+                    var merchant = await _db.CmsOwnerMerchantSettings.AsNoTracking().SingleOrDefaultAsync(x => x.Id == 1);
+                    if (merchant == null || merchant.Provider != "Cashfree" || !merchant.IsEnabled ||
+                        !merchant.IsCredentialVerified || merchant.Mode != mode || !IsFinancialEnvironmentAllowed(mode))
+                        return Conflict(new { message = "CMS owner merchant is not ready for replacement order.", purchaseId });
+
+                    var nextCredentialId = await _gateway.GetActiveCredentialIdAsync(mode);
+
+                    _db.Entry(purchase).State = EntityState.Detached;
+                    await using var rotateTx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+                    var rotating = (await _db.SubscriptionPurchases.FromSqlInterpolated(
+                        $"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE").ToListAsync()).Single();
+                    if (rotating.GatewayOrderId != orderId || rotating.CashfreeCredentialId != credentialId ||
+                        rotating.GatewayMode != mode || rotating.Amount != purchase.Amount ||
+                        rotating.AdminUserId != admin.Id || rotating.HospitalId != admin.HospitalId ||
+                        !rotating.CanRequestPaymentResume || rotating.RazorpayCredentialId.HasValue ||
+                        rotating.PaymentIdempotencyKey != idempotencyKey)
+                        return Conflict(new { message = "Purchase changed; verify payment status." });
+
+                    var hasHistory = await _db.ClinicSubscriptions.AsNoTracking()
+                        .AnyAsync(x => x.HospitalId == admin.HospitalId);
+                    if (isInitial == hasHistory)
+                        return Conflict(new { message = "Purchase type no longer matches clinic subscription history.", purchaseId });
+                    var checkNow = DateTime.UtcNow;
+                    if (rotating.PurchaseType == "Upgrade" &&
+                        !await _db.ClinicSubscriptions.AsNoTracking().AnyAsync(x =>
+                            x.Id == rotating.OriginalSubscriptionId && x.HospitalId == admin.HospitalId &&
+                            x.Status == "Active" && x.StartDate <= checkNow && x.EndDate > checkNow && x.SupersededAt == null))
+                        return Conflict(new { message = "Original subscription is no longer eligible for upgrade.", purchaseId });
+                    if (await _db.SubscriptionPurchases.AsNoTracking().AnyAsync(x =>
+                        x.Id != rotating.Id && x.HospitalId == admin.HospitalId && x.ActivatedAt == null))
+                        return Conflict(new { message = "Another unresolved subscription purchase exists. Review existing purchases before payment.", purchaseId });
+
+                    orderId = $"cms-{Guid.NewGuid():N}";
+                    idempotencyKey = Guid.NewGuid();
+                    credentialId = nextCredentialId;
+                    rotating.GatewayOrderId = orderId;
+                    rotating.PaymentIdempotencyKey = idempotencyKey;
+                    rotating.CashfreeCredentialId = credentialId;
+                    rotating.CfOrderId = null;
+                    rotating.PaymentSessionId = null;
+                    rotating.PaymentStatus = "Pending";
+                    rotating.PaymentFailureReason = null;
+                    rotating.PaymentAttemptCount++;
+                    rotating.LastPaymentAttemptAt = DateTime.UtcNow;
+                    await _db.SaveChangesAsync();
+                    await rotateTx.CommitAsync();
+                    _db.Entry(rotating).State = EntityState.Detached;
+
+                    var replaced = await _gateway.CreateOrderWithCredentialAsync(mode, purchase.Amount,
+                        orderId, $"cms-admin-{admin.Id}", purchase.MobileNumber,
+                        idempotencyKey, credentialId);
+                    cfId = replaced.CfOrderId;
+                    session = replaced.PaymentSessionId;
+                    reused = false;
+                }
+                else
+                {
+                    return Conflict(new { message = "Order is not payable; verify or reconcile it.", purchaseId, orderId, requiresReconciliation = true });
+                }
             }
             else
             {
                 var result = await _gateway.CreateOrderWithCredentialAsync(mode, purchase.Amount,
                     orderId, $"cms-admin-{admin.Id}", purchase.MobileNumber,
-                    purchase.PaymentIdempotencyKey.Value, credentialId);
+                    idempotencyKey, credentialId);
                 cfId = result.CfOrderId;
                 session = result.PaymentSessionId;
             }
@@ -378,7 +452,7 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             current.GatewayMode != mode || current.Amount != purchase.Amount ||
             current.AdminUserId != admin.Id || current.HospitalId != admin.HospitalId ||
             !current.CanRequestPaymentResume ||
-            current.PaymentIdempotencyKey != purchase.PaymentIdempotencyKey ||
+            current.PaymentIdempotencyKey != idempotencyKey ||
             (current.CfOrderId != null && current.CfOrderId != cfId))
             return Conflict(new { message = "Purchase changed; verify payment status." });
         current.PaymentStatus = "Pending";

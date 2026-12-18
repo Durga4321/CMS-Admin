@@ -139,7 +139,8 @@ public sealed class CmsSubscriptionCashfreeService
             throw new ArgumentException("Valid order and customer details are required.");
         var c = await ResolveAsync(mode, credentialId, true, ct);
         var payload = PaymentModePolicy.BuildCashfreeOrderPayload(
-            orderId, amount, customerId, customerPhone, _configuration);
+            orderId, amount, customerId, customerPhone, _configuration,
+            PaymentModePolicy.CashfreeWebhookFlow.CmsSubscription, mode);
         var result = await SendAsync(c, HttpMethod.Post, "orders", payload, idempotencyKey, ct);
         if (Text(result, "order_id") != orderId || result.GetProperty("order_amount").GetDecimal() != amount ||
             Text(result, "order_currency") != "INR")
@@ -270,24 +271,9 @@ public sealed class CmsSubscriptionCashfreeService
         CancellationToken ct = default)
     {
         if (rawBody == null || rawBody.Length == 0 || rawBody.Length > 1024 * 1024 ||
-            string.IsNullOrWhiteSpace(timestamp) || timestamp.Length > 20 ||
-            string.IsNullOrWhiteSpace(signature) || signature.Length > 256 ||
-            signature != signature.Trim() || !PaymentModePolicy.IsValidMode(mode) || credentialId <= 0)
-            return false;
-
-        if (!long.TryParse(timestamp, NumberStyles.None, CultureInfo.InvariantCulture, out var milliseconds) || milliseconds <= 0)
-            return false;
-        try
-        {
-            if (DateTimeOffset.FromUnixTimeMilliseconds(milliseconds) > DateTimeOffset.UtcNow.AddMinutes(5))
-                return false;
-        }
-        catch (ArgumentOutOfRangeException) { return false; }
-
-        byte[] received;
-        try { received = Convert.FromBase64String(signature); }
-        catch (FormatException) { return false; }
-        if (received.Length != 32 || Convert.ToBase64String(received) != signature)
+            !PaymentModePolicy.IsValidMode(mode) || credentialId <= 0 ||
+            !CashfreeWebhookRequestReader.TryValidateWebhookTimestamp(timestamp) ||
+            !CashfreeWebhookRequestReader.TryDecodeCanonicalSignature(signature, out var received))
             return false;
 
         var c = await ResolveAsync(mode, credentialId, false, ct);

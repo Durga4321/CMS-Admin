@@ -393,16 +393,90 @@ public static class PaymentModePolicy
             : message.Trim();
     }
 
-    public static string? GetConfiguredCashfreeWebhookUrl(IConfiguration? configuration)
+    public enum CashfreeWebhookFlow
     {
-        var configured = configuration?["Payments:Cashfree:WebhookUrl"]?.Trim();
-        if (string.IsNullOrWhiteSpace(configured))
+        Unified = 0,
+        CmsSubscription = 1,
+        HospitalPayment = 2
+    }
+
+    public static string? GetConfiguredCashfreeWebhookUrl(IConfiguration? configuration) =>
+        GetConfiguredCashfreeWebhookUrl(configuration, CashfreeWebhookFlow.Unified, null);
+
+    public static string? GetConfiguredCashfreeWebhookUrl(
+        IConfiguration? configuration,
+        CashfreeWebhookFlow flow,
+        string? mode)
+    {
+        var normalizedMode = NormalizeMode(mode);
+        var section = flow switch
+        {
+            CashfreeWebhookFlow.CmsSubscription => "CmsOwner",
+            CashfreeWebhookFlow.HospitalPayment => "Hospital",
+            _ => "Cashfree"
+        };
+
+        var candidates = new List<string?>();
+        if (flow != CashfreeWebhookFlow.Unified)
+        {
+            var template = configuration?[$"Payments:{section}:WebhookUrlTemplate"]?.Trim();
+            if (!string.IsNullOrWhiteSpace(template) && normalizedMode != null)
+            {
+                candidates.Add(template.Replace("{mode}", normalizedMode, StringComparison.OrdinalIgnoreCase));
+            }
+            candidates.Add(configuration?[$"Payments:{section}:WebhookUrl"]?.Trim());
+        }
+
+        candidates.Add(configuration?["Payments:Cashfree:WebhookUrl"]?.Trim());
+
+        foreach (var candidate in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+                continue;
+
+            if (Uri.TryCreate(candidate, UriKind.Absolute, out var uri) &&
+                string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return uri.AbsoluteUri;
+            }
+        }
+
+        return null;
+    }
+
+    public static string? GetConfiguredCashfreeReturnUrl(
+        IConfiguration? configuration,
+        CashfreeWebhookFlow flow,
+        string orderId)
+    {
+        if (string.IsNullOrWhiteSpace(orderId))
             return null;
 
-        if (Uri.TryCreate(configured, UriKind.Absolute, out var uri) &&
-            string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        var section = flow switch
         {
-            return uri.AbsoluteUri;
+            CashfreeWebhookFlow.CmsSubscription => "CmsOwner",
+            CashfreeWebhookFlow.HospitalPayment => "Hospital",
+            _ => "Cashfree"
+        };
+
+        var candidates = new[]
+        {
+            configuration?[$"Payments:{section}:ReturnUrlTemplate"]?.Trim(),
+            configuration?["Payments:Cashfree:ReturnUrlTemplate"]?.Trim()
+        };
+
+        var escapedOrderId = Uri.EscapeDataString(orderId);
+        foreach (var candidate in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+                continue;
+
+            var expanded = candidate.Replace("{order_id}", escapedOrderId, StringComparison.OrdinalIgnoreCase);
+            if (Uri.TryCreate(expanded, UriKind.Absolute, out var uri) &&
+                string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return uri.AbsoluteUri;
+            }
         }
 
         return null;
@@ -420,7 +494,24 @@ public static class PaymentModePolicy
         decimal amount,
         string customerId,
         string customerPhone,
-        IConfiguration? configuration)
+        IConfiguration? configuration) =>
+        BuildCashfreeOrderPayload(
+            orderId,
+            amount,
+            customerId,
+            customerPhone,
+            configuration,
+            CashfreeWebhookFlow.Unified,
+            null);
+
+    public static object BuildCashfreeOrderPayload(
+        string orderId,
+        decimal amount,
+        string customerId,
+        string customerPhone,
+        IConfiguration? configuration,
+        CashfreeWebhookFlow flow,
+        string? mode = null)
     {
         var customerDetails = new
         {
@@ -428,7 +519,25 @@ public static class PaymentModePolicy
             customer_phone = customerPhone
         };
 
-        var notifyUrl = GetConfiguredCashfreeWebhookUrl(configuration);
+        var notifyUrl = GetConfiguredCashfreeWebhookUrl(configuration, flow, mode);
+        var returnUrl = GetConfiguredCashfreeReturnUrl(configuration, flow, orderId);
+
+        if (!string.IsNullOrWhiteSpace(notifyUrl) && !string.IsNullOrWhiteSpace(returnUrl))
+        {
+            return new
+            {
+                order_id = orderId,
+                order_amount = amount,
+                order_currency = "INR",
+                customer_details = customerDetails,
+                order_meta = new
+                {
+                    notify_url = notifyUrl,
+                    return_url = returnUrl
+                }
+            };
+        }
+
         if (!string.IsNullOrWhiteSpace(notifyUrl))
         {
             return new
@@ -440,6 +549,21 @@ public static class PaymentModePolicy
                 order_meta = new
                 {
                     notify_url = notifyUrl
+                }
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(returnUrl))
+        {
+            return new
+            {
+                order_id = orderId,
+                order_amount = amount,
+                order_currency = "INR",
+                customer_details = customerDetails,
+                order_meta = new
+                {
+                    return_url = returnUrl
                 }
             };
         }

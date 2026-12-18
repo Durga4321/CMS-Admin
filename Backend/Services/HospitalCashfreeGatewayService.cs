@@ -172,7 +172,8 @@ public sealed class HospitalCashfreeGatewayService
             throw new ArgumentException("Valid order and customer details are required.");
         var c = await ResolveAsync(hospitalId, mode, credentialId, true, ct);
         var payload = PaymentModePolicy.BuildCashfreeOrderPayload(
-            orderId, amount, customerId, customerPhone, _configuration);
+            orderId, amount, customerId, customerPhone, _configuration,
+            PaymentModePolicy.CashfreeWebhookFlow.HospitalPayment, mode);
         var result = await SendAsync(c, HttpMethod.Post, "orders", payload, idempotencyKey, ct);
         if (Text(result, "order_id") != orderId || result.GetProperty("order_amount").GetDecimal() != amount ||
             Text(result, "order_currency") != "INR")
@@ -496,20 +497,67 @@ public sealed class HospitalCashfreeGatewayService
         byte[] rawBody, string timestamp, string signature, int credentialId,
         CancellationToken ct = default)
     {
-        if (rawBody == null || rawBody.Length == 0 || rawBody.Length > 1024 * 1024 ||
-            string.IsNullOrWhiteSpace(timestamp) || timestamp.Length > 20 ||
-            string.IsNullOrWhiteSpace(signature) || signature.Length > 128 ||
-            !long.TryParse(timestamp, NumberStyles.None, CultureInfo.InvariantCulture, out var milliseconds) ||
-            milliseconds <= 0 || milliseconds > DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds())
+        if (rawBody == null || rawBody.Length == 0 || rawBody.Length > CashfreeWebhookRequestReader.MaxWebhookBodyBytes ||
+            !CashfreeWebhookRequestReader.TryValidateWebhookTimestamp(timestamp) ||
+            !CashfreeWebhookRequestReader.TryDecodeCanonicalSignature(signature, out _))
             return false;
+
         var c = await ResolveAsync(hospitalId, mode, credentialId, false, ct);
-        var ts = Encoding.UTF8.GetBytes(timestamp);
-        var data = new byte[ts.Length + rawBody.Length];
-        Buffer.BlockCopy(ts, 0, data, 0, ts.Length);
-        Buffer.BlockCopy(rawBody, 0, data, ts.Length, rawBody.Length);
-        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(_store.DecryptSecretKey(c.EncryptedSecretKey)));
-        try { return CryptographicOperations.FixedTimeEquals(hmac.ComputeHash(data), Convert.FromBase64String(signature)); }
-        catch (FormatException) { return false; }
+        var secret = _store.DecryptSecretKey(c.EncryptedSecretKey);
+        return CashfreeWebhookRequestReader.VerifyHmacSignature(rawBody, timestamp, signature, secret);
+    }
+
+    // Authenticates webhooks belonging to another shared-merchant payment flow or
+    // Cashfree Dashboard endpoint tests against verified hospital credentials in mode.
+    public async Task<bool> VerifyWebhookSignatureForModeAsync(string mode,
+        byte[] rawBody, string timestamp, string signature,
+        CancellationToken ct = default)
+    {
+        if (!PaymentModePolicy.IsValidMode(mode) ||
+            rawBody == null || rawBody.Length == 0 ||
+            rawBody.Length > CashfreeWebhookRequestReader.MaxWebhookBodyBytes ||
+            !CashfreeWebhookRequestReader.TryValidateWebhookTimestamp(timestamp) ||
+            !CashfreeWebhookRequestReader.TryDecodeCanonicalSignature(signature, out _))
+            return false;
+
+        var now = DateTime.UtcNow;
+        var gracePeriodStart = now.AddDays(-7);
+        var credentials = await _db.CashfreeMerchantCredentials
+            .AsNoTracking()
+            .Where(x => x.Provider == CashfreeMerchantCredential.ProviderCashfree &&
+                x.MerchantType == CashfreeMerchantCredential.MerchantTypeHospital &&
+                x.HospitalId != null && x.Mode == mode && x.IsVerified &&
+                ((x.IsActive && x.RetiredAt == null) ||
+                 (!x.IsActive && x.RetiredAt.HasValue &&
+                  x.RetiredAt.Value >= gracePeriodStart && x.RetiredAt.Value <= now)))
+            .OrderByDescending(x => x.IsActive)
+            .ThenByDescending(x => x.CreatedAt)
+            .ToListAsync(ct);
+
+        foreach (var credential in credentials)
+        {
+            if (credential.HospitalId is not > 0 ||
+                !credential.MatchesHistoricalPayment(
+                    CashfreeMerchantCredential.MerchantTypeHospital,
+                    credential.HospitalId.Value,
+                    mode))
+                continue;
+
+            string secret;
+            try
+            {
+                secret = _store.DecryptSecretKey(credential.EncryptedSecretKey);
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            if (CashfreeWebhookRequestReader.VerifyHmacSignature(rawBody, timestamp, signature, secret))
+                return true;
+        }
+
+        return false;
     }
 
     // Callers must reserve refundable balance transactionally before calling.
