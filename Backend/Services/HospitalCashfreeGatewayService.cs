@@ -5,12 +5,15 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Services;
 
@@ -20,19 +23,86 @@ public sealed class HospitalCashfreeGatewayService
 {
     private const string ApiVersion = "2023-08-01";
     private const string DisputeApiVersion = "2025-01-01";
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
     private readonly IHttpClientFactory _factory;
     private readonly AppDbContext _db;
     private readonly CashfreeCredentialStore _store;
     private readonly IConfiguration? _configuration;
+    private readonly ILogger<HospitalCashfreeGatewayService>? _logger;
+
+    public sealed class CashfreeGatewayException : InvalidOperationException
+    {
+        public int HttpStatusCode { get; }
+        public string Endpoint { get; }
+        public string? GatewayCode { get; }
+        public string? GatewayType { get; }
+        public string? GatewayMessage { get; }
+        public string? GatewayRequestId { get; }
+        public bool IsOrderPay { get; }
+
+        public bool IsClientRejection =>
+            HttpStatusCode is >= 400 and < 500 and not 408 and not 429;
+
+        public bool IsS2SOrQrPermissionError
+        {
+            get
+            {
+                if (!IsOrderPay && !string.Equals(Endpoint, "orders/sessions", StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                if (HttpStatusCode == 403)
+                    return true;
+
+                if (HttpStatusCode is not (400 or 401 or 422))
+                    return false;
+
+                var combined = $"{GatewayCode} {GatewayType} {GatewayMessage}".ToLowerInvariant();
+                return combined.Contains("s2s") ||
+                       combined.Contains("seamless") ||
+                       combined.Contains("qrcode") ||
+                       combined.Contains("not enabled") ||
+                       combined.Contains("not_enabled") ||
+                       combined.Contains("not activated") ||
+                       combined.Contains("not allowed") ||
+                       combined.Contains("permission") ||
+                       combined.Contains("feature");
+            }
+        }
+
+        public CashfreeGatewayException(
+            int httpStatusCode,
+            string endpoint,
+            string? gatewayCode,
+            string? gatewayType,
+            string? gatewayMessage,
+            string? gatewayRequestId,
+            bool isOrderPay,
+            string message)
+            : base(message)
+        {
+            HttpStatusCode = httpStatusCode;
+            Endpoint = endpoint;
+            GatewayCode = gatewayCode;
+            GatewayType = gatewayType;
+            GatewayMessage = gatewayMessage;
+            GatewayRequestId = gatewayRequestId;
+            IsOrderPay = isOrderPay;
+        }
+    }
 
     public HospitalCashfreeGatewayService(IHttpClientFactory factory,
         AppDbContext db, CashfreeCredentialStore store,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        ILogger<HospitalCashfreeGatewayService>? logger = null)
     {
         _factory = factory;
         _db = db;
         _store = store;
         _configuration = configuration;
+        _logger = logger;
     }
 
     private async Task<CashfreeMerchantCredential> ResolveAsync(int hospitalId,
@@ -79,6 +149,15 @@ public sealed class HospitalCashfreeGatewayService
         return c;
     }
 
+    private static string? SanitizeGatewayText(string? value, int maxLength = 300)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        var clean = Regex.Replace(value.Trim(), @"\s+", " ");
+        clean = Regex.Replace(clean, @"\b(?:session_|cfsk_)[A-Za-z0-9_-]+", "[redacted]", RegexOptions.IgnoreCase);
+        return clean.Length > maxLength ? clean[..maxLength] : clean;
+    }
+
     private async Task<JsonElement> SendAsync(CashfreeMerchantCredential c,
         HttpMethod method, string path, object? body, Guid? idempotencyKey,
         CancellationToken ct, bool orderPay = false, string? browser = null, string? os = null,
@@ -87,7 +166,9 @@ public sealed class HospitalCashfreeGatewayService
         var baseUrl = PaymentModePolicy.GetGatewayBaseUrl(c.Mode);
         using var client = _factory.CreateClient("CashfreePG");
         using var request = new HttpRequestMessage(method, new Uri(new Uri(baseUrl), path));
+        var clientRequestId = Guid.NewGuid().ToString("N");
         request.Headers.Add("x-api-version", apiVersion);
+        request.Headers.TryAddWithoutValidation("x-request-id", clientRequestId);
         if (!orderPay)
         {
             request.Headers.Add("x-client-id", _store.DecryptAppId(c.EncryptedAppId));
@@ -100,10 +181,22 @@ public sealed class HospitalCashfreeGatewayService
             request.Headers.Add("x-client-browser", browser!);
         }
         if (idempotencyKey.HasValue) request.Headers.Add("x-idempotency-key", idempotencyKey.Value.ToString());
-        if (body != null) request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        if (body != null) request.Content = new StringContent(JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json");
         using var response = await client.SendAsync(request, ct);
         if (!response.IsSuccessStatusCode)
         {
+            string? gatewayRequestId = null;
+            if (response.Headers.TryGetValues("x-request-id", out var reqIds))
+                gatewayRequestId = SanitizeGatewayText(reqIds.FirstOrDefault(), 100);
+            if (string.IsNullOrWhiteSpace(gatewayRequestId) &&
+                response.Headers.TryGetValues("x-cf-request-id", out var cfReqIds))
+                gatewayRequestId = SanitizeGatewayText(cfReqIds.FirstOrDefault(), 100);
+            if (string.IsNullOrWhiteSpace(gatewayRequestId))
+                gatewayRequestId = clientRequestId;
+
+            string? code = null;
+            string? type = null;
+            string? msg = null;
             var detail = string.Empty;
             try
             {
@@ -111,8 +204,15 @@ public sealed class HospitalCashfreeGatewayService
                 if (!string.IsNullOrWhiteSpace(rawError))
                 {
                     using var errDoc = JsonDocument.Parse(rawError);
-                    var code = errDoc.RootElement.TryGetProperty("code", out var cEl) && cEl.ValueKind == JsonValueKind.String ? cEl.GetString() : null;
-                    var msg = errDoc.RootElement.TryGetProperty("message", out var mEl) && mEl.ValueKind == JsonValueKind.String ? mEl.GetString() : null;
+                    var root = errDoc.RootElement;
+                    if (root.ValueKind == JsonValueKind.Object)
+                    {
+                        code = root.TryGetProperty("code", out var cEl) && cEl.ValueKind == JsonValueKind.String ? SanitizeGatewayText(cEl.GetString(), 100) : null;
+                        type = root.TryGetProperty("type", out var tEl) && tEl.ValueKind == JsonValueKind.String ? SanitizeGatewayText(tEl.GetString(), 100) : null;
+                        msg = root.TryGetProperty("message", out var mEl) && mEl.ValueKind == JsonValueKind.String ? SanitizeGatewayText(mEl.GetString(), 300) : null;
+                        if (string.IsNullOrWhiteSpace(msg) && root.TryGetProperty("error", out var eEl) && eEl.ValueKind == JsonValueKind.String)
+                            msg = SanitizeGatewayText(eEl.GetString(), 300);
+                    }
                     if (!string.IsNullOrWhiteSpace(code) || !string.IsNullOrWhiteSpace(msg))
                         detail = $" [{code}: {msg}]";
                 }
@@ -121,7 +221,21 @@ public sealed class HospitalCashfreeGatewayService
             {
                 // Ignore unparseable gateway error bodies.
             }
-            throw new InvalidOperationException($"Cashfree request failed (HTTP {(int)response.StatusCode}){detail}. Reconcile uncertain mutations before retrying.");
+
+            var endpoint = path.Split('?', '#')[0];
+            _logger?.LogWarning(
+                "Cashfree hospital gateway error. HospitalId={HospitalId}, Mode={Mode}, Endpoint={Endpoint}, HttpStatus={HttpStatus}, GatewayCode={GatewayCode}, GatewayType={GatewayType}, GatewayMessage={GatewayMessage}, RequestId={RequestId}",
+                c.HospitalId, c.Mode, endpoint, (int)response.StatusCode, code, type, msg, gatewayRequestId);
+
+            throw new CashfreeGatewayException(
+                (int)response.StatusCode,
+                endpoint,
+                code,
+                type,
+                msg,
+                gatewayRequestId,
+                orderPay,
+                $"Cashfree request failed (HTTP {(int)response.StatusCode}){detail}. Reconcile uncertain mutations before retrying.");
         }
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
         return doc.RootElement.Clone();
@@ -217,7 +331,7 @@ public sealed class HospitalCashfreeGatewayService
     /// </summary>
     public async Task<JsonElement> TerminateOrderAsync(int hospitalId, string mode,
         string orderId, int credentialId, Guid idempotencyKey,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool allowNotFoundOrder = false)
     {
         MutationKey(idempotencyKey);
         _ = Id(orderId);
@@ -227,11 +341,25 @@ public sealed class HospitalCashfreeGatewayService
         {
             var payments = await FetchOrderPaymentsAsync(hospitalId, mode, orderId, credentialId, ct);
             if (payments.EnumerateArray().Any(p => Text(p, "payment_status") is not
-                    ("FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID")))
+                    ("FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID" or "NOT_ATTEMPTED" or "INCOMPLETE")))
                 throw new InvalidOperationException("Order has an active or successful payment attempt; reconcile before cancelling.");
         }
 
-        var before = await FetchOrderAsync(hospitalId, mode, orderId, credentialId, ct);
+        JsonElement before;
+        try
+        {
+            before = await FetchOrderAsync(hospitalId, mode, orderId, credentialId, ct);
+        }
+        catch (CashfreeGatewayException ex) when (allowNotFoundOrder && ex.HttpStatusCode == 404)
+        {
+            using var synthetic = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                order_id = orderId,
+                order_status = "TERMINATED"
+            }));
+            return synthetic.RootElement.Clone();
+        }
+
         await EnsureNoLiveOrSuccessfulPaymentsAsync();
 
         var status = Text(before, "order_status");
@@ -279,16 +407,47 @@ public sealed class HospitalCashfreeGatewayService
         decimal Amount, string Currency, string Action, JsonElement Data,
         DateTimeOffset RequestedExpiryUtc);
 
+    private static bool TryReadAmount(JsonElement root, string name, out decimal amount)
+    {
+        amount = 0m;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty(name, out var val))
+            return false;
+        if (val.ValueKind == JsonValueKind.Number)
+            return val.TryGetDecimal(out amount);
+        if (val.ValueKind == JsonValueKind.String)
+            return decimal.TryParse(val.GetString(), NumberStyles.Number, CultureInfo.InvariantCulture, out amount);
+        return false;
+    }
+
+    private static bool HasRenderableQrData(JsonElement data)
+    {
+        if (data.ValueKind != JsonValueKind.Object)
+            return false;
+        if (data.TryGetProperty("url", out var urlEl) && urlEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(urlEl.GetString()))
+            return true;
+        if (data.TryGetProperty("payload", out var payloadEl))
+        {
+            if (payloadEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(payloadEl.GetString()))
+                return true;
+            if (payloadEl.ValueKind == JsonValueKind.Object &&
+                ((payloadEl.TryGetProperty("qrcode", out var q1) && q1.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(q1.GetString())) ||
+                 (payloadEl.TryGetProperty("qrCode", out var q2) && q2.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(q2.GetString()))))
+                return true;
+        }
+        return (data.TryGetProperty("qrcode", out var topQ1) && topQ1.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(topQ1.GetString())) ||
+               (data.TryGetProperty("qrCode", out var topQ2) && topQ2.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(topQ2.GetString()));
+    }
+
     public async Task<DynamicQrResult> CreateDynamicQrAsync(int hospitalId, string mode,
         string orderId, decimal expectedAmount, int credentialId, Guid attemptKey,
-        DateTimeOffset expiresAt, string desktopBrowser, string desktopOs,
+        DateTimeOffset? expiresAt, string desktopBrowser, string desktopOs,
         CancellationToken ct = default)
     {
         Amount(expectedAmount); MutationKey(attemptKey); _ = Id(orderId);
         if (desktopBrowser is not ("chrome" or "edge" or "firefox" or "safari" or "others") ||
             desktopOs is not ("windows" or "macos" or "linux" or "others"))
             throw new ArgumentException("Actual desktop browser and OS are required.");
-        if (expiresAt <= DateTimeOffset.UtcNow)
+        if (expiresAt.HasValue && expiresAt.Value <= DateTimeOffset.UtcNow)
             throw new ArgumentException("QR expiry must be in the future.");
 
         var c = await ResolveAsync(hospitalId, mode, credentialId, true, ct);
@@ -297,7 +456,9 @@ public sealed class HospitalCashfreeGatewayService
             order.GetProperty("order_amount").GetDecimal() != expectedAmount)
             throw new InvalidOperationException("Cashfree order is not eligible for this QR amount.");
         if (!DateTimeOffset.TryParse(Text(order, "order_expiry_time"), CultureInfo.InvariantCulture,
-                DateTimeStyles.None, out var orderExpiry) || expiresAt > orderExpiry)
+                DateTimeStyles.AssumeUniversal, out var orderExpiry) ||
+            orderExpiry <= DateTimeOffset.UtcNow ||
+            (expiresAt.HasValue && expiresAt.Value > orderExpiry))
             throw new InvalidOperationException("QR expiry exceeds Cashfree order expiry.");
 
         // Avoid starting another attempt while the provider has a live or successful payment.
@@ -307,24 +468,43 @@ public sealed class HospitalCashfreeGatewayService
                 ("FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID")))
             throw new InvalidOperationException("Existing payment attempt requires reconciliation before QR generation.");
 
+        // Cashfree PG 2023-08-01 dynamic UPI QR allows optional transaction_expiry_time
+        // between 5 minutes and 5 days in ISO 8601 format (second precision, no 7-digit ticks).
+        string? formattedTxExpiry = null;
+        if (expiresAt.HasValue && expiresAt.Value >= DateTimeOffset.UtcNow.AddMinutes(5).AddSeconds(-2))
+        {
+            formattedTxExpiry = expiresAt.Value.ToUniversalTime()
+                .ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+        }
+
         // Use the session from the verified remote order, never an arbitrary client session.
         var result = await SendAsync(c, HttpMethod.Post, "orders/sessions", new
         {
             payment_session_id = Text(order, "payment_session_id"),
-            transaction_expiry_time = expiresAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+            transaction_expiry_time = formattedTxExpiry,
             payment_method = new { upi = new { channel = "qrcode" } }
         }, attemptKey, ct, orderPay: true, browser: desktopBrowser, os: desktopOs);
 
-        if (Text(result, "payment_method") != "upi" || Text(result, "channel") != "qrcode" ||
-            result.GetProperty("payment_amount").GetDecimal() != expectedAmount ||
-            !result.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+        var method = result.TryGetProperty("payment_method", out var pmEl) && pmEl.ValueKind == JsonValueKind.String
+            ? pmEl.GetString()
+            : null;
+        var channel = result.TryGetProperty("channel", out var chEl) && chEl.ValueKind == JsonValueKind.String
+            ? chEl.GetString()
+            : null;
+        if (!string.Equals(method, "upi", StringComparison.OrdinalIgnoreCase) ||
+            (!string.IsNullOrWhiteSpace(channel) && !string.Equals(channel, "qrcode", StringComparison.OrdinalIgnoreCase)) ||
+            !TryReadAmount(result, "payment_amount", out var paymentAmount) || paymentAmount != expectedAmount ||
+            !result.TryGetProperty("data", out var data) || !HasRenderableQrData(data))
             throw new InvalidOperationException("QR response mismatch; reconcile before retrying.");
         var paymentId = Text(result, "cf_payment_id");
         _ = Id(paymentId);
+        var action = result.TryGetProperty("action", out var actEl) && actEl.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(actEl.GetString())
+            ? actEl.GetString()!
+            : "custom";
         // Keep provider action/data intact. Do not manufacture a UPI URI or assume an image field.
-        // The controller/UI must support the actual Cashfree QR payload returned in sandbox.
-        return new(orderId, paymentId, expectedAmount, "INR", Text(result, "action"),
-            data.Clone(), expiresAt.ToUniversalTime());
+        return new(orderId, paymentId, expectedAmount, "INR", action,
+            data.Clone(), (expiresAt ?? orderExpiry).ToUniversalTime());
     }
 
     // Fixed amount link transport. Calls Cashfree Hosted Payment Links APIs and verifies

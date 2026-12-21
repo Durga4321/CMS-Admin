@@ -668,7 +668,8 @@ export const PAYMENT_API_CONTRACTS = {
     "auth": "admin",
     "query": [],
     "fields": [
-      "purchaseId"
+      "purchaseId",
+      "orderId"
     ],
     "required": []
   },
@@ -676,6 +677,14 @@ export const PAYMENT_API_CONTRACTS = {
     "method": "GET",
     "path": "cms/subscription-payments/{purchaseId}/status",
     "auth": "hospital",
+    "query": [
+      "refresh"
+    ]
+  },
+  "POST cms/subscription-payments/{purchaseId}/reconcile": {
+    "method": "POST",
+    "path": "cms/subscription-payments/{purchaseId}/reconcile",
+    "auth": "admin",
     "query": []
   },
   "POST cms/subscription-payments/{purchaseId}/resume": {

@@ -803,4 +803,240 @@ public sealed class CmsSubscriptionPaymentRecoveryTests
         Assert.Equal("DuplicateReviewRequired", oldAttempt.Status);
         Assert.Equal(oldPayId, oldAttempt.GatewayPaymentId);
     }
+
+    [Theory]
+    [InlineData("NOT_ATTEMPTED")]
+    [InlineData("INCOMPLETE")]
+    [InlineData("USER_DROPPED")]
+    [InlineData("FAILED")]
+    public async Task AbandonedCheckoutOrTerminalUnsuccessfulAttempt_AllowsActiveResume_WithReusedTrue_AndExplicitRestart(
+        string gatewayPaymentStatus)
+    {
+        // Reproduces Purchase #4 production case: UPI QR generated and closed without paying
+        // (Cashfree Dashboard "Incomplete", order_status "ACTIVE", payment attempt NOT_ATTEMPTED / USER_DROPPED / FAILED).
+        const string existingOrderId = "cms-b1b69219c63c430e807ee33abd003632";
+        var terminated = false;
+        var patchCalls = 0;
+        var postCalls = new ConcurrentBag<string>();
+
+        using var fixture = new TestCmsFixture("Live", httpResponder: req =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (req.Method == HttpMethod.Get && path.EndsWith($"/orders/{existingOrderId}/payments"))
+            {
+                return StubHttpMessageHandler.Json(new[]
+                {
+                    new
+                    {
+                        cf_payment_id = "7329624766",
+                        order_id = existingOrderId,
+                        payment_amount = 7999m,
+                        payment_currency = "INR",
+                        payment_status = gatewayPaymentStatus
+                    }
+                });
+            }
+            if (req.Method == HttpMethod.Get && path.EndsWith($"/orders/{existingOrderId}"))
+            {
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{existingOrderId}",
+                    order_id = existingOrderId,
+                    order_amount = 7999m,
+                    order_currency = "INR",
+                    order_status = terminated ? "TERMINATED" : "ACTIVE",
+                    payment_session_id = terminated ? null : "session_qr_7999"
+                });
+            }
+            if (req.Method == HttpMethod.Patch && path.EndsWith($"/orders/{existingOrderId}"))
+            {
+                patchCalls++;
+                terminated = true;
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{existingOrderId}",
+                    order_id = existingOrderId,
+                    order_status = "TERMINATED"
+                });
+            }
+            if (req.Method == HttpMethod.Post && path.EndsWith("/orders"))
+            {
+                var body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                var ordId = JsonDocument.Parse(body).RootElement.GetProperty("order_id").GetString()!;
+                postCalls.Add(ordId);
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{ordId}",
+                    order_id = ordId,
+                    order_amount = 7999m,
+                    order_currency = "INR",
+                    order_status = "ACTIVE",
+                    payment_session_id = $"session_{ordId}"
+                });
+            }
+            return StubHttpMessageHandler.Json(new { }, HttpStatusCode.NotFound);
+        });
+
+        using var scope = fixture.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var (hosp, admin, _, _, purchase) = SeedPendingPurchase(fixture, db, existingOrderId: existingOrderId, amount: 7999m);
+        var ctrl = TestCmsFixture.CreateCmsCashfreeController(scope.ServiceProvider,
+            TestCmsFixture.MakeUser(admin.Id, "Admin", hosp.Id, email: admin.Email!));
+
+        // 1. Verify when user closed checkout reports structured retryable 409 without marking purchase Failed.
+        var verifyClosedRes = await ctrl.Verify(new VerifyCmsCashfreePaymentDto { PurchaseId = purchase.Id });
+        Assert.Equal(409, TestCmsFixture.StatusCodeOf(verifyClosedRes));
+        var verifyJson = TestCmsFixture.JsonBodyOf(verifyClosedRes);
+        Assert.False(verifyJson.GetProperty("hasPendingTransaction").GetBoolean());
+        Assert.False(verifyJson.GetProperty("requiresReconciliation").GetBoolean());
+        Assert.True(verifyJson.GetProperty("canResumePayment").GetBoolean());
+        Assert.True(verifyJson.GetProperty("canRestartPayment").GetBoolean());
+        Assert.Equal("Pending", (await db.SubscriptionPurchases.AsNoTracking().SingleAsync(x => x.Id == purchase.Id)).PaymentStatus);
+
+        // 2. Reconcile endpoint confirms retry is safe.
+        var reconcileRes = await ctrl.ReconcilePaymentStatus(purchase.Id);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(reconcileRes));
+        var reconcileJson = TestCmsFixture.JsonBodyOf(reconcileRes);
+        Assert.False(reconcileJson.GetProperty("requiresReconciliation").GetBoolean());
+        Assert.True(reconcileJson.GetProperty("canResumePayment").GetBoolean());
+        Assert.True(reconcileJson.GetProperty("canRestartPayment").GetBoolean());
+        Assert.Equal("ACTIVE", reconcileJson.GetProperty("gatewayOrderStatus").GetString());
+        Assert.Equal(gatewayPaymentStatus, reconcileJson.GetProperty("gatewayTransactionStatus").GetString());
+
+        // 3. Resume Payment (restart: false) succeeds with HTTP 200, reuses ACTIVE order, and sets reusedExistingOrder = true.
+        var resumeRes = await ctrl.CreateOrder(purchase.Id, restart: false);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(resumeRes));
+        var resumeJson = TestCmsFixture.JsonBodyOf(resumeRes);
+        Assert.Equal(existingOrderId, resumeJson.GetProperty("orderId").GetString());
+        Assert.Equal("session_qr_7999", resumeJson.GetProperty("paymentSessionId").GetString());
+        Assert.True(resumeJson.GetProperty("reusedExistingOrder").GetBoolean());
+        Assert.Equal(0, patchCalls);
+        Assert.Empty(postCalls);
+
+        // 4. Explicit Restart Payment Session (restart: true) terminates old order, preserves history, creates fresh order with reusedExistingOrder = false.
+        var restartRes = await ctrl.CreateOrder(purchase.Id, restart: true);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(restartRes));
+        var restartJson = TestCmsFixture.JsonBodyOf(restartRes);
+        var newOrderId = restartJson.GetProperty("orderId").GetString();
+        Assert.NotEqual(existingOrderId, newOrderId);
+        Assert.Equal($"session_{newOrderId}", restartJson.GetProperty("paymentSessionId").GetString());
+        Assert.False(restartJson.GetProperty("reusedExistingOrder").GetBoolean());
+        Assert.Equal(1, patchCalls);
+        Assert.Single(postCalls);
+        Assert.Equal(2, await db.CmsSubscriptionPaymentAttempts.AsNoTracking().CountAsync(x => x.SubscriptionPurchaseId == purchase.Id));
+    }
+
+    [Fact]
+    public async Task GenuinePendingPaymentAttempt_BlocksResumeAndRestart_ThenReconcileHandlesResolutionToDroppedOrSuccess()
+    {
+        // Case A: PENDING transaction transitions to USER_DROPPED -> Reconcile unlocks Resume cleanly.
+        const string orderA = "cms-pending-then-dropped-1";
+        var txStatusA = "PENDING";
+        var postCountA = 0;
+
+        using (var fixtureA = new TestCmsFixture("Live", httpResponder: req =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (req.Method == HttpMethod.Get && path.EndsWith($"/orders/{orderA}/payments"))
+            {
+                return StubHttpMessageHandler.Json(new[]
+                {
+                    new { cf_payment_id = "cf_pend_a1", order_id = orderA, payment_amount = 7999m, payment_currency = "INR", payment_status = txStatusA }
+                });
+            }
+            if (req.Method == HttpMethod.Get && path.EndsWith($"/orders/{orderA}"))
+            {
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{orderA}",
+                    order_id = orderA,
+                    order_amount = 7999m,
+                    order_currency = "INR",
+                    order_status = "ACTIVE",
+                    payment_session_id = "session_pend_a1"
+                });
+            }
+            if (req.Method is { } m && (m == HttpMethod.Post || m == HttpMethod.Patch))
+                postCountA++;
+            return StubHttpMessageHandler.Json(new { }, HttpStatusCode.NotFound);
+        }))
+        {
+            using var scopeA = fixtureA.CreateScope();
+            var dbA = scopeA.ServiceProvider.GetRequiredService<AppDbContext>();
+            var (hospA, adminA, _, _, purchaseA) = SeedPendingPurchase(fixtureA, dbA, existingOrderId: orderA, amount: 7999m);
+            var ctrlA = TestCmsFixture.CreateCmsCashfreeController(scopeA.ServiceProvider,
+                TestCmsFixture.MakeUser(adminA.Id, "Admin", hospA.Id, email: adminA.Email!));
+
+            // Both Resume and Restart are blocked 409 while PENDING.
+            var blockedResume = await ctrlA.CreateOrder(purchaseA.Id, restart: false);
+            Assert.Equal(409, TestCmsFixture.StatusCodeOf(blockedResume));
+            var blockedJson = TestCmsFixture.JsonBodyOf(blockedResume);
+            Assert.True(blockedJson.GetProperty("hasPendingTransaction").GetBoolean());
+            Assert.True(blockedJson.GetProperty("requiresReconciliation").GetBoolean());
+            Assert.False(blockedJson.GetProperty("canResumePayment").GetBoolean());
+            Assert.False(blockedJson.GetProperty("canRestartPayment").GetBoolean());
+
+            var blockedRestart = await ctrlA.CreateOrder(purchaseA.Id, restart: true);
+            Assert.Equal(409, TestCmsFixture.StatusCodeOf(blockedRestart));
+            Assert.Equal(0, postCountA);
+
+            // Reconcile while PENDING keeps requiresReconciliation = true and buttons disabled.
+            var recPending = await ctrlA.ReconcilePaymentStatus(purchaseA.Id);
+            Assert.Equal(200, TestCmsFixture.StatusCodeOf(recPending));
+            var recPendingJson = TestCmsFixture.JsonBodyOf(recPending);
+            Assert.True(recPendingJson.GetProperty("hasPendingTransaction").GetBoolean());
+            Assert.True(recPendingJson.GetProperty("requiresReconciliation").GetBoolean());
+            Assert.False(recPendingJson.GetProperty("canResumePayment").GetBoolean());
+
+            // Cashfree finalizes transaction as USER_DROPPED -> Reconcile clears blocker and unlocks Resume!
+            txStatusA = "USER_DROPPED";
+            var recDropped = await ctrlA.GetStatus(purchaseA.Id, refresh: true);
+            Assert.Equal(200, TestCmsFixture.StatusCodeOf(recDropped));
+            var recDroppedJson = TestCmsFixture.JsonBodyOf(recDropped);
+            Assert.False(recDroppedJson.GetProperty("hasPendingTransaction").GetBoolean());
+            Assert.False(recDroppedJson.GetProperty("requiresReconciliation").GetBoolean());
+            Assert.True(recDroppedJson.GetProperty("canResumePayment").GetBoolean());
+            Assert.True(recDroppedJson.GetProperty("canRestartPayment").GetBoolean());
+
+            var resumedOk = await ctrlA.CreateOrder(purchaseA.Id, restart: false);
+            Assert.Equal(200, TestCmsFixture.StatusCodeOf(resumedOk));
+            Assert.True(TestCmsFixture.JsonBodyOf(resumedOk).GetProperty("reusedExistingOrder").GetBoolean());
+        }
+
+        // Case B: PENDING transaction settles to SUCCESS -> Reconcile activates subscription once without creating new order!
+        const string orderB = "cms-pending-then-success-2";
+        const string payB = "cf_pend_success_2";
+        var txStatusB = "PENDING";
+
+        using var fixtureB = new TestCmsFixture("Live", httpResponder: req =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (req.Method == HttpMethod.Get && path.EndsWith($"/orders/{orderB}/payments/{payB}"))
+                return StubHttpMessageHandler.Json(new { cf_payment_id = payB, order_id = orderB, payment_amount = 7999m, payment_currency = "INR", payment_status = txStatusB });
+            if (req.Method == HttpMethod.Get && path.EndsWith($"/orders/{orderB}/payments"))
+                return StubHttpMessageHandler.Json(new[] { new { cf_payment_id = payB, order_id = orderB, payment_amount = 7999m, payment_currency = "INR", payment_status = txStatusB } });
+            if (req.Method == HttpMethod.Get && path.EndsWith($"/orders/{orderB}"))
+                return StubHttpMessageHandler.Json(new { cf_order_id = $"cf_{orderB}", order_id = orderB, order_amount = 7999m, order_currency = "INR", order_status = txStatusB == "SUCCESS" ? "PAID" : "ACTIVE" });
+            return StubHttpMessageHandler.Json(new { }, HttpStatusCode.NotFound);
+        });
+
+        using var scopeB = fixtureB.CreateScope();
+        var dbB = scopeB.ServiceProvider.GetRequiredService<AppDbContext>();
+        var (hospB, adminB, _, _, purchaseB) = SeedPendingPurchase(fixtureB, dbB, existingOrderId: orderB, amount: 7999m);
+        var ctrlB = TestCmsFixture.CreateCmsCashfreeController(scopeB.ServiceProvider,
+            TestCmsFixture.MakeUser(adminB.Id, "Admin", hospB.Id, email: adminB.Email!));
+
+        txStatusB = "SUCCESS";
+        var recSuccess = await ctrlB.ReconcilePaymentStatus(purchaseB.Id);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(recSuccess));
+        var recSuccessJson = TestCmsFixture.JsonBodyOf(recSuccess);
+        Assert.True(recSuccessJson.GetProperty("paymentConfirmed").GetBoolean());
+        Assert.Equal("Paid", recSuccessJson.GetProperty("paymentStatus").GetString());
+        Assert.True(recSuccessJson.GetProperty("subscriptionActivated").GetBoolean());
+        Assert.Equal(1, await dbB.ClinicSubscriptions.AsNoTracking().CountAsync(x => x.HospitalId == hospB.Id));
+
+        // Subsequent Resume/Restart must block 409 without charging again.
+        Assert.Equal(409, TestCmsFixture.StatusCodeOf(await ctrlB.CreateOrder(purchaseB.Id, restart: false)));
+        Assert.Equal(409, TestCmsFixture.StatusCodeOf(await ctrlB.CreateOrder(purchaseB.Id, restart: true)));
+    }
 }

@@ -399,6 +399,8 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         var idempotencyKey = purchase.PaymentIdempotencyKey.Value;
         string cfId = "";
         string session = "";
+        string gatewayOrderStatus = "ACTIVE";
+        string gatewayTransactionStatus = "NONE";
         if (reused)
         {
             CmsSubscriptionCashfreeService.OrderInspectionResult inspection;
@@ -419,8 +421,18 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                 return StatusCode(502, new { message = "Order outcome uncertain. Verify existing order before retrying.", purchaseId, orderId, requiresReconciliation = true });
             }
 
+            gatewayOrderStatus = inspection.OrderStatus;
+            gatewayTransactionStatus = inspection.GatewayTransactionStatus ?? "NONE";
+            var txList = inspection.TransactionStatuses is { Count: > 0 }
+                ? string.Join(",", inspection.TransactionStatuses)
+                : "NONE";
+
             if (inspection.HasSuccessfulPayment)
             {
+                _logger.LogInformation(
+                    "CMS subscription resume/restart detected successful gateway payment; reconciling without replacement. PurchaseId={PurchaseId}, OrderId={OrderId}, LocalPaymentStatus={LocalPaymentStatus}, GatewayOrderStatus={GatewayOrderStatus}, TransactionStatuses={TransactionStatuses}, RestartRequested={RestartRequested}",
+                    purchaseId, orderId, purchase.PaymentStatus, inspection.OrderStatus, txList, restart);
+
                 if (!string.IsNullOrWhiteSpace(inspection.SuccessfulPaymentId) &&
                     !string.IsNullOrWhiteSpace(inspection.CfOrderId))
                 {
@@ -444,7 +456,12 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                             alreadyPaid = true,
                             paymentConfirmed = true,
                             paymentStatus = "Paid",
+                            gatewayOrderStatus = inspection.OrderStatus,
+                            gatewayTransactionStatus = inspection.GatewayTransactionStatus,
                             gatewayPaymentId = inspection.SuccessfulPaymentId,
+                            requiresReconciliation = false,
+                            canResumePayment = false,
+                            canRestartPayment = false,
                             verification = okVerified.Value
                         });
                     }
@@ -458,30 +475,50 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                     purchaseId,
                     orderId,
                     gatewayOrderStatus = inspection.OrderStatus,
+                    gatewayTransactionStatus = inspection.GatewayTransactionStatus,
                     alreadyPaid = true,
-                    requiresReconciliation = true
+                    requiresReconciliation = true,
+                    canResumePayment = false,
+                    canRestartPayment = false
                 });
             }
 
             if (inspection.HasPendingOrUncertainPayment || inspection.IsTerminationPending)
             {
+                _logger.LogInformation(
+                    "CMS subscription resume/restart blocked due to pending gateway state. PurchaseId={PurchaseId}, OrderId={OrderId}, LocalPaymentStatus={LocalPaymentStatus}, GatewayOrderStatus={GatewayOrderStatus}, TransactionStatuses={TransactionStatuses}, HasPendingTransaction={HasPendingTransaction}, IsTerminationPending={IsTerminationPending}, RestartRequested={RestartRequested}",
+                    purchaseId, orderId, purchase.PaymentStatus, inspection.OrderStatus, txList, inspection.HasPendingOrUncertainPayment, inspection.IsTerminationPending, restart);
+
                 return Conflict(new
                 {
                     message = inspection.ConflictReason ?? "Order cannot be replaced until pending payment or termination is confirmed.",
                     purchaseId,
                     orderId,
                     gatewayOrderStatus = inspection.OrderStatus,
-                    requiresReconciliation = true
+                    gatewayTransactionStatus = inspection.GatewayTransactionStatus,
+                    hasPendingTransaction = inspection.HasPendingOrUncertainPayment,
+                    isTerminationPending = inspection.IsTerminationPending,
+                    requiresReconciliation = true,
+                    canResumePayment = false,
+                    canRestartPayment = false
                 });
             }
 
             if (inspection.CanReuseActive)
             {
+                _logger.LogInformation(
+                    "CMS subscription order eligible for active reuse. PurchaseId={PurchaseId}, OrderId={OrderId}, LocalPaymentStatus={LocalPaymentStatus}, GatewayOrderStatus={GatewayOrderStatus}, TransactionStatuses={TransactionStatuses}",
+                    purchaseId, orderId, purchase.PaymentStatus, inspection.OrderStatus, txList);
+
                 cfId = inspection.CfOrderId!;
                 session = inspection.PaymentSessionId!;
             }
             else if (inspection.CanReplaceTerminalUnpaid)
             {
+                _logger.LogInformation(
+                    "CMS subscription order confirmed terminal unpaid; rotating to replacement order. PurchaseId={PurchaseId}, PriorOrderId={PriorOrderId}, GatewayOrderStatus={GatewayOrderStatus}, TransactionStatuses={TransactionStatuses}, RestartRequested={RestartRequested}",
+                    purchaseId, orderId, inspection.OrderStatus, txList, restart);
+
                 var merchant = await _db.CmsOwnerMerchantSettings.AsNoTracking().SingleOrDefaultAsync(x => x.Id == 1);
                 if (merchant == null || merchant.Provider != "Cashfree" || !merchant.IsEnabled ||
                     !merchant.IsCredentialVerified || merchant.Mode != mode || !IsFinancialEnvironmentAllowed(mode))
@@ -648,6 +685,8 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                         idempotencyKey, credentialId);
                     cfId = replaced.CfOrderId;
                     session = replaced.PaymentSessionId;
+                    gatewayOrderStatus = "ACTIVE";
+                    gatewayTransactionStatus = "NONE";
                 }
                 catch (Exception ex)
                 {
@@ -657,13 +696,27 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             }
             else
             {
+                var canRestartNow = string.Equals(inspection.OrderStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase) &&
+                    !inspection.HasSuccessfulPayment &&
+                    !inspection.HasPendingOrUncertainPayment &&
+                    !inspection.IsTerminationPending;
+
+                _logger.LogInformation(
+                    "CMS subscription order cannot be reused directly; conflict returned. PurchaseId={PurchaseId}, OrderId={OrderId}, GatewayOrderStatus={GatewayOrderStatus}, TransactionStatuses={TransactionStatuses}, CanRestartNow={CanRestartNow}",
+                    purchaseId, orderId, inspection.OrderStatus, txList, canRestartNow);
+
                 return Conflict(new
                 {
                     message = inspection.ConflictReason ?? "Order is not payable; verify or reconcile it.",
                     purchaseId,
                     orderId,
                     gatewayOrderStatus = inspection.OrderStatus,
-                    requiresReconciliation = true
+                    gatewayTransactionStatus = inspection.GatewayTransactionStatus,
+                    hasPendingTransaction = inspection.HasPendingOrUncertainPayment,
+                    isTerminationPending = inspection.IsTerminationPending,
+                    requiresReconciliation = !canRestartNow,
+                    canResumePayment = false,
+                    canRestartPayment = canRestartNow
                 });
             }
         }
@@ -768,6 +821,11 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                 mode,
                 isSandbox = mode == "Test",
                 paymentStatus = current.PaymentStatus,
+                gatewayOrderStatus,
+                gatewayTransactionStatus,
+                requiresReconciliation = false,
+                canResumePayment = true,
+                canRestartPayment = true,
                 paymentAttemptCount = current.PaymentAttemptCount,
                 reusedExistingOrder,
                 originalOrderReplaced = reused && !reusedExistingOrder
@@ -946,11 +1004,55 @@ public class CmsSubscriptionCashfreeController : ControllerBase
 
         if (matchedPaymentId == null || matchedOrderId == null || matchedMode == null || matchedCfOrderId == null)
         {
-            if (lastPrimaryGatewayException != null && candidates.Count == 1)
-                return StatusCode(502, new { message = "Unable to verify payment." });
             if (lastPrimaryGatewayException != null)
-                return StatusCode(502, new { message = "Unable to verify payment." });
-            return Conflict(new { message = "No successful matching payment found." });
+                return StatusCode(502, new { message = "Unable to verify payment.", purchaseId = purchase.Id, requiresReconciliation = true });
+
+            var primary = candidates[0];
+            try
+            {
+                var latestInspection = await _gateway.InspectOrderForResumeOrRestartAsync(
+                    primary.Mode, primary.OrderId, purchase.Amount, primary.CredentialId, restartRequested: false);
+                var txSummary = latestInspection.TransactionStatuses is { Count: > 0 }
+                    ? string.Join(",", latestInspection.TransactionStatuses)
+                    : "NONE";
+                var hasPendingOrTermination = latestInspection.HasPendingOrUncertainPayment || latestInspection.IsTerminationPending;
+                var canRetryNow = !latestInspection.HasSuccessfulPayment && !hasPendingOrTermination &&
+                    (latestInspection.CanReuseActive || latestInspection.CanReplaceTerminalUnpaid);
+                var canRestartNow = !latestInspection.HasSuccessfulPayment && !hasPendingOrTermination;
+
+                _logger.LogInformation(
+                    "CMS payment verify completed without capture. PurchaseId={PurchaseId}, OrderId={OrderId}, LocalPaymentStatus={LocalPaymentStatus}, GatewayOrderStatus={GatewayOrderStatus}, TransactionStatuses={TransactionStatuses}, CanRetry={CanRetry}, CanRestart={CanRestart}",
+                    purchase.Id, primary.OrderId, purchase.PaymentStatus, latestInspection.OrderStatus, txSummary, canRetryNow, canRestartNow);
+
+                return Conflict(new
+                {
+                    message = latestInspection.ConflictReason ??
+                        (hasPendingOrTermination
+                            ? "Payment attempt is still being verified by Cashfree. Check payment status before retrying."
+                            : "No completed payment found at Cashfree. You may safely Resume Payment or Restart Payment Session."),
+                    purchaseId = purchase.Id,
+                    orderId = primary.OrderId,
+                    paymentStatus = purchase.PaymentStatus,
+                    gatewayOrderStatus = latestInspection.OrderStatus,
+                    gatewayTransactionStatus = latestInspection.GatewayTransactionStatus,
+                    hasPendingTransaction = latestInspection.HasPendingOrUncertainPayment,
+                    isTerminationPending = latestInspection.IsTerminationPending,
+                    requiresReconciliation = hasPendingOrTermination || !canRetryNow,
+                    canResumePayment = canRetryNow,
+                    canRestartPayment = canRestartNow
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "CMS payment verification follow-up inspection failed. PurchaseId={PurchaseId}, OrderId={OrderId}", purchase.Id, primary.OrderId);
+                return Conflict(new
+                {
+                    message = "No successful matching payment found.",
+                    purchaseId = purchase.Id,
+                    orderId = primary.OrderId,
+                    requiresReconciliation = true
+                });
+            }
         }
 
         return await VerifyAndRecordCapturedPaymentCoreAsync(
@@ -1255,13 +1357,22 @@ public class CmsSubscriptionCashfreeController : ControllerBase
     }
 
     // =================================================
-    // PAYMENTS - GET SUBSCRIPTION PAYMENT STATUS
+    // PAYMENTS - GET / RECONCILE SUBSCRIPTION PAYMENT STATUS
     // =================================================
 
     [HttpGet("{purchaseId:int}/status")]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [Authorize(Roles = "Admin")]
-    public async Task<IActionResult> GetStatus(int purchaseId)
+    public async Task<IActionResult> GetStatus(int purchaseId, [FromQuery] bool refresh = false)
+        => await GetOrReconcileStatusCoreAsync(purchaseId, queryGateway: refresh);
+
+    [HttpPost("{purchaseId:int}/reconcile")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    [Authorize(Roles = "Admin")]
+    public async Task<IActionResult> ReconcilePaymentStatus(int purchaseId)
+        => await GetOrReconcileStatusCoreAsync(purchaseId, queryGateway: true);
+
+    private async Task<IActionResult> GetOrReconcileStatusCoreAsync(int purchaseId, bool queryGateway)
     {
         var userId = CurrentUserId();
 
@@ -1286,7 +1397,7 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         if (purchase == null)
             return NotFound();
 
-        var canResume = purchase.CanRequestPaymentResume &&
+        var baseCanResume = purchase.CanRequestPaymentResume &&
             !purchase.RazorpayCredentialId.HasValue &&
             (string.IsNullOrWhiteSpace(purchase.GatewayOrderId) ||
              (purchase.HasPinnedCashfreeOrder && IsFinancialEnvironmentAllowed(purchase.GatewayMode)));
@@ -1308,6 +1419,148 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             })
             .ToListAsync();
 
+        var localPaid = purchase.IsGatewayPaymentVerified &&
+            purchase.PaymentStatus == "Paid" &&
+            IsFinancialEnvironmentAllowed(purchase.GatewayMode);
+
+        string? gatewayOrderStatus = localPaid ? "PAID" : null;
+        string? gatewayTransactionStatus = localPaid ? "SUCCESS" : null;
+        var hasPendingTransaction = false;
+        var isTerminationPending = false;
+        var requiresReconciliation = false;
+        var canResumePayment = baseCanResume && !localPaid;
+        var canRestartPayment = baseCanResume && !localPaid && !string.IsNullOrWhiteSpace(purchase.GatewayOrderId);
+        var reusableOrderAvailable = false;
+        string? reconciledMessage = null;
+        var statusSource = "LocalDatabase";
+
+        if (queryGateway && !localPaid && !purchase.RazorpayCredentialId.HasValue)
+        {
+            var candidates = new List<(string OrderId, string Mode, int CredentialId, string? CfOrderId)>();
+            if (!string.IsNullOrWhiteSpace(purchase.GatewayOrderId) &&
+                PaymentModePolicy.IsValidMode(purchase.GatewayMode) &&
+                purchase.CashfreeCredentialId is > 0 &&
+                IsFinancialEnvironmentAllowed(purchase.GatewayMode))
+            {
+                candidates.Add((purchase.GatewayOrderId, purchase.GatewayMode!, purchase.CashfreeCredentialId.Value, purchase.CfOrderId));
+            }
+
+            var recorded = await _db.CmsSubscriptionPaymentAttempts.AsNoTracking()
+                .Where(x => x.SubscriptionPurchaseId == purchase.Id)
+                .OrderByDescending(x => x.AttemptNumber)
+                .ToListAsync();
+            foreach (var item in recorded)
+            {
+                if (candidates.Any(c => string.Equals(c.OrderId, item.GatewayOrderId, StringComparison.Ordinal)))
+                    continue;
+                if (PaymentModePolicy.IsValidMode(item.GatewayMode) && item.CashfreeCredentialId > 0 &&
+                    IsFinancialEnvironmentAllowed(item.GatewayMode))
+                {
+                    candidates.Add((item.GatewayOrderId, item.GatewayMode, item.CashfreeCredentialId, item.CfOrderId));
+                }
+            }
+
+            if (candidates.Count > 0)
+            {
+                CmsSubscriptionCashfreeService.OrderInspectionResult? primaryInspection = null;
+                CmsSubscriptionCashfreeService.OrderInspectionResult? paidInspection = null;
+                int paidCredId = 0;
+                string? paidMode = null;
+
+                foreach (var candidate in candidates)
+                {
+                    try
+                    {
+                        var inspected = await _gateway.InspectOrderForResumeOrRestartAsync(
+                            candidate.Mode, candidate.OrderId, purchase.Amount, candidate.CredentialId, restartRequested: false);
+                        primaryInspection ??= inspected;
+                        if (inspected.HasSuccessfulPayment &&
+                            !string.IsNullOrWhiteSpace(inspected.SuccessfulPaymentId) &&
+                            !string.IsNullOrWhiteSpace(inspected.CfOrderId))
+                        {
+                            paidInspection = inspected;
+                            paidCredId = candidate.CredentialId;
+                            paidMode = candidate.Mode;
+                            break;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Cashfree live status reconciliation lookup failed. PurchaseId={PurchaseId}, OrderId={OrderId}", purchase.Id, candidate.OrderId);
+                        if (primaryInspection == null && candidate.OrderId == candidates[0].OrderId)
+                        {
+                            return StatusCode(502, new
+                            {
+                                message = "Unable to reach Cashfree to check payment status. Try checking status again shortly.",
+                                purchaseId = purchase.Id,
+                                orderId = candidate.OrderId,
+                                requiresReconciliation = true,
+                                canResumePayment = false,
+                                canRestartPayment = false
+                            });
+                        }
+                    }
+                }
+
+                if (paidInspection != null && paidMode != null)
+                {
+                    var verified = await VerifyAndRecordCapturedPaymentCoreAsync(
+                        admin,
+                        purchase.Id,
+                        paidInspection.OrderId,
+                        paidInspection.SuccessfulPaymentId!,
+                        paidInspection.CfOrderId!,
+                        paidMode,
+                        paidCredId,
+                        purchase.Amount);
+
+                    if (verified is OkObjectResult okVerified)
+                        return okVerified;
+                    return verified;
+                }
+
+                if (primaryInspection != null)
+                {
+                    statusSource = "CashfreeGateway";
+                    gatewayOrderStatus = primaryInspection.OrderStatus;
+                    gatewayTransactionStatus = primaryInspection.GatewayTransactionStatus;
+                    hasPendingTransaction = primaryInspection.HasPendingOrUncertainPayment;
+                    isTerminationPending = primaryInspection.IsTerminationPending;
+
+                    if (hasPendingTransaction || isTerminationPending)
+                    {
+                        requiresReconciliation = true;
+                        canResumePayment = false;
+                        canRestartPayment = false;
+                        reconciledMessage = primaryInspection.ConflictReason ??
+                            "Previous payment is still being verified with Cashfree. Click Check Payment Status again shortly.";
+                    }
+                    else if (primaryInspection.CanReuseActive || primaryInspection.CanReplaceTerminalUnpaid)
+                    {
+                        requiresReconciliation = false;
+                        reusableOrderAvailable = primaryInspection.CanReuseActive;
+                        canResumePayment = baseCanResume;
+                        canRestartPayment = baseCanResume;
+                        reconciledMessage = primaryInspection.CanReuseActive
+                            ? "No pending payment at Cashfree. You can safely Resume Payment or Restart Payment Session."
+                            : "Previous Cashfree order expired or terminated without payment. You can safely create a new payment session.";
+                    }
+                    else
+                    {
+                        canResumePayment = false;
+                        canRestartPayment = string.Equals(primaryInspection.OrderStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase);
+                        requiresReconciliation = !canRestartPayment;
+                        reconciledMessage = primaryInspection.ConflictReason ??
+                            "Previous session cannot be reused directly; restart the payment session or check status again.";
+                    }
+
+                    _logger.LogInformation(
+                        "CMS payment reconciliation status evaluated. PurchaseId={PurchaseId}, OrderId={OrderId}, LocalPaymentStatus={LocalPaymentStatus}, GatewayOrderStatus={GatewayOrderStatus}, GatewayTransactionStatus={GatewayTransactionStatus}, RequiresReconciliation={RequiresReconciliation}, CanResume={CanResume}, CanRestart={CanRestart}",
+                        purchase.Id, primaryInspection.OrderId, purchase.PaymentStatus, gatewayOrderStatus, gatewayTransactionStatus, requiresReconciliation, canResumePayment, canRestartPayment);
+                }
+            }
+        }
+
         return Ok(new
         {
             purchase.Id,
@@ -1318,8 +1571,8 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             purchase.GatewayPaymentId,
             purchase.GatewayMode,
             isSandbox = purchase.GatewayMode == "Test",
-            paymentConfirmed = purchase.IsGatewayPaymentVerified && purchase.PaymentStatus == "Paid" && IsFinancialEnvironmentAllowed(purchase.GatewayMode),
-            realPaymentConfirmed = purchase.GatewayMode == "Live" && purchase.IsGatewayPaymentVerified && purchase.PaymentStatus == "Paid" && IsFinancialEnvironmentAllowed(purchase.GatewayMode),
+            paymentConfirmed = localPaid,
+            realPaymentConfirmed = purchase.GatewayMode == "Live" && localPaid,
             purchase.IsGatewayPaymentVerified,
             purchase.GatewayVerifiedAt,
             purchase.PaidAt,
@@ -1329,13 +1582,21 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             lifecycleStatus = purchase.PurchaseLifecycleStatus,
             pendingPurchaseType = purchase.PendingPurchaseType,
             requiresCheckoutResolution = purchase.RequiresCheckoutResolution,
-            canRequestPaymentResume = canResume,
-            canRestartPayment = canResume && !string.IsNullOrWhiteSpace(purchase.GatewayOrderId),
+            canRequestPaymentResume = canResumePayment,
+            canResumePayment,
+            canRestartPayment,
+            reusableOrderAvailable,
+            hasPendingTransaction,
+            isTerminationPending,
+            requiresReconciliation,
+            gatewayOrderStatus,
+            gatewayTransactionStatus,
             paymentAttemptCount = purchase.PaymentAttemptCount,
             attempts,
             canCheckGatewayStatus = purchase.HasPinnedCashfreeOrder && IsFinancialEnvironmentAllowed(purchase.GatewayMode),
             requiresActivation = purchase.HasVerifiedCashfreePayment && !purchase.ActivatedAt.HasValue,
-            statusSource = "LocalDatabase"
+            message = reconciledMessage,
+            statusSource
         });
     }
     // =================================================

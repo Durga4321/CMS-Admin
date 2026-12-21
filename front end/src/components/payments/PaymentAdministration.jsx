@@ -697,7 +697,7 @@ function HospitalPaymentTools({ canEdit }) {
             <td><div className="payment-api-actions">
               {item.canVerify && <button type="button" disabled={request.busy} onClick={() => request.run(async () => {
                 try {
-                  const res = await (item.isQrOrder ? api.reconcileHospitalQrOrder(item.localOrderId) : api.verifyHospitalPayment({ localOrderId: item.localOrderId }));
+                  const res = await (item.isQrOrder ? api.reconcileHospitalQrOrder(item.localOrderId, { waitForPayment: true }) : api.verifyHospitalPayment({ localOrderId: item.localOrderId }));
                   await loadBillOverview(billOverview.billingId, { silent: true });
                   return res;
                 } catch (failure) {
