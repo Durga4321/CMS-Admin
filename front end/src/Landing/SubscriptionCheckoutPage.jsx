@@ -22,6 +22,7 @@ import {
   SUBSCRIPTION_RETURN_PATH_KEY,
   getSubscriptionPurchaseId,
   initiateSubscriptionPayment,
+  reconcileSubscriptionPayment,
   resumeSubscriptionPayment,
 } from "../utils/subscriptionFlow";
 import { formatIndianCurrency } from "../utils/format";
@@ -160,6 +161,7 @@ export default function SubscriptionCheckoutPage() {
   const [resumingPayment, setResumingPayment] = useState(false);
   const [paymentOutcome, setPaymentOutcome] = useState(null);
   const [checkingPaymentStatus, setCheckingPaymentStatus] = useState(false);
+  const [reconciliationState, setReconciliationState] = useState(null);
 
   useEffect(() => {
     let active = true;
@@ -352,17 +354,43 @@ export default function SubscriptionCheckoutPage() {
       setSubmitting(false);
     }
   };
-  const checkPaymentStatus = async () => {
-    if (!purchaseId || checkingPaymentStatus) return;
-    setCheckingPaymentStatus(true);
+  const fetchLatestPurchaseReconciliation = async (targetPurchaseId) => {
     try {
-      const status = await fetchSubscriptionPaymentStatus(purchaseId);
+      return await reconcileSubscriptionPayment(targetPurchaseId);
+    } catch (reconcileError) {
+      if (reconcileError?.status === 409 && reconcileError?.payload) {
+        return reconcileError.payload;
+      }
+      return fetchSubscriptionPaymentStatus(targetPurchaseId, { refresh: true });
+    }
+  };
+  const checkPaymentStatus = async () => {
+    if (!purchaseId || checkingPaymentStatus || resumingPayment) return;
+    setCheckingPaymentStatus(true);
+    setSubmitError("");
+    try {
+      const status = await fetchLatestPurchaseReconciliation(purchaseId);
+      const needsReconcile = Boolean(
+        status?.requiresReconciliation ||
+        status?.hasPendingTransaction ||
+        status?.isTerminationPending
+      );
+      setReconciliationState({
+        requiresReconciliation: needsReconcile,
+        canResumePayment: status?.canResumePayment ?? !needsReconcile,
+        canRestartPayment: status?.canRestartPayment ?? !needsReconcile,
+      });
       const outcome = {
         status: getPaymentOutcome(status),
-        message: getPaymentMessage(status, "The payment service returned no status details."),
+        message: getPaymentMessage(
+          status,
+          needsReconcile
+            ? "Your previous payment attempt is still being verified by Cashfree."
+            : "The payment service returned no status details."
+        ),
       };
       setPaymentOutcome(outcome);
-      if (outcome.status === "approved") await continueToDashboardIfActivated();
+      if (outcome.status === "approved" || status?.paymentConfirmed) await continueToDashboardIfActivated();
     } catch (failure) {
       setPaymentOutcome((current) => ({
         ...current,
@@ -373,7 +401,7 @@ export default function SubscriptionCheckoutPage() {
     }
   };
   const resumeExistingPayment = async (options = {}) => {
-    if (!purchaseId || resumingPayment) return;
+    if (!purchaseId || resumingPayment || checkingPaymentStatus) return;
     setResumingPayment(true);
     setSubmitError("");
     try {
@@ -382,14 +410,39 @@ export default function SubscriptionCheckoutPage() {
       });
       let latest = resumed;
       try {
-        const status = await fetchSubscriptionPaymentStatus(purchaseId);
+        const status = await fetchSubscriptionPaymentStatus(purchaseId, { refresh: true });
         if (getPaymentOutcome(status) !== "unknown") latest = status;
       } catch { /* Preserve the verified resume response if status refresh is unavailable. */ }
+      setReconciliationState(null);
       const outcome = { status: getPaymentOutcome(latest), message: getPaymentMessage(latest, "Payment status refreshed.") };
       setPaymentOutcome(outcome);
       if (outcome.status === "approved") await continueToDashboardIfActivated();
     } catch (failure) {
-      setSubmitError(failure.message || "Unable to resume this subscription payment.");
+      let latestStatus = failure?.payload || null;
+      try {
+        latestStatus = await fetchLatestPurchaseReconciliation(purchaseId);
+      } catch { /* Keep error payload if status lookup is also unavailable. */ }
+      const needsReconcile = Boolean(
+        latestStatus?.requiresReconciliation ||
+        latestStatus?.hasPendingTransaction ||
+        latestStatus?.isTerminationPending ||
+        (failure?.status === 409 && !latestStatus?.canResumePayment && !latestStatus?.canRestartPayment)
+      );
+      setReconciliationState({
+        requiresReconciliation: needsReconcile,
+        canResumePayment: latestStatus?.canResumePayment ?? !needsReconcile,
+        canRestartPayment: latestStatus?.canRestartPayment ?? !needsReconcile,
+      });
+      if (latestStatus?.paymentConfirmed || getPaymentOutcome(latestStatus) === "approved") {
+        setPaymentOutcome({ status: "approved", message: getPaymentMessage(latestStatus, "Payment confirmed.") });
+        await continueToDashboardIfActivated();
+      } else {
+        setSubmitError(
+          needsReconcile
+            ? "We are verifying your previous payment with Cashfree. Click Check payment status to confirm."
+            : (latestStatus?.message || failure.message || "Unable to resume this subscription payment.")
+        );
+      }
     } finally {
       setResumingPayment(false);
     }
@@ -482,10 +535,13 @@ export default function SubscriptionCheckoutPage() {
                 ) : (
                   <>
                     <p className="landing-payment-result-note">Purchase ID: {purchaseId}. Do not create another checkout; check this purchase status before retrying.</p>
-                    <button type="button" onClick={resumeExistingPayment} disabled={resumingPayment || checkingPaymentStatus}>
+                    <button type="button" onClick={resumeExistingPayment} disabled={resumingPayment || checkingPaymentStatus || (reconciliationState?.requiresReconciliation && !reconciliationState?.canResumePayment)}>
                       {resumingPayment ? "Resuming payment..." : "Resume payment"}
                     </button>
-                    <button type="button" onClick={checkPaymentStatus} disabled={checkingPaymentStatus}>
+                    <button type="button" onClick={() => resumeExistingPayment({ restart: true })} disabled={resumingPayment || checkingPaymentStatus || (reconciliationState?.requiresReconciliation && !reconciliationState?.canRestartPayment)}>
+                      Restart payment session
+                    </button>
+                    <button type="button" onClick={checkPaymentStatus} disabled={checkingPaymentStatus || resumingPayment}>
                       {checkingPaymentStatus ? "Checking status..." : "Check payment status"}
                     </button>
                   </>

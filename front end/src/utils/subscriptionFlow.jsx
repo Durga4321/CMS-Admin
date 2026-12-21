@@ -11,6 +11,7 @@ import {
   resumeCmsSubscriptionPayment,
   verifyCmsPayment,
   fetchCmsPaymentStatus,
+  reconcileCmsSubscriptionPayment,
   runVerifiedCheckout,
 } from "./paymentApi";
 
@@ -2434,7 +2435,7 @@ export const fetchAdminDemoPurchases =
 // Fetch subscription payment status.
 
 export const fetchSubscriptionPaymentStatus =
-  async (purchaseId) => {
+  async (purchaseId, options = {}) => {
     if (
       !Number.isInteger(Number(purchaseId)) ||
       Number(purchaseId) < 1
@@ -2445,7 +2446,26 @@ export const fetchSubscriptionPaymentStatus =
     }
 
     return unwrap(
-      await fetchCmsPaymentStatus(purchaseId)
+      await fetchCmsPaymentStatus(purchaseId, options)
+    );
+  };
+
+
+// Reconcile pending Cashfree subscription payment directly with gateway.
+
+export const reconcileSubscriptionPayment =
+  async (purchaseId) => {
+    if (
+      !Number.isInteger(Number(purchaseId)) ||
+      Number(purchaseId) < 1
+    ) {
+      throw new Error(
+        "A valid purchase ID is required to reconcile payment status."
+      );
+    }
+
+    return unwrap(
+      await reconcileCmsSubscriptionPayment(purchaseId)
     );
   };
 

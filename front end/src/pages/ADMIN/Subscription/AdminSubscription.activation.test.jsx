@@ -76,6 +76,7 @@ function jsonResponse(body, status = 200) {
 describe("AdminSubscription renewal and upgrade activation routing", () => {
   const originalFetch = global.fetch;
   const originalConfirm = window.confirm;
+  const originalCashfree = window.Cashfree;
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -86,6 +87,11 @@ describe("AdminSubscription renewal and upgrade activation routing", () => {
   afterEach(() => {
     global.fetch = originalFetch;
     window.confirm = originalConfirm;
+    if (originalCashfree === undefined) {
+      delete window.Cashfree;
+    } else {
+      window.Cashfree = originalCashfree;
+    }
     localStorage.clear();
   });
 
@@ -469,5 +475,197 @@ describe("AdminSubscription renewal and upgrade activation routing", () => {
     expect(activateCalls).toHaveLength(1);
     resolveActivate();
     await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith("Paid upgrade activated."));
+  });
+
+  test("keeps subscription details visible on 409 requiresReconciliation, displays Check Payment Status, and re-enables Resume/Restart once Cashfree confirms eligibility", async () => {
+    let reconcileAttempt = 0;
+    const calls = [];
+
+    global.fetch = jest.fn((url, opts = {}) => {
+      const target = String(url);
+      const method = String(opts.method || "GET").toUpperCase();
+      calls.push({ method, url: target });
+
+      if (target.endsWith("/api/subscriptions/my")) {
+        return jsonResponse({ message: "No active subscription" }, 404);
+      }
+      if (target.endsWith("/api/subscriptions/history")) {
+        return jsonResponse([
+          {
+            purchaseId: 4,
+            purchaseType: "Initial",
+            planName: "Annual Clinic Plan",
+            amount: 7999,
+            paymentMethod: "Cashfree",
+            paymentStatus: "Pending",
+            status: "Pending",
+          },
+        ]);
+      }
+      if (target.endsWith("/api/subscriptions/payment-methods")) {
+        return jsonResponse({ gatewayConfigured: true, paymentMethods: [{ code: "Cashfree", name: "Cashfree" }] });
+      }
+      if (target.endsWith("/api/cms/subscription-payments/4/resume") && method === "POST") {
+        return jsonResponse(
+          {
+            message: "A Cashfree payment attempt is currently pending bank confirmation. Check payment status before retrying.",
+            purchaseId: 4,
+            orderId: "cms-b1b69219c63c430e807ee33abd003632",
+            gatewayOrderStatus: "ACTIVE",
+            gatewayTransactionStatus: "PENDING",
+            hasPendingTransaction: true,
+            requiresReconciliation: true,
+            canResumePayment: false,
+            canRestartPayment: false,
+          },
+          409
+        );
+      }
+      if (target.endsWith("/api/cms/subscription-payments/4/reconcile") && method === "POST") {
+        reconcileAttempt += 1;
+        if (reconcileAttempt === 1) {
+          return jsonResponse({
+            purchaseId: 4,
+            paymentConfirmed: false,
+            hasPendingTransaction: true,
+            requiresReconciliation: true,
+            canResumePayment: false,
+            canRestartPayment: false,
+            gatewayOrderStatus: "ACTIVE",
+            gatewayTransactionStatus: "PENDING",
+            message: "Previous payment is still being verified with Cashfree.",
+          });
+        }
+        return jsonResponse({
+          purchaseId: 4,
+          paymentConfirmed: false,
+          hasPendingTransaction: false,
+          requiresReconciliation: false,
+          canResumePayment: true,
+          canRestartPayment: true,
+          gatewayOrderStatus: "ACTIVE",
+          gatewayTransactionStatus: "USER_DROPPED",
+          message: "No pending payment at Cashfree. You can safely Resume Payment or Restart Payment Session.",
+        });
+      }
+      return jsonResponse({});
+    });
+
+    render(<AdminSubscription />);
+
+    const purchaseCard = await screen.findByLabelText("Resume pending subscription purchase");
+    expect(within(purchaseCard).getByText(/Purchase #4/i)).toBeInTheDocument();
+
+    const resumeBtn = within(purchaseCard).getByRole("button", { name: /^Resume payment$/i });
+    await waitFor(() => expect(resumeBtn).not.toBeDisabled());
+    await userEvent.click(resumeBtn);
+
+    // On 409 conflict: Subscription card MUST remain visible and render Check Payment Status + verification banner.
+    await waitFor(() => {
+      expect(screen.getByLabelText("Resume pending subscription purchase")).toBeInTheDocument();
+      expect(screen.getByText(/Payment verification in progress:/i)).toBeInTheDocument();
+    });
+    const checkStatusBtn = within(purchaseCard).getByRole("button", { name: /Check Payment Status/i });
+    expect(within(purchaseCard).getByRole("button", { name: /^Resume payment$/i })).toBeDisabled();
+    expect(within(purchaseCard).getByRole("button", { name: /Restart payment session/i })).toBeDisabled();
+
+    // Clicking Check Payment Status reconciles with backend and re-enables Resume & Restart once cleared.
+    await userEvent.click(checkStatusBtn);
+
+    await waitFor(() => {
+      expect(calls.filter((c) => c.url.endsWith("/api/cms/subscription-payments/4/reconcile")).length).toBeGreaterThanOrEqual(2);
+      expect(within(purchaseCard).getByRole("button", { name: /^Resume payment$/i })).not.toBeDisabled();
+      expect(within(purchaseCard).getByRole("button", { name: /Restart payment session/i })).not.toBeDisabled();
+    });
+  });
+
+  test("returns admin cleanly when Cashfree modal is closed before QR payment and disables rapid double-clicks", async () => {
+    let resolveResume;
+    const resumeUrls = [];
+
+    window.Cashfree = jest.fn(() => ({
+      checkout: jest.fn().mockResolvedValue({
+        error: { message: "User closed modal without paying", code: "payment_aborted" },
+      }),
+    }));
+
+    global.fetch = jest.fn((url, opts = {}) => {
+      const target = String(url);
+      const method = String(opts.method || "GET").toUpperCase();
+
+      if (target.endsWith("/api/subscriptions/my")) {
+        return jsonResponse({ message: "No active subscription" }, 404);
+      }
+      if (target.endsWith("/api/subscriptions/history")) {
+        return jsonResponse([
+          {
+            purchaseId: 4,
+            purchaseType: "Initial",
+            planName: "Annual Clinic Plan",
+            amount: 7999,
+            paymentMethod: "Cashfree",
+            paymentStatus: "Pending",
+            status: "Pending",
+          },
+        ]);
+      }
+      if (target.endsWith("/api/subscriptions/payment-methods")) {
+        return jsonResponse({ gatewayConfigured: true, paymentMethods: [{ code: "Cashfree", name: "Cashfree" }] });
+      }
+      if (target.includes("/api/cms/subscription-payments/4/resume") && method === "POST") {
+        resumeUrls.push(target);
+        return new Promise((resolve) => {
+          resolveResume = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              text: () =>
+                Promise.resolve(
+                  JSON.stringify({
+                    purchaseId: 4,
+                    orderId: "cms-b1b69219c63c430e807ee33abd003632",
+                    cfOrderId: "cf_4",
+                    paymentSessionId: "session_live_qr_1",
+                    mode: "Test",
+                    reusedExistingOrder: true,
+                  })
+                ),
+            });
+        });
+      }
+      if (target.endsWith("/api/cms/subscription-payments/4/reconcile") && method === "POST") {
+        return jsonResponse({
+          purchaseId: 4,
+          paymentConfirmed: false,
+          hasPendingTransaction: false,
+          requiresReconciliation: false,
+          canResumePayment: true,
+          canRestartPayment: true,
+          gatewayOrderStatus: "ACTIVE",
+          gatewayTransactionStatus: "NOT_ATTEMPTED",
+          message: "No pending payment at Cashfree. You can safely Resume Payment or Restart Payment Session.",
+        });
+      }
+      return jsonResponse({});
+    });
+
+    render(<AdminSubscription />);
+
+    const purchaseCard = await screen.findByLabelText("Resume pending subscription purchase");
+    const resumeBtn = within(purchaseCard).getByRole("button", { name: /^Resume payment$/i });
+    await waitFor(() => expect(resumeBtn).not.toBeDisabled());
+
+    // Rapid double click triggers only one API call.
+    await userEvent.click(resumeBtn);
+    await userEvent.click(resumeBtn);
+    expect(resumeUrls).toHaveLength(1);
+
+    resolveResume();
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Resume pending subscription purchase")).toBeInTheDocument();
+      expect(within(purchaseCard).getByRole("button", { name: /^Resume payment$/i })).not.toBeDisabled();
+      expect(within(purchaseCard).getByRole("button", { name: /Restart payment session/i })).not.toBeDisabled();
+    });
   });
 });

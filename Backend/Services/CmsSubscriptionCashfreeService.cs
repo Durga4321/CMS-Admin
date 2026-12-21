@@ -11,6 +11,7 @@ using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Services;
 
@@ -24,17 +25,20 @@ public sealed class CmsSubscriptionCashfreeService
     private readonly CashfreeCredentialStore _store;
     private readonly PaymentMerchantRouter _merchantRouter;
     private readonly IConfiguration? _configuration;
+    private readonly ILogger<CmsSubscriptionCashfreeService>? _logger;
 
     public CmsSubscriptionCashfreeService(IHttpClientFactory factory,
         AppDbContext db, CashfreeCredentialStore store,
         PaymentMerchantRouter? merchantRouter = null,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        ILogger<CmsSubscriptionCashfreeService>? logger = null)
     {
         _factory = factory;
         _db = db;
         _store = store;
         _merchantRouter = merchantRouter ?? new PaymentMerchantRouter(db, store);
         _configuration = configuration;
+        _logger = logger;
     }
 
     // New payments use the enabled, verified CMS owner configuration.
@@ -137,7 +141,26 @@ public sealed class CmsSubscriptionCashfreeService
         bool HasPendingOrUncertainPayment,
         bool IsTerminationPending,
         string? SuccessfulPaymentId,
-        string? ConflictReason);
+        string? ConflictReason,
+        string? GatewayTransactionStatus = null,
+        IReadOnlyList<string>? TransactionStatuses = null);
+
+    // Cashfree confirmed terminal unsuccessful payment_status values.
+    private static readonly HashSet<string> TerminalUnsuccessfulPaymentStatuses = new(StringComparer.Ordinal)
+    {
+        "FAILED",
+        "USER_DROPPED",
+        "CANCELLED",
+        "VOID"
+    };
+
+    // Cashfree abandoned / uninitiated checkout payment_status values (e.g., QR generated and closed
+    // without completing authorization — surfaces as "Incomplete" in Cashfree Merchant Dashboard).
+    private static readonly HashSet<string> UninitiatedOrAbandonedPaymentStatuses = new(StringComparer.Ordinal)
+    {
+        "NOT_ATTEMPTED",
+        "INCOMPLETE"
+    };
 
     private static string? OptionalText(JsonElement root, string name)
     {
@@ -150,18 +173,44 @@ public sealed class CmsSubscriptionCashfreeService
         return null;
     }
 
-    private static (bool HasSuccessful, bool HasPendingOrUncertain, string? SuccessfulPaymentId, string? ConflictReason)
-        EvaluateOrderPayments(JsonElement payments, string orderId, decimal expectedAmount)
+    private sealed record OrderPaymentEvaluation(
+        bool HasSuccessful,
+        bool HasPendingOrUncertain,
+        string? SuccessfulPaymentId,
+        string? LatestTransactionStatus,
+        IReadOnlyList<string> TransactionStatuses,
+        string? ConflictReason);
+
+    private static OrderPaymentEvaluation EvaluateOrderPayments(
+        JsonElement payments, string orderId, decimal expectedAmount)
     {
         if (payments.ValueKind != JsonValueKind.Array)
-            return (false, true, null, "Unexpected order payments response; reconciliation required.");
+        {
+            return new(
+                false,
+                true,
+                null,
+                "UNKNOWN",
+                Array.Empty<string>(),
+                "Unexpected order payments response from Cashfree; check payment status before retrying.");
+        }
 
         var all = payments.EnumerateArray().ToArray();
-        var successful = all.Where(p => OptionalText(p, "payment_status") == "SUCCESS").ToArray();
+        var statuses = all
+            .Select(p => (OptionalText(p, "payment_status") ?? string.Empty).Trim().ToUpperInvariant())
+            .Select(s => string.IsNullOrEmpty(s) ? "UNKNOWN" : s)
+            .ToArray();
+
+        var successful = all
+            .Where(p => string.Equals((OptionalText(p, "payment_status") ?? "").Trim(), "SUCCESS", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
         if (successful.Length > 0)
         {
             if (successful.Length != 1)
-                return (true, false, null, "Multiple successful payment attempts found on this order; manual reconciliation required.");
+            {
+                return new(true, false, null, "SUCCESS", statuses,
+                    "Multiple successful payment attempts found on this order; manual reconciliation required.");
+            }
 
             var p = successful[0];
             var payId = OptionalText(p, "cf_payment_id");
@@ -169,23 +218,40 @@ public sealed class CmsSubscriptionCashfreeService
             var hasAmount = p.TryGetProperty("payment_amount", out var amtEl) && amtEl.ValueKind == JsonValueKind.Number &&
                             amtEl.TryGetDecimal(out var payAmt) && payAmt == expectedAmount;
             if (string.IsNullOrWhiteSpace(payId) || payCurrency != "INR" || !hasAmount || OptionalText(p, "order_id") != orderId)
-                return (true, false, null, "Successful payment amount or identity mismatch; manual reconciliation required.");
+            {
+                return new(true, false, null, "SUCCESS", statuses,
+                    "Successful payment amount or identity mismatch; manual reconciliation required.");
+            }
 
-            return (true, false, payId, "Order already has a successful payment at Cashfree.");
+            return new(true, false, payId, "SUCCESS", statuses,
+                "Order already has a successful payment at Cashfree.");
         }
 
-        if (all.Any(p => OptionalText(p, "payment_status") is not ("FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID")))
+        var blockingStatus = statuses.FirstOrDefault(status =>
+            !TerminalUnsuccessfulPaymentStatuses.Contains(status) &&
+            !UninitiatedOrAbandonedPaymentStatuses.Contains(status));
+
+        if (blockingStatus != null)
         {
-            return (false, true, null, "An unresolved or pending payment attempt exists for this order. Reconcile before restarting.");
+            var conflictMessage = blockingStatus == "PENDING"
+                ? "A Cashfree payment attempt is currently pending bank confirmation. Check payment status before retrying."
+                : $"An unresolved Cashfree payment attempt (status: {blockingStatus}) exists for this order. Reconcile before restarting.";
+            return new(false, true, null, blockingStatus, statuses, conflictMessage);
         }
 
-        return (false, false, null, null);
+        var summaryStatus = statuses.Length == 0
+            ? "NONE"
+            : statuses[^1];
+
+        return new(false, false, null, summaryStatus, statuses, null);
     }
 
     /// <summary>
     /// Inspects an existing CMS Cashfree order and its payment attempts using the pinned credential,
-    /// optionally requesting termination when restart is requested for an unpaid ACTIVE session.
-    /// Never assumes an uncertain order is unpaid or ignores pending/captured payments.
+    /// separating Cashfree order status, individual payment attempt statuses, and local purchase state.
+    /// Allows resuming ACTIVE orders when attempts are empty, uninitiated (NOT_ATTEMPTED / INCOMPLETE),
+    /// or confirmed terminal unsuccessful (FAILED / USER_DROPPED / CANCELLED / VOID).
+    /// Blocks replacement or reuse when SUCCESS or genuine PENDING / uncertain attempts exist.
     /// </summary>
     public async Task<OrderInspectionResult> InspectOrderForResumeOrRestartAsync(
         string mode,
@@ -208,18 +274,30 @@ public sealed class CmsSubscriptionCashfreeService
             throw new InvalidOperationException("Gateway order identity, amount, or currency mismatch.");
         }
 
-        var orderStatus = Text(remoteOrder, "order_status");
+        var orderStatus = Text(remoteOrder, "order_status").Trim().ToUpperInvariant();
         var cfOrderId = Text(remoteOrder, "cf_order_id");
         var sessionId = OptionalText(remoteOrder, "payment_session_id");
 
         var paymentsBefore = await FetchOrderPaymentsAsync(mode, orderId, credentialId, ct);
         var evalBefore = EvaluateOrderPayments(paymentsBefore, orderId, expectedAmount);
+
+        _logger?.LogInformation(
+            "Cashfree order inspected. OrderId={OrderId}, GatewayOrderStatus={GatewayOrderStatus}, TransactionStatuses={TransactionStatuses}, LatestTransactionStatus={LatestTransactionStatus}, RestartRequested={RestartRequested}, HasSession={HasSession}",
+            orderId,
+            orderStatus,
+            evalBefore.TransactionStatuses.Count == 0 ? "NONE" : string.Join(",", evalBefore.TransactionStatuses),
+            evalBefore.LatestTransactionStatus,
+            restartRequested,
+            !string.IsNullOrWhiteSpace(sessionId));
+
         if (evalBefore.HasSuccessful)
         {
             return new(orderId, orderStatus, cfOrderId, sessionId,
                 CanReuseActive: false, CanReplaceTerminalUnpaid: false,
                 HasSuccessfulPayment: true, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
-                SuccessfulPaymentId: evalBefore.SuccessfulPaymentId, ConflictReason: evalBefore.ConflictReason);
+                SuccessfulPaymentId: evalBefore.SuccessfulPaymentId, ConflictReason: evalBefore.ConflictReason,
+                GatewayTransactionStatus: evalBefore.LatestTransactionStatus,
+                TransactionStatuses: evalBefore.TransactionStatuses);
         }
 
         if (evalBefore.HasPendingOrUncertain)
@@ -227,7 +305,9 @@ public sealed class CmsSubscriptionCashfreeService
             return new(orderId, orderStatus, cfOrderId, sessionId,
                 CanReuseActive: false, CanReplaceTerminalUnpaid: false,
                 HasSuccessfulPayment: false, HasPendingOrUncertainPayment: true, IsTerminationPending: false,
-                SuccessfulPaymentId: null, ConflictReason: evalBefore.ConflictReason);
+                SuccessfulPaymentId: null, ConflictReason: evalBefore.ConflictReason,
+                GatewayTransactionStatus: evalBefore.LatestTransactionStatus,
+                TransactionStatuses: evalBefore.TransactionStatuses);
         }
 
         if (orderStatus == "PAID")
@@ -235,7 +315,9 @@ public sealed class CmsSubscriptionCashfreeService
             return new(orderId, orderStatus, cfOrderId, sessionId,
                 CanReuseActive: false, CanReplaceTerminalUnpaid: false,
                 HasSuccessfulPayment: true, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
-                SuccessfulPaymentId: null, ConflictReason: "Order status is PAID at Cashfree; reconcile before retrying.");
+                SuccessfulPaymentId: null, ConflictReason: "Order status is PAID at Cashfree; reconcile before retrying.",
+                GatewayTransactionStatus: evalBefore.LatestTransactionStatus,
+                TransactionStatuses: evalBefore.TransactionStatuses);
         }
 
         if (orderStatus == "TERMINATION_REQUESTED")
@@ -243,7 +325,9 @@ public sealed class CmsSubscriptionCashfreeService
             return new(orderId, orderStatus, cfOrderId, sessionId,
                 CanReuseActive: false, CanReplaceTerminalUnpaid: false,
                 HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: true,
-                SuccessfulPaymentId: null, ConflictReason: "Order termination is still in progress at Cashfree. Wait for confirmation before creating a replacement order.");
+                SuccessfulPaymentId: null, ConflictReason: "Order termination is still in progress at Cashfree. Wait for confirmation before creating a replacement order.",
+                GatewayTransactionStatus: evalBefore.LatestTransactionStatus,
+                TransactionStatuses: evalBefore.TransactionStatuses);
         }
 
         if (orderStatus is "EXPIRED" or "TERMINATED" or "CANCELLED")
@@ -251,7 +335,9 @@ public sealed class CmsSubscriptionCashfreeService
             return new(orderId, orderStatus, cfOrderId, sessionId,
                 CanReuseActive: false, CanReplaceTerminalUnpaid: true,
                 HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
-                SuccessfulPaymentId: null, ConflictReason: null);
+                SuccessfulPaymentId: null, ConflictReason: null,
+                GatewayTransactionStatus: evalBefore.LatestTransactionStatus,
+                TransactionStatuses: evalBefore.TransactionStatuses);
         }
 
         if (orderStatus == "ACTIVE")
@@ -263,13 +349,17 @@ public sealed class CmsSubscriptionCashfreeService
                     return new(orderId, orderStatus, cfOrderId, null,
                         CanReuseActive: false, CanReplaceTerminalUnpaid: false,
                         HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
-                        SuccessfulPaymentId: null, ConflictReason: "Active Cashfree order is missing a usable payment session. Request restart=true or reconcile.");
+                        SuccessfulPaymentId: null, ConflictReason: "Active Cashfree order is missing a usable payment session. Request Restart Payment Session or check payment status.",
+                        GatewayTransactionStatus: evalBefore.LatestTransactionStatus,
+                        TransactionStatuses: evalBefore.TransactionStatuses);
                 }
 
                 return new(orderId, orderStatus, cfOrderId, sessionId,
                     CanReuseActive: true, CanReplaceTerminalUnpaid: false,
                     HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
-                    SuccessfulPaymentId: null, ConflictReason: null);
+                    SuccessfulPaymentId: null, ConflictReason: null,
+                    GatewayTransactionStatus: evalBefore.LatestTransactionStatus,
+                    TransactionStatuses: evalBefore.TransactionStatuses);
             }
 
             var mutationKey = terminationIdempotencyKey.HasValue && terminationIdempotencyKey.Value != Guid.Empty
@@ -281,24 +371,33 @@ public sealed class CmsSubscriptionCashfreeService
                 throw new InvalidOperationException("Order termination response identity mismatch.");
 
             var confirmed = await FetchOrderAsync(mode, orderId, credentialId, ct);
-            var confirmedStatus = Text(confirmed, "order_status");
-            for (var attempt = 0; confirmedStatus == "TERMINATION_REQUESTED" && attempt < 2; attempt++)
+            var confirmedStatus = Text(confirmed, "order_status").Trim().ToUpperInvariant();
+            for (var attempt = 0; confirmedStatus == "TERMINATION_REQUESTED" && attempt < 3; attempt++)
             {
                 await Task.Delay(200, ct);
                 confirmed = await FetchOrderAsync(mode, orderId, credentialId, ct);
-                confirmedStatus = Text(confirmed, "order_status");
+                confirmedStatus = Text(confirmed, "order_status").Trim().ToUpperInvariant();
             }
 
             var confirmedCfOrderId = Text(confirmed, "cf_order_id");
             var confirmedSessionId = OptionalText(confirmed, "payment_session_id");
             var paymentsAfter = await FetchOrderPaymentsAsync(mode, orderId, credentialId, ct);
             var evalAfter = EvaluateOrderPayments(paymentsAfter, orderId, expectedAmount);
+
+            _logger?.LogInformation(
+                "Cashfree order termination verification completed. OrderId={OrderId}, ConfirmedOrderStatus={ConfirmedOrderStatus}, TransactionStatuses={TransactionStatuses}",
+                orderId,
+                confirmedStatus,
+                evalAfter.TransactionStatuses.Count == 0 ? "NONE" : string.Join(",", evalAfter.TransactionStatuses));
+
             if (evalAfter.HasSuccessful)
             {
                 return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
                     CanReuseActive: false, CanReplaceTerminalUnpaid: false,
                     HasSuccessfulPayment: true, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
-                    SuccessfulPaymentId: evalAfter.SuccessfulPaymentId, ConflictReason: evalAfter.ConflictReason);
+                    SuccessfulPaymentId: evalAfter.SuccessfulPaymentId, ConflictReason: evalAfter.ConflictReason,
+                    GatewayTransactionStatus: evalAfter.LatestTransactionStatus,
+                    TransactionStatuses: evalAfter.TransactionStatuses);
             }
 
             if (evalAfter.HasPendingOrUncertain)
@@ -306,7 +405,9 @@ public sealed class CmsSubscriptionCashfreeService
                 return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
                     CanReuseActive: false, CanReplaceTerminalUnpaid: false,
                     HasSuccessfulPayment: false, HasPendingOrUncertainPayment: true, IsTerminationPending: false,
-                    SuccessfulPaymentId: null, ConflictReason: evalAfter.ConflictReason);
+                    SuccessfulPaymentId: null, ConflictReason: evalAfter.ConflictReason,
+                    GatewayTransactionStatus: evalAfter.LatestTransactionStatus,
+                    TransactionStatuses: evalAfter.TransactionStatuses);
             }
 
             if (confirmedStatus == "PAID")
@@ -314,7 +415,9 @@ public sealed class CmsSubscriptionCashfreeService
                 return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
                     CanReuseActive: false, CanReplaceTerminalUnpaid: false,
                     HasSuccessfulPayment: true, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
-                    SuccessfulPaymentId: null, ConflictReason: "Order status became PAID during termination; reconcile instead of replacing.");
+                    SuccessfulPaymentId: null, ConflictReason: "Order status became PAID during termination; reconcile instead of replacing.",
+                    GatewayTransactionStatus: evalAfter.LatestTransactionStatus,
+                    TransactionStatuses: evalAfter.TransactionStatuses);
             }
 
             if (confirmedStatus == "TERMINATION_REQUESTED")
@@ -322,7 +425,9 @@ public sealed class CmsSubscriptionCashfreeService
                 return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
                     CanReuseActive: false, CanReplaceTerminalUnpaid: false,
                     HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: true,
-                    SuccessfulPaymentId: null, ConflictReason: "Order termination requested and still pending confirmation at Cashfree. Do not create another order until terminated.");
+                    SuccessfulPaymentId: null, ConflictReason: "Order termination requested and still pending confirmation at Cashfree. Do not create another order until terminated.",
+                    GatewayTransactionStatus: evalAfter.LatestTransactionStatus,
+                    TransactionStatuses: evalAfter.TransactionStatuses);
             }
 
             if (confirmedStatus is "TERMINATED" or "EXPIRED" or "CANCELLED")
@@ -330,19 +435,25 @@ public sealed class CmsSubscriptionCashfreeService
                 return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
                     CanReuseActive: false, CanReplaceTerminalUnpaid: true,
                     HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
-                    SuccessfulPaymentId: null, ConflictReason: null);
+                    SuccessfulPaymentId: null, ConflictReason: null,
+                    GatewayTransactionStatus: evalAfter.LatestTransactionStatus,
+                    TransactionStatuses: evalAfter.TransactionStatuses);
             }
 
             return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
                 CanReuseActive: false, CanReplaceTerminalUnpaid: false,
                 HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
-                SuccessfulPaymentId: null, ConflictReason: $"Order status '{confirmedStatus}' after termination requires manual reconciliation.");
+                SuccessfulPaymentId: null, ConflictReason: $"Order status '{confirmedStatus}' after termination requires manual reconciliation.",
+                GatewayTransactionStatus: evalAfter.LatestTransactionStatus,
+                TransactionStatuses: evalAfter.TransactionStatuses);
         }
 
         return new(orderId, orderStatus, cfOrderId, sessionId,
             CanReuseActive: false, CanReplaceTerminalUnpaid: false,
             HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
-            SuccessfulPaymentId: null, ConflictReason: $"Order status '{orderStatus}' is not payable and requires manual reconciliation.");
+            SuccessfulPaymentId: null, ConflictReason: $"Order status '{orderStatus}' is not payable and requires manual reconciliation.",
+            GatewayTransactionStatus: evalBefore.LatestTransactionStatus,
+            TransactionStatuses: evalBefore.TransactionStatuses);
     }
 
     public async Task<OrderInspectionResult> TerminateOrderAsync(

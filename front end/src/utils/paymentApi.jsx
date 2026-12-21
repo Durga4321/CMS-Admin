@@ -320,7 +320,13 @@ export const runVerifiedCheckout = async ({ response, verify, load = loadCashfre
         message: result.error.message ?? null,
       });
     }
-    throw new Error(result.error.message || 'Checkout was not completed. Check payment status before retrying.');
+    const checkoutError = new Error(result.error.message || 'Checkout was not completed. Check payment status before retrying.');
+    checkoutError.code = result.error.code ?? null;
+    checkoutError.checkoutCancelled = true;
+    checkoutError.checkoutError = result.error;
+    checkoutError.orderId = metadata.orderId;
+    checkoutError.purchaseId = metadata.purchaseId;
+    throw checkoutError;
   }
   // The backend checks Cashfree and allocates the payment; SDK completion is not proof of payment.
   return verify({});
@@ -387,7 +393,15 @@ export const resumeCmsSubscriptionPayment = (purchaseId, options = {}) =>
     ...(options?.restart === true ? { query: { restart: 'true' } } : {}),
   });
 export const verifyCmsPayment = (body) => paymentApi('POST cms/subscription-payments/verify', { body });
-export const fetchCmsPaymentStatus = (purchaseId) => paymentApi('GET cms/subscription-payments/{purchaseId}/status', { params: { purchaseId } });
+export const fetchCmsPaymentStatus = (purchaseId, options = {}) =>
+  paymentApi('GET cms/subscription-payments/{purchaseId}/status', {
+    params: { purchaseId },
+    ...(options?.refresh === true ? { query: { refresh: 'true' } } : {}),
+  });
+export const reconcileCmsSubscriptionPayment = (purchaseId) =>
+  paymentApi('POST cms/subscription-payments/{purchaseId}/reconcile', {
+    params: { purchaseId },
+  });
 export const reconcileCmsRefund = (refundId) => paymentApi('POST cms/subscription-payments/refunds/{refundId}/reconcile', { params: { refundId } });
 
 export const fetchAdminOnboarding = () => paymentApi('GET superadmin/admin-onboarding');

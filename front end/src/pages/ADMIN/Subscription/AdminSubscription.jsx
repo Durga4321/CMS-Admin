@@ -26,6 +26,7 @@ import {
   getSubscriptionPurchaseId,
   initiateSubscriptionPayment,
   notifySubscriptionUpdated,
+  reconcileSubscriptionPayment,
   resolveSubscriptionPurchaseType,
   resumeSubscriptionPayment,
 } from "../../../utils/subscriptionFlow";
@@ -129,7 +130,10 @@ export default function AdminSubscription() {
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState("");
   const [initialResumeAction, setInitialResumeAction] = useState(false);
+  const [checkingInitialStatus, setCheckingInitialStatus] = useState(false);
   const [initialPurchaseNotice, setInitialPurchaseNotice] = useState("");
+  const [initialPurchaseError, setInitialPurchaseError] = useState("");
+  const [initialReconciliation, setInitialReconciliation] = useState(null);
   const [provisioningNoticeDismissed, setProvisioningNoticeDismissed] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [plans, setPlans] = useState([]);
@@ -143,6 +147,7 @@ export default function AdminSubscription() {
   const [renewalPaymentMethod, setRenewalPaymentMethod] = useState("");
   const [purchaseType, setPurchaseType] = useState("renewal");
   const [pendingPurchase, setPendingPurchase] = useState(null);
+  const [renewalReconciliation, setRenewalReconciliation] = useState(null);
   const [upgradePurchases, setUpgradePurchases] = useState([]);
   const [renewalAction, setRenewalAction] = useState("");
   const actionInFlightRef = useRef(false);
@@ -249,6 +254,22 @@ export default function AdminSubscription() {
   useEffect(() => {
     if (subscription && hasSubscriptionHistory) loadRenewals();
   }, [subscription, hasSubscriptionHistory, loadRenewals]);
+
+  useEffect(() => {
+    if (subscription || !purchaseHistory.length) return undefined;
+    let active = true;
+    fetchSubscriptionPaymentMethods()
+      .then((paymentOptions) => {
+        if (!active) return;
+        setPaymentMethods(paymentOptions.methods);
+        setGatewayConfigured(paymentOptions.gatewayConfigured);
+      })
+      .catch(() => {
+        if (!active) return;
+        setGatewayConfigured(false);
+      });
+    return () => { active = false; };
+  }, [subscription, purchaseHistory]);
   const getSelectablePlans = () => {
     const currentPlanId =
       subscription?.subscriptionPlanId ||
@@ -293,37 +314,148 @@ export default function AdminSubscription() {
     !isSubscriptionChangePurchase(purchase) && isPendingPurchase(purchase) && purchase.id &&
     (!subscription || !hasSubscriptionHistory || currentStatus !== "active")
   );
+  const fetchLatestReconciliationState = async (purchaseId) => {
+    try {
+      return await reconcileSubscriptionPayment(purchaseId);
+    } catch (reconcileFailure) {
+      if (reconcileFailure?.status === 409 && reconcileFailure?.payload) {
+        return reconcileFailure.payload;
+      }
+      try {
+        return await fetchSubscriptionPaymentStatus(purchaseId, { refresh: true });
+      } catch {
+        return null;
+      }
+    }
+  };
+  const applyReconciliationPayload = (payload, setState, setNotice, setErr, fallbackError = null) => {
+    const confirmed = Boolean(payload?.paymentConfirmed) || isPaymentConfirmed(payload);
+    if (confirmed) {
+      setState({
+        requiresReconciliation: false,
+        canResumePayment: false,
+        canRestartPayment: false,
+        gatewayOrderStatus: payload?.gatewayOrderStatus ?? "PAID",
+        gatewayTransactionStatus: payload?.gatewayTransactionStatus ?? "SUCCESS",
+        hasPendingTransaction: false,
+        isTerminationPending: false,
+      });
+      setErr("");
+      setNotice("Payment verified. Subscription activation status is refreshing.");
+      return { confirmed: true, needsReconciliation: false };
+    }
+
+    const explicitlyEligible = Boolean(payload?.canResumePayment || payload?.canRestartPayment) &&
+      !payload?.hasPendingTransaction &&
+      !payload?.isTerminationPending &&
+      payload?.requiresReconciliation !== true;
+    const needsReconciliation = Boolean(
+      payload?.requiresReconciliation ||
+      payload?.hasPendingTransaction ||
+      payload?.isTerminationPending ||
+      (fallbackError?.status === 409 && !explicitlyEligible)
+    );
+
+    setState({
+      requiresReconciliation: needsReconciliation,
+      canResumePayment: payload?.canResumePayment ?? !needsReconciliation,
+      canRestartPayment: payload?.canRestartPayment ?? !needsReconciliation,
+      gatewayOrderStatus: payload?.gatewayOrderStatus ?? fallbackError?.payload?.gatewayOrderStatus ?? null,
+      gatewayTransactionStatus: payload?.gatewayTransactionStatus ?? fallbackError?.payload?.gatewayTransactionStatus ?? null,
+      hasPendingTransaction: Boolean(payload?.hasPendingTransaction ?? fallbackError?.payload?.hasPendingTransaction),
+      isTerminationPending: Boolean(payload?.isTerminationPending ?? fallbackError?.payload?.isTerminationPending),
+    });
+
+    if (needsReconciliation) {
+      setNotice("Your previous payment attempt is being verified with Cashfree. Click Check Payment Status below to confirm whether a retry is safe.");
+      setErr(payload?.message || fallbackError?.message || "");
+    } else if (fallbackError?.checkoutCancelled) {
+      setErr("");
+      setNotice(payload?.message || "Cashfree checkout was closed before payment was completed. You can safely Resume payment or Restart payment session.");
+    } else if (payload?.message && !fallbackError) {
+      setErr("");
+      setNotice(payload.message);
+    } else {
+      setErr(payload?.message || fallbackError?.message || "");
+    }
+    return { confirmed: false, needsReconciliation };
+  };
+  const checkInitialPaymentStatus = async () => {
+    if (!pendingInitialPurchase?.id || checkingInitialStatus || initialResumeAction || Boolean(renewalAction) || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    setCheckingInitialStatus(true);
+    setInitialPurchaseError("");
+    try {
+      const latest = await fetchLatestReconciliationState(pendingInitialPurchase.id);
+      if (!latest) {
+        setInitialPurchaseError("Unable to reach Cashfree right now. Click Check Payment Status again shortly.");
+        setInitialReconciliation((prev) => ({ ...(prev || {}), requiresReconciliation: true, canResumePayment: false, canRestartPayment: false }));
+        return;
+      }
+      const outcome = applyReconciliationPayload(
+        latest,
+        setInitialReconciliation,
+        setInitialPurchaseNotice,
+        setInitialPurchaseError
+      );
+      const refreshed = await loadSubscriptionOverview();
+      if (outcome.confirmed) {
+        toast.success("Payment verified.");
+        notifySubscriptionUpdated(refreshed);
+      }
+    } finally {
+      actionInFlightRef.current = false;
+      setCheckingInitialStatus(false);
+    }
+  };
   const resumeInitialPurchase = async (options = {}) => {
-    if (!pendingInitialPurchase?.id || initialResumeAction || actionInFlightRef.current) return;
+    if (!pendingInitialPurchase?.id || initialResumeAction || checkingInitialStatus || Boolean(renewalAction) || actionInFlightRef.current) return;
     if (!gatewayConfigured) {
-      setHistoryError("Online payment is currently unavailable. Please contact the platform administrator.");
+      setInitialPurchaseError("Online payment is currently unavailable. Please contact the platform administrator.");
       return;
     }
     actionInFlightRef.current = true;
     setInitialResumeAction(true);
     setInitialPurchaseNotice("");
-    setHistoryError("");
+    setInitialPurchaseError("");
     try {
       const resumed = await resumeSubscriptionPayment(pendingInitialPurchase.id, {
         restart: options?.restart === true,
       });
-      let paymentStatus = readPaymentStatus(resumed);
       let latestLifecycle = resumed;
       try {
-        const latestStatus = await fetchSubscriptionPaymentStatus(pendingInitialPurchase.id);
-        latestLifecycle = latestStatus;
-        paymentStatus = readPaymentStatus(latestStatus) || paymentStatus;
+        const latestStatus = await fetchLatestReconciliationState(pendingInitialPurchase.id);
+        if (latestStatus) latestLifecycle = latestStatus;
       } catch { /* Keep the verified resume response if status refresh is unavailable. */ }
       if (isPaymentConfirmed(latestLifecycle) || isPaymentConfirmed(resumed)) {
+        setInitialReconciliation(null);
         setInitialPurchaseNotice("Payment verified. Subscription activation status is refreshing.");
         toast.success("Payment verified.");
         const refreshed = await loadSubscriptionOverview();
         notifySubscriptionUpdated(refreshed);
       } else {
-        setInitialPurchaseNotice(`Payment for purchase ${pendingInitialPurchase.id} is ${paymentStatus || "pending"}.`);
+        applyReconciliationPayload(
+          latestLifecycle,
+          setInitialReconciliation,
+          setInitialPurchaseNotice,
+          setInitialPurchaseError
+        );
       }
     } catch (failure) {
-      setHistoryError(failure.message || "Unable to resume this subscription payment.");
+      const latestState = await fetchLatestReconciliationState(pendingInitialPurchase.id);
+      const payload = latestState || failure?.payload || null;
+      const outcome = applyReconciliationPayload(
+        payload,
+        setInitialReconciliation,
+        setInitialPurchaseNotice,
+        setInitialPurchaseError,
+        failure
+      );
+      const refreshed = await loadSubscriptionOverview();
+      if (outcome.confirmed) {
+        toast.success("Payment verified.");
+        notifySubscriptionUpdated(refreshed);
+      }
     } finally {
       actionInFlightRef.current = false;
       setInitialResumeAction(false);
@@ -331,7 +463,7 @@ export default function AdminSubscription() {
   };
   const checkoutRenewal = async (event, options = {}) => {
     event?.preventDefault?.();
-    if (renewalAction || actionInFlightRef.current) return;
+    if (renewalAction || initialResumeAction || checkingInitialStatus || actionInFlightRef.current) return;
     if (!gatewayConfigured) {
       setRenewalError("Online payment is currently unavailable. Please contact the platform administrator.");
       return;
@@ -345,6 +477,7 @@ export default function AdminSubscription() {
         const existingRow = paymentRows.find((row) => String(row.id) === String(pendingPurchase.id));
         if (existingRow && isPaidRenewal(existingRow)) {
           setPendingPurchase(null);
+          setRenewalReconciliation(null);
           setRenewalNotice(`Purchase #${pendingPurchase.id} is already paid. Activate it from Renewal and upgrade payments below.`);
           return;
         }
@@ -361,6 +494,7 @@ export default function AdminSubscription() {
         (purchaseType === "upgrade" ? SUBSCRIPTION_PURCHASE_TYPES.UPGRADE : SUBSCRIPTION_PURCHASE_TYPES.RENEWAL);
       if (!pendingPurchase) {
         setPendingPurchase({ purchase, id: purchaseId, type: createdType.toLowerCase(), method: renewalPaymentMethod });
+        setRenewalReconciliation(null);
         if (createdType === SUBSCRIPTION_PURCHASE_TYPES.UPGRADE) {
           setUpgradePurchases((current) => [
             { ...normalizeRenewal(purchase), id: purchaseId, purchaseType: SUBSCRIPTION_PURCHASE_TYPES.UPGRADE },
@@ -375,10 +509,12 @@ export default function AdminSubscription() {
         restart: options?.restart === true,
       });
       let paymentStatus;
+      let latestState = initiated;
       let statusCheckMessage = "";
       try {
-        const currentStatus = await fetchSubscriptionPaymentStatus(purchaseId);
-        paymentStatus = readPaymentStatus(currentStatus) || readPaymentStatus(initiated);
+        const currentStatus = await fetchLatestReconciliationState(purchaseId);
+        if (currentStatus) latestState = currentStatus;
+        paymentStatus = readPaymentStatus(latestState) || readPaymentStatus(initiated);
       } catch (statusFailure) {
         paymentStatus = readPaymentStatus(initiated);
         statusCheckMessage = statusFailure.message || "Status check failed.";
@@ -391,6 +527,7 @@ export default function AdminSubscription() {
       const normalizedStatus = String(paymentStatus || "").trim().toLowerCase();
       if (["paid", "success", "successful", "succeeded", "completed", "verified", "approved"].includes(normalizedStatus)) {
         setPendingPurchase(null);
+        setRenewalReconciliation(null);
       }
       if (statusCheckMessage) {
         setRenewalNotice(`${createdType} purchase ${purchaseId} was initiated, but its payment status could not be confirmed: ${statusCheckMessage}`);
@@ -399,38 +536,58 @@ export default function AdminSubscription() {
       } else if (["failed", "failure", "rejected", "declined", "cancelled", "canceled"].includes(normalizedStatus)) {
         setRenewalNotice(`Payment for ${createdType.toLowerCase()} purchase ${purchaseId} was ${paymentStatus}.`);
       } else {
-        setRenewalNotice(`${createdType} purchase ${purchaseId} payment status: ${paymentStatus || "Unconfirmed"}. Refresh or check the status before activating.`);
+        applyReconciliationPayload(latestState, setRenewalReconciliation, setRenewalNotice, setRenewalError);
       }
       await loadSubscriptionOverview();
     } catch (failure) {
-      setRenewalError(failure.message || "Unable to create the checkout.");
+      if (pendingPurchase?.id) {
+        const latestState = await fetchLatestReconciliationState(pendingPurchase.id);
+        const outcome = applyReconciliationPayload(
+          latestState || failure?.payload || null,
+          setRenewalReconciliation,
+          setRenewalNotice,
+          setRenewalError,
+          failure
+        );
+        await loadSubscriptionOverview();
+        if (outcome.confirmed) {
+          setPendingPurchase(null);
+          toast.success("Payment verified. Activate it from payment history when ready.");
+        }
+      } else {
+        setRenewalError(failure.message || "Unable to create the checkout.");
+      }
     } finally {
       actionInFlightRef.current = false;
       setRenewalAction("");
     }
   };
   const checkRenewalPaymentStatus = async (renewal) => {
-    if (!renewal?.id || renewalAction || actionInFlightRef.current) return;
+    if (!renewal?.id || renewalAction || initialResumeAction || checkingInitialStatus || actionInFlightRef.current) return;
     actionInFlightRef.current = true;
     setRenewalAction(String(renewal.id));
     setRenewalError("");
     setRenewalNotice("");
     try {
-      const result = await fetchSubscriptionPaymentStatus(renewal.id);
+      const result = await fetchLatestReconciliationState(renewal.id);
+      if (!result) throw new Error("Unable to confirm payment status with Cashfree. Please try again.");
       const paymentStatus = readPaymentStatus(result);
-      if (!paymentStatus) throw new Error("The payment status response did not include a status.");
       const rowType = resolveSubscriptionPurchaseType(renewal);
       const label = rowType ? rowType.toLowerCase() : "subscription";
       if (rowType === SUBSCRIPTION_PURCHASE_TYPES.UPGRADE) {
         setUpgradePurchases((current) => current.map((row) =>
-          String(row.id) === String(renewal.id) ? { ...row, paymentStatus, rawPaymentStatus: result } : row
+          String(row.id) === String(renewal.id) ? { ...row, paymentStatus: paymentStatus || row.paymentStatus, rawPaymentStatus: result } : row
         ));
       } else if (rowType === SUBSCRIPTION_PURCHASE_TYPES.RENEWAL) {
         setRenewals((current) => current.map((row) =>
-          String(row.id) === String(renewal.id) ? { ...row, paymentStatus, rawPaymentStatus: result } : row
+          String(row.id) === String(renewal.id) ? { ...row, paymentStatus: paymentStatus || row.paymentStatus, rawPaymentStatus: result } : row
         ));
       }
-      setRenewalNotice(`Purchase ${renewal.id} (${label}) payment status: ${paymentStatus}.`);
+      if (String(pendingPurchase?.id) === String(renewal.id)) {
+        applyReconciliationPayload(result, setRenewalReconciliation, setRenewalNotice, setRenewalError);
+      } else {
+        setRenewalNotice(result.message || `Purchase ${renewal.id} (${label}) payment status: ${paymentStatus || "Pending"}.`);
+      }
       await loadSubscriptionOverview();
     } catch (failure) {
       setRenewalError(failure.message || `Unable to check payment status for purchase ${renewal.id}.`);
@@ -619,18 +776,62 @@ export default function AdminSubscription() {
       <h3>Scheduled Renewal</h3>
       <div className="sa-form-grid">{scheduledDetails.map(([label, value], index) => <div className="sa-form-field" key={label}><label htmlFor={"scheduled-subscription-detail-" + index}>{label}</label><input id={"scheduled-subscription-detail-" + index} readOnly value={value == null || value === "" ? "-" : value} /></div>)}</div>
     </section>}
-    </> : !error && !historyError && <>
+    </> : (pendingInitialPurchase || (!error && !historyError)) && <>
       {pendingInitialPurchase ? <section className="sa-form-card" aria-label="Resume pending subscription purchase">
         <h3>Complete your subscription purchase</h3>
-        <p>Purchase #{pendingInitialPurchase.id} is already pending. Resume payment to continue without creating a duplicate purchase.</p>
+        <p>
+          Purchase #{pendingInitialPurchase.id}
+          {pendingInitialPurchase.planName ? ` (${pendingInitialPurchase.planName})` : ""}
+          {pendingInitialPurchase.amount != null && pendingInitialPurchase.amount !== "" ? ` · ${currency(pendingInitialPurchase.amount)}` : ""}
+          {` · Status: ${pendingInitialPurchase.paymentStatus || pendingInitialPurchase.status || "Pending"}`}
+          . Resume payment to continue without creating a duplicate purchase.
+        </p>
+        {initialReconciliation?.requiresReconciliation ? (
+          <div className="sa-state" role="status">
+            <strong>Payment verification in progress:</strong>{" "}
+            We are verifying your previous payment with Cashfree before allowing another charge.
+            {initialReconciliation.gatewayTransactionStatus ? ` (Gateway transaction: ${initialReconciliation.gatewayTransactionStatus})` : ""}
+          </div>
+        ) : null}
+        {initialPurchaseError && <div className="sa-state sa-state--error" role="alert">{initialPurchaseError}</div>}
         {initialPurchaseNotice && <div className="sa-state" role="status">{initialPurchaseNotice}</div>}
         <div className="sa-subscription-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <button type="button" className="sa-btn sa-btn-primary" onClick={() => resumeInitialPurchase()} disabled={initialResumeAction || !gatewayConfigured}>
+          {initialReconciliation?.requiresReconciliation ? (
+            <button
+              type="button"
+              className="sa-btn sa-btn-primary"
+              onClick={checkInitialPaymentStatus}
+              disabled={checkingInitialStatus || initialResumeAction || Boolean(renewalAction)}
+            >
+              {checkingInitialStatus ? "Checking Payment Status..." : "Check Payment Status"}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="sa-btn sa-btn-primary"
+            onClick={() => resumeInitialPurchase()}
+            disabled={initialResumeAction || checkingInitialStatus || Boolean(renewalAction) || !gatewayConfigured || (Boolean(initialReconciliation?.requiresReconciliation) && !initialReconciliation?.canResumePayment)}
+          >
             {initialResumeAction ? "Resuming payment..." : "Resume payment"}
           </button>
-          <button type="button" className="sa-btn" onClick={() => resumeInitialPurchase({ restart: true })} disabled={initialResumeAction || !gatewayConfigured}>
+          <button
+            type="button"
+            className="sa-btn"
+            onClick={() => resumeInitialPurchase({ restart: true })}
+            disabled={initialResumeAction || checkingInitialStatus || Boolean(renewalAction) || !gatewayConfigured || (Boolean(initialReconciliation?.requiresReconciliation) && !initialReconciliation?.canRestartPayment)}
+          >
             Restart payment session
           </button>
+          {!initialReconciliation?.requiresReconciliation ? (
+            <button
+              type="button"
+              className="sa-btn"
+              onClick={checkInitialPaymentStatus}
+              disabled={checkingInitialStatus || initialResumeAction || Boolean(renewalAction)}
+            >
+              {checkingInitialStatus ? "Checking Payment Status..." : "Check Payment Status"}
+            </button>
+          ) : null}
         </div>
       </section> : !historyLoading && !hasPurchaseHistory ? <section aria-label="Purchase your first subscription"><p>Choose a plan for your clinic. Your signed-in Admin account details will be used automatically at checkout.</p><SubscriptionPlans /></section> : !historyLoading && <section className="sa-form-card" aria-label="Existing subscription purchase history">
         <h3>Subscription history found</h3>
@@ -672,18 +873,44 @@ export default function AdminSubscription() {
           </div>
           {!gatewayConfigured || !paymentMethods.length ? <p role="status">Online payment is currently unavailable. Please contact the platform administrator.</p> : null}
           <div className="sa-subscription-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button className="sa-btn sa-btn-primary" type="submit" disabled={Boolean(renewalAction) || !gatewayConfigured || !renewalPlanId || !renewalPaymentMethod || !canSubmitCheckout}>
+            {pendingPurchase && renewalReconciliation?.requiresReconciliation ? (
+              <button
+                type="button"
+                className="sa-btn sa-btn-primary"
+                onClick={() => checkRenewalPaymentStatus({ id: pendingPurchase.id, purchaseType: pendingPurchase.type })}
+                disabled={Boolean(renewalAction) || checkingInitialStatus || initialResumeAction}
+              >
+                {renewalAction === String(pendingPurchase.id) ? "Checking Payment Status..." : "Check Payment Status"}
+              </button>
+            ) : null}
+            <button
+              className="sa-btn sa-btn-primary"
+              type="submit"
+              disabled={Boolean(renewalAction) || checkingInitialStatus || initialResumeAction || !gatewayConfigured || !renewalPlanId || !renewalPaymentMethod || !canSubmitCheckout || (Boolean(pendingPurchase) && Boolean(renewalReconciliation?.requiresReconciliation) && !renewalReconciliation?.canResumePayment)}
+            >
               {renewalAction === "checkout" ? "Processing..." : pendingPurchase ? "Continue payment for this purchase" : "Create checkout"}
             </button>
             {pendingPurchase ? (
-              <button
-                type="button"
-                className="sa-btn"
-                onClick={(event) => checkoutRenewal(event, { restart: true })}
-                disabled={Boolean(renewalAction) || !gatewayConfigured || !renewalPlanId || !renewalPaymentMethod || !canSubmitCheckout}
-              >
-                Restart payment session
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="sa-btn"
+                  onClick={(event) => checkoutRenewal(event, { restart: true })}
+                  disabled={Boolean(renewalAction) || checkingInitialStatus || initialResumeAction || !gatewayConfigured || !renewalPlanId || !renewalPaymentMethod || !canSubmitCheckout || (Boolean(renewalReconciliation?.requiresReconciliation) && !renewalReconciliation?.canRestartPayment)}
+                >
+                  Restart payment session
+                </button>
+                {!renewalReconciliation?.requiresReconciliation ? (
+                  <button
+                    type="button"
+                    className="sa-btn"
+                    onClick={() => checkRenewalPaymentStatus({ id: pendingPurchase.id, purchaseType: pendingPurchase.type })}
+                    disabled={Boolean(renewalAction) || checkingInitialStatus || initialResumeAction}
+                  >
+                    {renewalAction === String(pendingPurchase.id) ? "Checking Payment Status..." : "Check Payment Status"}
+                  </button>
+                ) : null}
+              </>
             ) : null}
           </div>
         </form>
