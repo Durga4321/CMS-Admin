@@ -393,8 +393,7 @@ namespace AuthDemo.Migrations
                     b.HasIndex("BillingId");
 
                     b.HasIndex("ReferenceNumber")
-                        .IsUnique()
-                        .HasDatabaseName("UX_BillingPaymentTransactions_RazorpayReference");
+                        .HasDatabaseName("IX_BillingPaymentTransactions_ReferenceNumber");
 
                     b.ToTable("BillingPaymentTransactions");
                 });
@@ -1524,6 +1523,121 @@ namespace AuthDemo.Migrations
                     b.HasIndex("SubscriptionPurchaseId", "Mode");
 
                     b.ToTable("CmsSubscriptionDisputes");
+                });
+
+            modelBuilder.Entity("AuthDemo.Models.CmsSubscriptionPaymentAttempt", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    MySqlPropertyBuilderExtensions.UseMySqlIdentityColumn(b.Property<long>("Id"));
+
+                    b.Property<int?>("AdminUserId")
+                        .HasColumnType("int");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<int>("AttemptNumber")
+                        .HasColumnType("int");
+
+                    b.Property<int>("CashfreeCredentialId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("CfOrderId")
+                        .HasMaxLength(150)
+                        .HasColumnType("varchar(150)");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(10)
+                        .HasColumnType("varchar(10)")
+                        .HasDefaultValue("INR");
+
+                    b.Property<string>("GatewayMode")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("varchar(20)");
+
+                    b.Property<string>("GatewayOrderId")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("varchar(150)");
+
+                    b.Property<string>("GatewayOrderStatus")
+                        .HasMaxLength(40)
+                        .HasColumnType("varchar(40)");
+
+                    b.Property<string>("GatewayPaymentId")
+                        .HasMaxLength(150)
+                        .HasColumnType("varchar(150)");
+
+                    b.Property<DateTime?>("GatewayVerifiedAtUtc")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<int?>("HospitalId")
+                        .HasColumnType("int");
+
+                    b.Property<bool>("IsGatewayPaymentVerified")
+                        .HasColumnType("tinyint(1)");
+
+                    b.Property<string>("Notes")
+                        .HasMaxLength(500)
+                        .HasColumnType("varchar(500)");
+
+                    b.Property<DateTime?>("PaidAtUtc")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<Guid>("PaymentIdempotencyKey")
+                        .HasColumnType("char(36)");
+
+                    b.Property<string>("PaymentSessionId")
+                        .HasMaxLength(2048)
+                        .HasColumnType("varchar(2048)");
+
+                    b.Property<string>("ReplacedByGatewayOrderId")
+                        .HasMaxLength(150)
+                        .HasColumnType("varchar(150)");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(40)
+                        .HasColumnType("varchar(40)")
+                        .HasDefaultValue("Pending");
+
+                    b.Property<int>("SubscriptionPurchaseId")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("SupersededAtUtc")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<DateTime?>("TerminatedAtUtc")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<DateTime>("UpdatedAtUtc")
+                        .HasColumnType("datetime(6)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("GatewayOrderId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_CmsSubscriptionPaymentAttempts_GatewayOrderId");
+
+                    b.HasIndex("GatewayPaymentId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_CmsSubscriptionPaymentAttempts_GatewayPaymentId");
+
+                    b.HasIndex("SubscriptionPurchaseId", "AttemptNumber")
+                        .HasDatabaseName("IX_CmsSubscriptionPaymentAttempts_PurchaseAttempt");
+
+                    b.ToTable("CmsSubscriptionPaymentAttempts", (string)null);
                 });
 
             modelBuilder.Entity("AuthDemo.Models.CmsSubscriptionRefund", b =>
@@ -6655,6 +6769,18 @@ namespace AuthDemo.Migrations
                         .HasForeignKey("SubscriptionPurchaseId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("AuthDemo.Models.CmsSubscriptionPaymentAttempt", b =>
+                {
+                    b.HasOne("AuthDemo.Models.SubscriptionPurchase", "SubscriptionPurchase")
+                        .WithMany()
+                        .HasForeignKey("SubscriptionPurchaseId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("FK_CmsSubPaymentAttempts_SubscriptionPurchases");
+
+                    b.Navigation("SubscriptionPurchase");
                 });
 
             modelBuilder.Entity("AuthDemo.Models.CmsSubscriptionRefund", b =>

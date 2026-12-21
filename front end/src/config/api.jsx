@@ -658,7 +658,9 @@ export const PAYMENT_API_CONTRACTS = {
     "method": "POST",
     "path": "cms/subscription-payments/create-order/{purchaseId}",
     "auth": "hospital",
-    "query": []
+    "query": [
+      "restart"
+    ]
   },
   "POST cms/subscription-payments/verify": {
     "method": "POST",
@@ -680,7 +682,9 @@ export const PAYMENT_API_CONTRACTS = {
     "method": "POST",
     "path": "cms/subscription-payments/{purchaseId}/resume",
     "auth": "admin",
-    "query": []
+    "query": [
+      "restart"
+    ]
   },
   "POST cms/subscription-payments/refunds/{purchaseId}": {
     "method": "POST",

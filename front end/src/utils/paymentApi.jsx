@@ -173,8 +173,9 @@ export const createPaymentApiClient = ({ url, getToken, fetchImpl = (input, init
     headers['Content-Type'] = 'application/json';
     requestBody = JSON.stringify(body);
   }
+  const queryString = search.toString();
   // Never retry writes: a timeout may follow a successful gateway operation.
-  const response = await fetchImpl(`${url(path)}${search.size ? `?${search}` : ''}`, {
+  const response = await fetchImpl(`${url(path)}${queryString ? `?${queryString}` : ''}`, {
     method: contract.method, headers, body: requestBody, signal, cache: 'no-store',
   });
   if (contract.responseType === 'blob') {
@@ -219,38 +220,108 @@ export const loadCashfree = () => {
   }).catch(error => { scriptPromise = undefined; throw error; });
   return scriptPromise;
 };
+const readLocalOrderId = (value, checkout) => {
+  const raw =
+    value?.localOrderId ??
+    value?.LocalOrderId ??
+    value?.order?.localOrderId ??
+    value?.order?.LocalOrderId ??
+    checkout?.localOrderId ??
+    checkout?.LocalOrderId ??
+    null;
+  if (typeof raw !== 'string') return raw ?? undefined;
+  const trimmed = raw.trim();
+  return trimmed || undefined;
+};
 export const readCheckoutOrder = response => {
-  let value = response;
-  for (let i = 0; i < 5 && (value?.data || value?.result); i++) value = value.data ?? value.result;
+  const value = unwrapPaymentData(response);
   const checkout = value?.checkoutOptions ?? value?.checkout ?? value;
   const paymentSessionId = checkout?.paymentSessionId ?? checkout?.payment_session_id ?? value?.paymentSessionId ?? value?.payment_session_id;
   const mode = String(checkout?.mode ?? value?.mode ?? '').toLowerCase();
   if (!paymentSessionId || typeof paymentSessionId !== 'string') throw new Error('The payment response is missing its Cashfree payment session ID.');
   if (!['test', 'live', 'sandbox', 'production'].includes(mode)) throw new Error('The payment response must specify its Cashfree mode.');
-  return { localOrderId: value?.localOrderId ?? checkout?.localOrderId, options: { paymentSessionId, mode: ['live', 'production'].includes(mode) ? 'production' : 'sandbox' } };
+  return { localOrderId: readLocalOrderId(value, checkout), options: { paymentSessionId, mode: ['live', 'production'].includes(mode) ? 'production' : 'sandbox' } };
+};
+const readCheckoutOrderMetadata = response => {
+  const value = unwrapPaymentData(response);
+  const checkout = value?.checkoutOptions ?? value?.checkout ?? value;
+  return {
+    orderId: value?.orderId ?? value?.gatewayOrderId ?? checkout?.orderId ?? checkout?.gatewayOrderId ?? null,
+    localOrderId: readLocalOrderId(value, checkout) ?? null,
+    purchaseId: value?.purchaseId ?? checkout?.purchaseId ?? null,
+  };
 };
 export const runVerifiedCheckout = async ({ response, verify, load = loadCashfree }) => {
   const { options } = readCheckoutOrder(response);
-  if (
-    options.mode === 'production' &&
-    typeof window !== 'undefined' &&
-    /^www\.pulseleef\.com$/i.test(window.location?.hostname || '')
-  ) {
-    const targetUrl = `https://pulseleef.com${window.location?.pathname || ''}${window.location?.search || ''}${window.location?.hash || ''}`;
+  const metadata = readCheckoutOrderMetadata(response);
+  const hasWindow = typeof window !== 'undefined';
+  const currentLocation = hasWindow ? window.location : undefined;
+  const browserOrigin = String(currentLocation?.origin || '');
+  const browserHostname = String(currentLocation?.hostname || '');
+  const browserProtocol = String(currentLocation?.protocol || '');
+
+  if (typeof console !== 'undefined' && typeof console.info === 'function') {
+    console.info('[CashfreeCheckout] Initializing checkout', {
+      origin: browserOrigin || '(unavailable)',
+      hostname: browserHostname || '(unavailable)',
+      protocol: browserProtocol || '(unavailable)',
+      mode: options.mode,
+      orderId: metadata.orderId,
+      localOrderId: metadata.localOrderId,
+      purchaseId: metadata.purchaseId,
+      hasPaymentSessionId: Boolean(options.paymentSessionId),
+    });
+  }
+
+  const isWwwPulseleef = /^www\.pulseleef\.com$/i.test(browserHostname);
+  const isInsecurePulseleef = /^pulseleef\.com$/i.test(browserHostname) &&
+    (browserProtocol === 'http:' || /^http:\/\//i.test(browserOrigin));
+  if (options.mode === 'production' && hasWindow && (isWwwPulseleef || isInsecurePulseleef)) {
+    const targetUrl = `https://pulseleef.com${currentLocation?.pathname || ''}${currentLocation?.search || ''}${currentLocation?.hash || ''}`;
     try {
-      if (typeof window.location?.replace === 'function') {
-        window.location.replace(targetUrl);
-      } else if (window.location) {
-        window.location.href = targetUrl;
+      if (typeof currentLocation?.replace === 'function') {
+        currentLocation.replace(targetUrl);
+      } else if (currentLocation) {
+        currentLocation.href = targetUrl;
       }
     } catch {
       // Fall through to explicit error when navigation is restricted in non-browser runtimes.
     }
     throw new Error('Cashfree live checkout must open from https://pulseleef.com. Redirecting to the verified domain.');
   }
+
+  if (
+    options.mode === 'production' &&
+    browserOrigin &&
+    browserOrigin !== 'https://pulseleef.com' &&
+    typeof console !== 'undefined' &&
+    typeof console.warn === 'function'
+  ) {
+    console.warn('[CashfreeCheckout] Production checkout origin differs from https://pulseleef.com', {
+      expectedOrigin: 'https://pulseleef.com',
+      actualOrigin: browserOrigin,
+      orderId: metadata.orderId,
+      localOrderId: metadata.localOrderId,
+    });
+  }
+
   const Cashfree = await load();
   const result = await Cashfree({ mode: options.mode }).checkout({ paymentSessionId: options.paymentSessionId, redirectTarget: '_modal' });
-  if (result?.error) throw new Error(result.error.message || 'Checkout was not completed. Check payment status before retrying.');
+  if (result?.error) {
+    if (typeof console !== 'undefined' && typeof console.error === 'function') {
+      console.error('[CashfreeCheckout] Checkout failed', {
+        origin: browserOrigin || '(unavailable)',
+        mode: options.mode,
+        orderId: metadata.orderId,
+        localOrderId: metadata.localOrderId,
+        purchaseId: metadata.purchaseId,
+        code: result.error.code ?? null,
+        type: result.error.type ?? null,
+        message: result.error.message ?? null,
+      });
+    }
+    throw new Error(result.error.message || 'Checkout was not completed. Check payment status before retrying.');
+  }
   // The backend checks Cashfree and allocates the payment; SDK completion is not proof of payment.
   return verify({});
 };
@@ -305,8 +376,16 @@ export const verifyHospitalPayment = (body) => {
   });
 };
 export const reconcileHospitalRefund = (refundId) => paymentApi('POST hospital-payments/refunds/{refundId}/reconcile', { params: { refundId } });
-export const createCmsPaymentOrder = (purchaseId) => paymentApi('POST cms/subscription-payments/create-order/{purchaseId}', { params: { purchaseId } });
-export const resumeCmsSubscriptionPayment = (purchaseId) => paymentApi('POST cms/subscription-payments/{purchaseId}/resume', { params: { purchaseId } });
+export const createCmsPaymentOrder = (purchaseId, options = {}) =>
+  paymentApi('POST cms/subscription-payments/create-order/{purchaseId}', {
+    params: { purchaseId },
+    ...(options?.restart === true ? { query: { restart: 'true' } } : {}),
+  });
+export const resumeCmsSubscriptionPayment = (purchaseId, options = {}) =>
+  paymentApi('POST cms/subscription-payments/{purchaseId}/resume', {
+    params: { purchaseId },
+    ...(options?.restart === true ? { query: { restart: 'true' } } : {}),
+  });
 export const verifyCmsPayment = (body) => paymentApi('POST cms/subscription-payments/verify', { body });
 export const fetchCmsPaymentStatus = (purchaseId) => paymentApi('GET cms/subscription-payments/{purchaseId}/status', { params: { purchaseId } });
 export const reconcileCmsRefund = (refundId) => paymentApi('POST cms/subscription-payments/refunds/{refundId}/reconcile', { params: { refundId } });

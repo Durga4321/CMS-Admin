@@ -96,19 +96,25 @@ public sealed class CmsCashfreePaymentReconciliationService
                 "Subscription purchase not found.");
         }
 
-        // =================================================
-        // PAYMENTS - VALIDATE CASHFREE ORDER
-        // =================================================
+        // Locate the pinned credential for this payment across current purchase and attempt history.
+        var matchingAttempt = await _db.CmsSubscriptionPaymentAttempts
+            .AsNoTracking()
+            .FirstOrDefaultAsync(x =>
+                x.SubscriptionPurchaseId == purchaseId &&
+                x.GatewayPaymentId == paymentId,
+                cancellationToken);
 
-        if (string.IsNullOrWhiteSpace(
-                purchase.GatewayOrderId))
+        var orderId = matchingAttempt?.GatewayOrderId ?? purchase.GatewayOrderId;
+        var mode = matchingAttempt?.GatewayMode ?? purchase.GatewayMode;
+        var credentialId = matchingAttempt?.CashfreeCredentialId ?? purchase.CashfreeCredentialId ?? 0;
+        var expectedCfOrderId = matchingAttempt?.CfOrderId ?? purchase.CfOrderId;
+
+        if (string.IsNullOrWhiteSpace(orderId))
         {
             return new(
                 false,
                 "Cashfree gateway order is missing.");
         }
-
-        var orderId = purchase.GatewayOrderId;
 
         if (orderId != orderId.Trim() ||
             orderId.Length > 150)
@@ -118,12 +124,6 @@ public sealed class CmsCashfreePaymentReconciliationService
                 "Stored Cashfree order ID is invalid.");
         }
 
-        // =================================================
-        // PAYMENTS - VALIDATE ORIGINAL GATEWAY MODE
-        // =================================================
-
-        var mode = purchase.GatewayMode;
-
         if (!PaymentModePolicy.IsValidMode(mode))
         {
             return new(
@@ -131,21 +131,7 @@ public sealed class CmsCashfreePaymentReconciliationService
                 "Original Cashfree gateway mode is missing.");
         }
 
-        // =================================================
-        // PAYMENTS - VALIDATE ORIGINAL MERCHANT CREDENTIAL
-        //
-        // Always use the credential version associated
-        // with the original subscription purchase.
-        //
-        // Never substitute the currently active merchant
-        // credential after credential rotation.
-        //
-        // Historical purchases without Cashfree credentials
-        // must not be submitted to Cashfree verification.
-        // =================================================
-
-        if (!purchase.CashfreeCredentialId.HasValue ||
-            purchase.CashfreeCredentialId.Value <= 0 || purchase.RazorpayCredentialId.HasValue)
+        if (credentialId <= 0 || purchase.RazorpayCredentialId.HasValue)
         {
             return new(
                 false,
@@ -153,9 +139,6 @@ public sealed class CmsCashfreePaymentReconciliationService
                 "is missing. Historical payments require " +
                 "separate reconciliation.");
         }
-
-        var credentialId =
-            purchase.CashfreeCredentialId.Value;
 
         // =================================================
         // PAYMENTS - VALIDATE EXPECTED AMOUNT
@@ -278,8 +261,8 @@ public sealed class CmsCashfreePaymentReconciliationService
             _ => null
         };
         if (string.IsNullOrWhiteSpace(cfOrderId) || cfOrderId.Length > 150 ||
-            (!string.IsNullOrWhiteSpace(purchase.CfOrderId) &&
-             purchase.CfOrderId != cfOrderId))
+            (!string.IsNullOrWhiteSpace(expectedCfOrderId) &&
+             expectedCfOrderId != cfOrderId))
             return new(false, "Cashfree provider order identity mismatch.");
 
         // =================================================
@@ -306,7 +289,29 @@ public sealed class CmsCashfreePaymentReconciliationService
                 "Subscription purchase is no longer available.");
         }
 
-        if (currentPurchase.GatewayOrderId != orderId ||
+        if (matchingAttempt != null)
+        {
+            var currentAttempt = await _db.CmsSubscriptionPaymentAttempts
+                .AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == matchingAttempt.Id, cancellationToken);
+            if (currentAttempt == null ||
+                currentAttempt.GatewayOrderId != orderId ||
+                currentAttempt.GatewayMode != mode ||
+                currentAttempt.Amount != expectedAmount ||
+                currentAttempt.CashfreeCredentialId != credentialId ||
+                currentAttempt.CfOrderId != matchingAttempt.CfOrderId ||
+                currentPurchase.RazorpayCredentialId.HasValue ||
+                currentPurchase.HospitalId != purchase.HospitalId ||
+                currentPurchase.AdminUserId != purchase.AdminUserId ||
+                currentPurchase.PurchaseType != purchase.PurchaseType ||
+                currentPurchase.SubscriptionPlanId != purchase.SubscriptionPlanId)
+            {
+                return new(
+                    false,
+                    "Subscription purchase or payment attempt changed during Cashfree verification. Please retry.");
+            }
+        }
+        else if (currentPurchase.GatewayOrderId != orderId ||
             currentPurchase.GatewayMode != mode ||
             currentPurchase.Amount != expectedAmount ||
             currentPurchase.CashfreeCredentialId != credentialId ||

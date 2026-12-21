@@ -263,15 +263,23 @@ public sealed class CmsCashfreeReconciliationService
         }
 
         // =================================================
-        // PAYMENTS - FIND MATCHING SUBSCRIPTION PURCHASE
+        // PAYMENTS - FIND MATCHING SUBSCRIPTION PURCHASE OR HISTORICAL ATTEMPT
         // =================================================
+
+        var attempt = await _db.CmsSubscriptionPaymentAttempts
+            .AsNoTracking()
+            .SingleOrDefaultAsync(x =>
+                x.GatewayOrderId == orderId &&
+                x.GatewayMode == webhook.Mode);
 
         var purchase = await _db.SubscriptionPurchases
             .AsNoTracking()
             .SingleOrDefaultAsync(x =>
-                x.GatewayOrderId == orderId &&
-                x.GatewayMode == webhook.Mode &&
-                x.CashfreeCredentialId.HasValue);
+                (attempt != null && x.Id == attempt.SubscriptionPurchaseId) ||
+                (attempt == null &&
+                 x.GatewayOrderId == orderId &&
+                 x.GatewayMode == webhook.Mode &&
+                 x.CashfreeCredentialId.HasValue));
 
         if (purchase == null)
             return "PurchaseNotFound";
@@ -285,30 +293,40 @@ public sealed class CmsCashfreeReconciliationService
         // Cashfree reports payment amounts in currency
         // units, such as rupees, rather than paise.
 
-        if (purchase.Amount != paymentAmount.Value)
+        if (purchase.Amount != paymentAmount.Value ||
+            (attempt != null && attempt.Amount != paymentAmount.Value))
             return "PaymentAmountMismatch";
 
         // =================================================
         // PAYMENTS - VALIDATE CASHFREE MERCHANT CREDENTIAL
+        //
+        // Always verify using the credential version pinned to the
+        // specific order attempt (important when older orders are
+        // reconciled after credential rotation or order restart).
         // =================================================
 
-        // Always use the original credential version
-        // associated with the subscription purchase.
-        //
-        // Do not use the currently active credential
-        // because merchant credentials may have rotated.
+        var isHistoricalOrder = attempt != null &&
+            !string.Equals(purchase.GatewayOrderId, orderId, StringComparison.Ordinal);
 
-        if (!purchase.CashfreeCredentialId.HasValue ||
-            purchase.CashfreeCredentialId.Value <= 0)
-        {
+        var credentialId = attempt != null
+            ? attempt.CashfreeCredentialId
+            : purchase.CashfreeCredentialId ?? 0;
+
+        if (credentialId <= 0 || purchase.RazorpayCredentialId.HasValue)
             return "CashfreeCredentialMissing";
-        }
 
-        var credentialId =
-            purchase.CashfreeCredentialId.Value;
-        if (!purchase.HasPinnedCashfreeOrder)
+        if (attempt == null && !purchase.HasPinnedCashfreeOrder)
             return "InvalidPinnedCashfreeOrder";
-        if (!string.IsNullOrWhiteSpace(purchase.GatewayPaymentId) && purchase.GatewayPaymentId != paymentId)
+
+        if (attempt != null &&
+            (!PaymentModePolicy.IsValidMode(attempt.GatewayMode) || attempt.GatewayMode != webhook.Mode))
+            return "GatewayModeMismatch";
+
+        var expectedCfOrderId = attempt != null ? attempt.CfOrderId : purchase.CfOrderId;
+
+        if (!isHistoricalOrder &&
+            !string.IsNullOrWhiteSpace(purchase.GatewayPaymentId) &&
+            purchase.GatewayPaymentId != paymentId)
             return "DifferentPaymentAlreadyRecorded";
 
         // =================================================
@@ -322,7 +340,7 @@ public sealed class CmsCashfreeReconciliationService
         // - Cashfree payment ID
         // - Successful payment status
         // - Expected payment amount
-        // - Merchant credential
+        // - Pinned Merchant credential for THAT order
         // - Test/Live environment
         // =================================================
 
@@ -337,7 +355,7 @@ public sealed class CmsCashfreeReconciliationService
             ReadJsonString(remoteOrder, "order_status") != "PAID" ||
             ReadJsonString(remoteOrder, "order_currency") != "INR" ||
             ReadJsonDecimal(remoteOrder, "order_amount") != purchase.Amount ||
-            (purchase.CfOrderId != null && purchase.CfOrderId != cfOrderId))
+            (expectedCfOrderId != null && expectedCfOrderId != cfOrderId))
             return "ProviderOrderIdentityMismatch";
 
         // =================================================
@@ -407,11 +425,22 @@ public sealed class CmsCashfreeReconciliationService
             return "WebhookChanged";
         }
 
+        var lockedAttempts = await _db.CmsSubscriptionPaymentAttempts
+            .FromSqlInterpolated(
+                $@"SELECT *
+                   FROM CmsSubscriptionPaymentAttempts
+                   WHERE SubscriptionPurchaseId = {lockedPurchase.Id}
+                   FOR UPDATE")
+            .ToListAsync();
+
+        var lockedAttempt = lockedAttempts.SingleOrDefault(x =>
+            string.Equals(x.GatewayOrderId, orderId, StringComparison.Ordinal));
+
         // =================================================
         // PAYMENTS - REVALIDATE PURCHASE IDENTITY
         //
-        // Ensure the purchase has not changed after
-        // independent Cashfree payment verification.
+        // Ensure the purchase (or historical attempt) has not
+        // changed after independent Cashfree payment verification.
         // =================================================
 
         await _db.Entry(lockedPurchase).ReloadAsync();
@@ -422,21 +451,40 @@ public sealed class CmsCashfreeReconciliationService
             lockedEvent.EventType != webhook.EventType || lockedEvent.PayloadJson != webhook.PayloadJson)
             return "WebhookChanged";
         if (!IsFinancialEnvironmentAllowed(webhook.Mode) ||
-            !lockedPurchase.HasPinnedCashfreeOrder ||
-            lockedPurchase.PaymentIdempotencyKey != purchase.PaymentIdempotencyKey ||
             lockedPurchase.AdminUserId != purchase.AdminUserId ||
             lockedPurchase.HospitalId != purchase.HospitalId ||
             lockedPurchase.PurchaseType != purchase.PurchaseType ||
             lockedPurchase.SubscriptionPlanId != purchase.SubscriptionPlanId ||
-            lockedPurchase.GatewayOrderId != orderId ||
             lockedPurchase.GatewayMode != webhook.Mode ||
             lockedPurchase.Amount != purchase.Amount ||
-            lockedPurchase.CashfreeCredentialId !=
-                purchase.CashfreeCredentialId ||
-            (lockedPurchase.CfOrderId != null && lockedPurchase.CfOrderId != cfOrderId))
+            lockedPurchase.RazorpayCredentialId.HasValue)
         {
             await tx.RollbackAsync();
 
+            return "PurchaseChanged";
+        }
+
+        if (attempt != null)
+        {
+            if (lockedAttempt == null ||
+                lockedAttempt.GatewayOrderId != orderId ||
+                lockedAttempt.GatewayMode != webhook.Mode ||
+                lockedAttempt.CashfreeCredentialId != credentialId ||
+                lockedAttempt.PaymentIdempotencyKey != attempt.PaymentIdempotencyKey ||
+                lockedAttempt.Amount != attempt.Amount ||
+                (lockedAttempt.CfOrderId != null && lockedAttempt.CfOrderId != cfOrderId))
+            {
+                await tx.RollbackAsync();
+                return "PurchaseChanged";
+            }
+        }
+        else if (!lockedPurchase.HasPinnedCashfreeOrder ||
+                 lockedPurchase.PaymentIdempotencyKey != purchase.PaymentIdempotencyKey ||
+                 lockedPurchase.GatewayOrderId != orderId ||
+                 lockedPurchase.CashfreeCredentialId != purchase.CashfreeCredentialId ||
+                 (lockedPurchase.CfOrderId != null && lockedPurchase.CfOrderId != cfOrderId))
+        {
+            await tx.RollbackAsync();
             return "PurchaseChanged";
         }
 
@@ -476,9 +524,6 @@ public sealed class CmsCashfreeReconciliationService
         //
         // A Cashfree payment must never be allocated
         // to multiple subscription purchases.
-        //
-        // Serializable isolation protects this lookup.
-        // A database unique index is also required.
         // =================================================
 
         var paymentAssignedElsewhere =
@@ -486,6 +531,11 @@ public sealed class CmsCashfreeReconciliationService
                 .AsNoTracking()
                 .AnyAsync(x =>
                     x.Id != lockedPurchase.Id &&
+                    x.GatewayPaymentId == paymentId) ||
+            await _db.CmsSubscriptionPaymentAttempts
+                .AsNoTracking()
+                .AnyAsync(x =>
+                    x.SubscriptionPurchaseId != lockedPurchase.Id &&
                     x.GatewayPaymentId == paymentId);
 
         if (paymentAssignedElsewhere)
@@ -497,29 +547,46 @@ public sealed class CmsCashfreeReconciliationService
         }
 
         // =================================================
-        // PAYMENTS - PREVENT PAYMENT REPLACEMENT
+        // PAYMENTS - PREVENT PAYMENT REPLACEMENT / DOUBLE CHARGE
         // =================================================
 
-        if (!string.IsNullOrWhiteSpace(
-                lockedPurchase.GatewayPaymentId) &&
-            lockedPurchase.GatewayPaymentId != paymentId)
+        if ((!string.IsNullOrWhiteSpace(lockedPurchase.GatewayPaymentId) &&
+             lockedPurchase.GatewayPaymentId != paymentId) ||
+            (lockedPurchase.ActivatedAt.HasValue &&
+             (!lockedPurchase.IsGatewayPaymentVerified || lockedPurchase.GatewayPaymentId != paymentId)))
         {
-            await tx.RollbackAsync();
+            if (lockedAttempt != null &&
+                (!string.Equals(lockedPurchase.GatewayOrderId, orderId, StringComparison.Ordinal) ||
+                 lockedPurchase.GatewayPaymentId != paymentId))
+            {
+                var dupNow = DateTime.UtcNow;
+                if (string.IsNullOrWhiteSpace(lockedAttempt.GatewayPaymentId))
+                {
+                    lockedAttempt.CfOrderId ??= cfOrderId;
+                    lockedAttempt.GatewayOrderStatus = "PAID";
+                    lockedAttempt.GatewayPaymentId = paymentId;
+                    lockedAttempt.IsGatewayPaymentVerified = true;
+                    lockedAttempt.GatewayVerifiedAtUtc ??= dupNow;
+                    lockedAttempt.PaidAtUtc ??= dupNow;
+                    lockedAttempt.Status = "DuplicateReviewRequired";
+                    lockedAttempt.Notes = $"Late payment {paymentId} captured on order {orderId}; purchase already settled with {lockedPurchase.GatewayPaymentId ?? lockedPurchase.GatewayOrderId}.";
+                    lockedAttempt.UpdatedAtUtc = dupNow;
+                }
 
+                lockedEvent.SubscriptionPurchaseId = lockedPurchase.Id;
+                lockedEvent.GatewayOrderId = orderId;
+                lockedEvent.GatewayPaymentId = paymentId;
+                lockedEvent.ProcessingStatus = "ReviewRequired";
+                lockedEvent.LastError = "Duplicate payment received on superseded order; manual refund review required.";
+                if (lockedEvent.AttemptCount < int.MaxValue) lockedEvent.AttemptCount++;
+
+                await _db.SaveChangesAsync();
+                await tx.CommitAsync();
+                return "DuplicatePaymentRequiresReview";
+            }
+
+            await tx.RollbackAsync();
             return "DifferentPaymentAlreadyRecorded";
-        }
-
-        // =================================================
-        // PAYMENTS - PROTECT ACTIVATED SUBSCRIPTIONS
-        // =================================================
-
-        if (lockedPurchase.ActivatedAt.HasValue &&
-            (!lockedPurchase.IsGatewayPaymentVerified ||
-             lockedPurchase.GatewayPaymentId != paymentId))
-        {
-            await tx.RollbackAsync();
-
-            return "ActivatedPurchaseConflict";
         }
 
         // Do not allow a delayed successful-payment
@@ -567,6 +634,41 @@ public sealed class CmsCashfreeReconciliationService
         if (lockedPurchase.PaymentStatus is not ("Pending" or "Failed" or "Paid"))
             return "PurchaseStatusRequiresReview";
         var now = DateTime.UtcNow;
+
+        if (lockedAttempt != null)
+        {
+            var matchedOlderOrder = !string.Equals(lockedPurchase.GatewayOrderId, orderId, StringComparison.Ordinal);
+            lockedAttempt.CfOrderId = cfOrderId;
+            lockedAttempt.GatewayOrderStatus = "PAID";
+            lockedAttempt.GatewayPaymentId = paymentId;
+            lockedAttempt.IsGatewayPaymentVerified = true;
+            lockedAttempt.GatewayVerifiedAtUtc ??= now;
+            lockedAttempt.PaidAtUtc ??= now;
+            lockedAttempt.Status = "Paid";
+            if (matchedOlderOrder)
+                lockedAttempt.Notes = $"Reconciled late payment webhook for earlier order {orderId}; replacement order {lockedPurchase.GatewayOrderId} superseded.";
+            lockedAttempt.UpdatedAtUtc = now;
+
+            if (matchedOlderOrder)
+            {
+                foreach (var sibling in lockedAttempts.Where(x => x.Id != lockedAttempt.Id && x.Status is "Pending" or "Active"))
+                {
+                    sibling.Status = "Superseded";
+                    sibling.SupersededAtUtc ??= now;
+                    sibling.Notes = $"Superseded after verified late webhook payment on earlier order {orderId}.";
+                    sibling.UpdatedAtUtc = now;
+                }
+
+                // Associate purchase with the actually paid order & credential so refunds/disputes/activation
+                // never attribute the old payment to a newer replacement order.
+                lockedPurchase.GatewayOrderId = lockedAttempt.GatewayOrderId;
+                lockedPurchase.CashfreeCredentialId = lockedAttempt.CashfreeCredentialId;
+                lockedPurchase.PaymentIdempotencyKey = lockedAttempt.PaymentIdempotencyKey;
+                lockedPurchase.PaymentSessionId = lockedAttempt.PaymentSessionId;
+                lockedPurchase.GatewayMode = lockedAttempt.GatewayMode;
+            }
+        }
+
         lockedPurchase.CfOrderId = cfOrderId;
 
         lockedPurchase.GatewayPaymentId =

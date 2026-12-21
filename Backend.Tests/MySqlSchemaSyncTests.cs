@@ -18,6 +18,26 @@ public sealed class MySqlSchemaSyncTests
         private ConnectionState _state = ConnectionState.Closed;
 
         public List<string> ExecutedSql { get; } = new();
+        public List<string> ExistingTables { get; set; } = new()
+        {
+            "Hospitals", "Users", "Billings", "BillingPaymentTransactions",
+            "OtpVerifications", "Medicines", "SubscriptionPlans",
+            "SubscriptionPurchases", "ClinicSubscriptions",
+            "RazorpayMerchantCredentials", "CashfreeMerchantCredentials",
+            "CmsOwnerMerchantSettings", "HospitalMerchantSettings",
+            "CmsPaymentWebhookEvents", "CmsSubscriptionRefunds",
+            "HospitalPaymentOrders", "HospitalPaymentQrs",
+            "HospitalPaymentTransactions", "HospitalPaymentRefunds",
+            "HospitalPaymentLinks", "HospitalPaymentWebhookEvents",
+            "HospitalPaymentDisputes", "CmsSubscriptionDisputes",
+            "HospitalPaymentDisputeActions", "HospitalChargebackAdjustments",
+            "HospitalSettlementRecords", "HospitalGatewaySettlements",
+            "CmsGatewaySettlements", "PatientAppointmentPayments",
+            "CmsSubscriptionPaymentAttempts"
+        };
+        public List<string> MismatchedTableCollations { get; } = new();
+        public List<(string Table, string Column, string ColumnType, string IsNullable, string? ColumnDefault, string DataType)> MismatchedColumns { get; } = new();
+        public HashSet<string> RecordedMigrations { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         [AllowNull]
         public override string ConnectionString { get; set; } = "";
@@ -71,7 +91,13 @@ public sealed class MySqlSchemaSyncTests
                 if (CommandText.Contains("UX_BillingPaymentTransactions_RazorpayReference", StringComparison.OrdinalIgnoreCase))
                     return 1L;
                 if (CommandText.Contains("COUNT(*) FROM `__EFMigrationsHistory`", StringComparison.OrdinalIgnoreCase))
-                    return 1;
+                {
+                    var idVal = _parameters.OfType<DbParameter>()
+                        .FirstOrDefault(p => string.Equals(p.ParameterName, "@id", StringComparison.Ordinal))?.Value?.ToString();
+                    if (idVal != null && _conn.RecordedMigrations.Contains(idVal))
+                        return 1;
+                    return 0;
+                }
                 return null;
             }
 
@@ -80,25 +106,35 @@ public sealed class MySqlSchemaSyncTests
                 _conn.ExecutedSql.Add(CommandText);
                 var table = new DataTable();
 
+                if (CommandText.Contains("TABLE_COLLATION", StringComparison.OrdinalIgnoreCase))
+                {
+                    table.Columns.Add("TABLE_NAME", typeof(string));
+                    foreach (var tableName in _conn.MismatchedTableCollations)
+                    {
+                        table.Rows.Add(tableName);
+                    }
+                    return table.CreateDataReader();
+                }
+
+                if (CommandText.Contains("COLLATION_NAME", StringComparison.OrdinalIgnoreCase))
+                {
+                    table.Columns.Add("TABLE_NAME", typeof(string));
+                    table.Columns.Add("COLUMN_NAME", typeof(string));
+                    table.Columns.Add("COLUMN_TYPE", typeof(string));
+                    table.Columns.Add("IS_NULLABLE", typeof(string));
+                    table.Columns.Add("COLUMN_DEFAULT", typeof(string));
+                    table.Columns.Add("DATA_TYPE", typeof(string));
+                    foreach (var col in _conn.MismatchedColumns)
+                    {
+                        table.Rows.Add(col.Table, col.Column, col.ColumnType, col.IsNullable, (object?)col.ColumnDefault ?? DBNull.Value, col.DataType);
+                    }
+                    return table.CreateDataReader();
+                }
+
                 if (CommandText.Contains("FROM INFORMATION_SCHEMA.TABLES", StringComparison.OrdinalIgnoreCase))
                 {
                     table.Columns.Add("TABLE_NAME", typeof(string));
-                    foreach (var name in new[]
-                    {
-                        "Hospitals", "Users", "Billings", "BillingPaymentTransactions",
-                        "OtpVerifications", "Medicines", "SubscriptionPlans",
-                        "SubscriptionPurchases", "ClinicSubscriptions",
-                        "RazorpayMerchantCredentials", "CashfreeMerchantCredentials",
-                        "CmsOwnerMerchantSettings", "HospitalMerchantSettings",
-                        "CmsPaymentWebhookEvents", "CmsSubscriptionRefunds",
-                        "HospitalPaymentOrders", "HospitalPaymentQrs",
-                        "HospitalPaymentTransactions", "HospitalPaymentRefunds",
-                        "HospitalPaymentLinks", "HospitalPaymentWebhookEvents",
-                        "HospitalPaymentDisputes", "CmsSubscriptionDisputes",
-                        "HospitalPaymentDisputeActions", "HospitalChargebackAdjustments",
-                        "HospitalSettlementRecords", "HospitalGatewaySettlements",
-                        "CmsGatewaySettlements", "PatientAppointmentPayments"
-                    })
+                    foreach (var name in _conn.ExistingTables)
                     {
                         table.Rows.Add(name);
                     }
@@ -198,5 +234,69 @@ public sealed class MySqlSchemaSyncTests
         Assert.Contains(conn.ExecutedSql, sql => sql.Contains("ALTER TABLE `Users` ALTER COLUMN `EmailVerified` SET DEFAULT 1", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(conn.ExecutedSql, sql => sql.Contains("DROP INDEX `UX_BillingPaymentTransactions_RazorpayReference`", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(conn.ExecutedSql, sql => sql.Contains("CREATE INDEX `IX_BillingPaymentTransactions_ReferenceNumber`", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task EnsureCashfreeSchemaAsync_DoesNotRunDatabaseWideCollationAlteration_AndTracksMigrationsOnce()
+    {
+        using var conn = new FakeMySqlSchemaConnection();
+        conn.ExistingTables.Remove("CmsSubscriptionPaymentAttempts");
+
+        await MySqlSchemaSync.EnsureCashfreeSchemaAsync(conn, NullLogger.Instance);
+
+        // Must NOT scan/alter unrelated database tables dynamically inside EnsureCashfreeSchemaAsync.
+        Assert.DoesNotContain(conn.ExecutedSql, sql => sql.Contains("TABLE_COLLATION", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(conn.ExecutedSql, sql => sql.Contains("COLLATION_NAME", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(conn.ExecutedSql, sql => sql.Contains("MODIFY COLUMN", StringComparison.OrdinalIgnoreCase));
+
+        // Backfills existing Cashfree SubscriptionPurchases cleanly via INSERT IGNORE.
+        Assert.Contains(conn.ExecutedSql, sql =>
+            sql.Contains("INSERT IGNORE INTO `CmsSubscriptionPaymentAttempts`", StringComparison.Ordinal));
+
+        // Records both AddCashfreePaymentEntities and AddCmsSubscriptionPaymentAttempts so EF MigrateAsync
+        // does not recreate CmsSubscriptionPaymentAttempts, while leaving FixVerifiedPaymentColumnCollations pending for EF.
+        Assert.Equal(2, conn.ExecutedSql.Count(sql => sql.StartsWith("INSERT INTO `__EFMigrationsHistory`", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task EnsureCashfreeSchemaAsync_CreatesNewPaymentTablesAndColumnsWithUtf8mb4UnicodeCi_AndValidConstraintLengths()
+    {
+        using var conn = new FakeMySqlSchemaConnection();
+        conn.ExistingTables.Remove("HospitalPaymentLinks");
+        conn.ExistingTables.Remove("HospitalPaymentTransactions");
+        conn.ExistingTables.Remove("CmsSubscriptionPaymentAttempts");
+
+        await MySqlSchemaSync.EnsureCashfreeSchemaAsync(conn, NullLogger.Instance);
+
+        var linksCreate = Assert.Single(conn.ExecutedSql, sql => sql.StartsWith("CREATE TABLE IF NOT EXISTS `HospitalPaymentLinks`", StringComparison.Ordinal));
+        Assert.Contains("COLLATE=utf8mb4_unicode_ci", linksCreate, StringComparison.Ordinal);
+
+        var txCreate = Assert.Single(conn.ExecutedSql, sql => sql.StartsWith("CREATE TABLE IF NOT EXISTS `HospitalPaymentTransactions`", StringComparison.Ordinal));
+        Assert.Contains("`GatewayPaymentId` varchar(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL", txCreate, StringComparison.Ordinal);
+
+        var attemptsCreate = Assert.Single(conn.ExecutedSql, sql => sql.StartsWith("CREATE TABLE IF NOT EXISTS `CmsSubscriptionPaymentAttempts`", StringComparison.Ordinal));
+        Assert.Contains("COLLATE=utf8mb4_unicode_ci", attemptsCreate, StringComparison.Ordinal);
+        Assert.Contains("`PaymentIdempotencyKey` char(36) COLLATE ascii_general_ci NOT NULL", attemptsCreate, StringComparison.Ordinal);
+        Assert.Contains("CONSTRAINT `FK_CmsSubPaymentAttempts_SubscriptionPurchases`", attemptsCreate, StringComparison.Ordinal);
+        Assert.DoesNotContain("FK_CmsSubscriptionPaymentAttempts_SubscriptionPurchases_SubscriptionPurchaseId", attemptsCreate, StringComparison.Ordinal);
+
+        // Verify all constraints and index names inside new DDL stay within MySQL's 64-character identifier limit.
+        foreach (Match m in Regex.Matches(attemptsCreate, @"(?:CONSTRAINT|INDEX)\s+`([^`]+)`"))
+        {
+            Assert.True(m.Groups[1].Value.Length <= 64, $"Identifier exceeds 64 chars: {m.Groups[1].Value}");
+        }
+
+        Assert.Contains(conn.ExecutedSql, sql => sql.Contains("CREATE UNIQUE INDEX `UX_CmsSubscriptionPaymentAttempts_GatewayOrderId`", StringComparison.Ordinal));
+        Assert.Contains(conn.ExecutedSql, sql => sql.Contains("CREATE UNIQUE INDEX `UX_CmsSubscriptionPaymentAttempts_GatewayPaymentId`", StringComparison.Ordinal));
+        Assert.Contains(conn.ExecutedSql, sql => sql.Contains("CREATE INDEX `IX_CmsSubscriptionPaymentAttempts_PurchaseAttempt`", StringComparison.Ordinal));
+
+        var linksAlters = conn.ExecutedSql
+            .Where(sql => sql.StartsWith("ALTER TABLE `HospitalPaymentLinks` ADD COLUMN", StringComparison.Ordinal))
+            .ToList();
+        Assert.NotEmpty(linksAlters);
+        var combinedLinksAlter = string.Join("\n", linksAlters);
+        Assert.Contains("`GatewayPaymentId` varchar(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL", combinedLinksAlter, StringComparison.Ordinal);
+        Assert.Contains("`GatewayOrderId` varchar(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL", combinedLinksAlter, StringComparison.Ordinal);
+        Assert.Contains("`GatewayIdempotencyKey` char(36) COLLATE ascii_general_ci NULL", combinedLinksAlter, StringComparison.Ordinal);
     }
 }

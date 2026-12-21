@@ -170,6 +170,8 @@ public sealed class CmsSubscriptionWebhookProcessor
         if (!string.IsNullOrWhiteSpace(parsedOrderId))
         {
             hasCmsEntityMatch = await _db.SubscriptionPurchases.AsNoTracking()
+                .AnyAsync(x => x.GatewayOrderId == parsedOrderId && x.GatewayMode == mode, ct) ||
+                await _db.CmsSubscriptionPaymentAttempts.AsNoTracking()
                 .AnyAsync(x => x.GatewayOrderId == parsedOrderId && x.GatewayMode == mode, ct);
         }
 
@@ -484,20 +486,23 @@ public sealed class CmsSubscriptionWebhookProcessor
             });
         }
 
-        if (result is "PaymentAmountMismatch" or "InvalidPaymentCurrency")
+        if (result is "PaymentAmountMismatch" or "InvalidPaymentCurrency" or "DuplicatePaymentRequiresReview")
         {
             _logger.LogWarning(
-                "CMS Cashfree webhook rejected due to amount or currency mismatch. EventId={EventId}, Result={Result}",
+                "CMS Cashfree webhook flagged or rejected. EventId={EventId}, Result={Result}",
                 eventId,
                 result);
 
             return new ConflictObjectResult(new
             {
-                received = false,
+                received = result == "DuplicatePaymentRequiresReview",
                 duplicate,
                 eventId,
                 processingStatus = result,
-                message = "Webhook payment amount or currency does not match the subscription purchase."
+                requiresManualReview = result == "DuplicatePaymentRequiresReview",
+                message = result == "DuplicatePaymentRequiresReview"
+                    ? "Duplicate payment received for an already-settled subscription purchase. Manual refund review required."
+                    : "Webhook payment amount or currency does not match the subscription purchase."
             });
         }
 
@@ -1089,19 +1094,38 @@ public sealed class CmsSubscriptionWebhookProcessor
             await using var tx = await _db.Database.BeginTransactionAsync(
                 System.Data.IsolationLevel.Serializable, ct);
 
-            var purchase = await _db.SubscriptionPurchases
+            var attempt = await _db.CmsSubscriptionPaymentAttempts
                 .FirstOrDefaultAsync(x =>
                     x.GatewayOrderId == orderId &&
-                    x.GatewayMode == webhook.Mode &&
-                    x.CashfreeCredentialId > 0 &&
-                    x.RazorpayCredentialId == null, ct);
+                    x.GatewayMode == webhook.Mode, ct);
 
-            if (purchase != null && purchase.CanRequestPaymentResume)
+            var purchase = await _db.SubscriptionPurchases
+                .FirstOrDefaultAsync(x =>
+                    (attempt != null && x.Id == attempt.SubscriptionPurchaseId) ||
+                    (attempt == null &&
+                     x.GatewayOrderId == orderId &&
+                     x.GatewayMode == webhook.Mode &&
+                     x.CashfreeCredentialId > 0 &&
+                     x.RazorpayCredentialId == null), ct);
+
+            if (attempt != null && attempt.Status is "Pending" or "Active")
+            {
+                attempt.Status = "Failed";
+                attempt.GatewayOrderStatus ??= eventType == "PAYMENT_USER_DROPPED_WEBHOOK" ? "USER_DROPPED" : "FAILED";
+                attempt.Notes = failureReason;
+                attempt.UpdatedAtUtc = DateTime.UtcNow;
+            }
+
+            if (purchase != null &&
+                string.Equals(purchase.GatewayOrderId, orderId, StringComparison.Ordinal) &&
+                purchase.CanRequestPaymentResume)
             {
                 purchase.PaymentStatus = "Failed";
                 purchase.PaymentFailureReason = failureReason;
             }
 
+            webhook.SubscriptionPurchaseId ??= purchase?.Id;
+            webhook.GatewayOrderId ??= orderId;
             webhook.ProcessingStatus = "Processed";
             webhook.AttemptCount++;
             webhook.ProcessedAt ??= DateTime.UtcNow;
