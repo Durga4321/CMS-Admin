@@ -293,7 +293,7 @@ export default function AdminSubscription() {
     !isSubscriptionChangePurchase(purchase) && isPendingPurchase(purchase) && purchase.id &&
     (!subscription || !hasSubscriptionHistory || currentStatus !== "active")
   );
-  const resumeInitialPurchase = async () => {
+  const resumeInitialPurchase = async (options = {}) => {
     if (!pendingInitialPurchase?.id || initialResumeAction || actionInFlightRef.current) return;
     if (!gatewayConfigured) {
       setHistoryError("Online payment is currently unavailable. Please contact the platform administrator.");
@@ -304,7 +304,9 @@ export default function AdminSubscription() {
     setInitialPurchaseNotice("");
     setHistoryError("");
     try {
-      const resumed = await resumeSubscriptionPayment(pendingInitialPurchase.id);
+      const resumed = await resumeSubscriptionPayment(pendingInitialPurchase.id, {
+        restart: options?.restart === true,
+      });
       let paymentStatus = readPaymentStatus(resumed);
       let latestLifecycle = resumed;
       try {
@@ -327,8 +329,8 @@ export default function AdminSubscription() {
       setInitialResumeAction(false);
     }
   };
-  const checkoutRenewal = async (event) => {
-    event.preventDefault();
+  const checkoutRenewal = async (event, options = {}) => {
+    event?.preventDefault?.();
     if (renewalAction || actionInFlightRef.current) return;
     if (!gatewayConfigured) {
       setRenewalError("Online payment is currently unavailable. Please contact the platform administrator.");
@@ -368,7 +370,10 @@ export default function AdminSubscription() {
         setRenewalNotice("Checkout created. Review the server-calculated amount, then continue to payment.");
         return;
       }
-      const initiated = await initiateSubscriptionPayment(purchaseId, renewalPaymentMethod, { authenticated: true });
+      const initiated = await initiateSubscriptionPayment(purchaseId, renewalPaymentMethod, {
+        authenticated: true,
+        restart: options?.restart === true,
+      });
       let paymentStatus;
       let statusCheckMessage = "";
       try {
@@ -619,9 +624,14 @@ export default function AdminSubscription() {
         <h3>Complete your subscription purchase</h3>
         <p>Purchase #{pendingInitialPurchase.id} is already pending. Resume payment to continue without creating a duplicate purchase.</p>
         {initialPurchaseNotice && <div className="sa-state" role="status">{initialPurchaseNotice}</div>}
-        <button type="button" className="sa-btn sa-btn-primary" onClick={resumeInitialPurchase} disabled={initialResumeAction || !gatewayConfigured}>
-          {initialResumeAction ? "Resuming payment..." : "Resume payment"}
-        </button>
+        <div className="sa-subscription-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button type="button" className="sa-btn sa-btn-primary" onClick={() => resumeInitialPurchase()} disabled={initialResumeAction || !gatewayConfigured}>
+            {initialResumeAction ? "Resuming payment..." : "Resume payment"}
+          </button>
+          <button type="button" className="sa-btn" onClick={() => resumeInitialPurchase({ restart: true })} disabled={initialResumeAction || !gatewayConfigured}>
+            Restart payment session
+          </button>
+        </div>
       </section> : !historyLoading && !hasPurchaseHistory ? <section aria-label="Purchase your first subscription"><p>Choose a plan for your clinic. Your signed-in Admin account details will be used automatically at checkout.</p><SubscriptionPlans /></section> : !historyLoading && <section className="sa-form-card" aria-label="Existing subscription purchase history">
         <h3>Subscription history found</h3>
         <p>Your account has previous subscription purchases, but no current subscription was returned. Refresh the status before starting another purchase.</p>
@@ -661,10 +671,20 @@ export default function AdminSubscription() {
             </div>
           </div>
           {!gatewayConfigured || !paymentMethods.length ? <p role="status">Online payment is currently unavailable. Please contact the platform administrator.</p> : null}
-          <div className="sa-subscription-actions">
+          <div className="sa-subscription-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button className="sa-btn sa-btn-primary" type="submit" disabled={Boolean(renewalAction) || !gatewayConfigured || !renewalPlanId || !renewalPaymentMethod || !canSubmitCheckout}>
               {renewalAction === "checkout" ? "Processing..." : pendingPurchase ? "Continue payment for this purchase" : "Create checkout"}
             </button>
+            {pendingPurchase ? (
+              <button
+                type="button"
+                className="sa-btn"
+                onClick={(event) => checkoutRenewal(event, { restart: true })}
+                disabled={Boolean(renewalAction) || !gatewayConfigured || !renewalPlanId || !renewalPaymentMethod || !canSubmitCheckout}
+              >
+                Restart payment session
+              </button>
+            ) : null}
           </div>
         </form>
       )}

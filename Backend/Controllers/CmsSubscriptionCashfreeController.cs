@@ -31,7 +31,7 @@ namespace AuthDemo.Controllers;
 public class VerifyCmsCashfreePaymentDto
 {
     public int PurchaseId { get; set; }
-
+    public string? OrderId { get; set; }
 }
 
 [ApiController]
@@ -212,7 +212,7 @@ public class CmsSubscriptionCashfreeController : ControllerBase
     [HttpPost("create-order/{purchaseId:int}")]
     [HttpPost("{purchaseId:int}/resume")]
     [Authorize(Roles = "Admin")]
-    public async Task<IActionResult> CreateOrder(int purchaseId)
+    public async Task<IActionResult> CreateOrder(int purchaseId, [FromQuery] bool restart = false)
     {
         var userId = CurrentUserId();
 
@@ -228,10 +228,9 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         if (admin == null)
             return Unauthorized();
 
-        // Serialize order creation for this purchase in SQL Server.
-        // This prevents two simultaneous requests from creating separate orders.
-        // A durable reservation/outbox is still recommended for recovery after
-        // a gateway timeout or a process crash.
+        // Serialize order creation for this purchase.
+        // Prevents simultaneous requests from creating duplicate payable orders
+        // while preserving original order identity on network uncertainty.
         await using var orderTx = await _db.Database
             .BeginTransactionAsync(IsolationLevel.Serializable);
 
@@ -312,99 +311,291 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             });
         }
 
-        var reused = !string.IsNullOrWhiteSpace(purchase.GatewayOrderId);
-        if (!reused)
+        var originalOrderId = purchase.GatewayOrderId;
+        var reused = !string.IsNullOrWhiteSpace(originalOrderId);
+        try
         {
-            var settings = await _db.CmsOwnerMerchantSettings.AsNoTracking()
-                .SingleOrDefaultAsync(x => x.Id == 1);
-            if (settings == null || settings.Provider != "Cashfree" || !settings.IsEnabled || !settings.IsCredentialVerified ||
-                !PaymentModePolicy.IsValidMode(settings.Mode))
-                return Conflict(new { message = "CMS owner merchant is not ready." });
-            if (!IsFinancialEnvironmentAllowed(settings.Mode))
-                return Conflict(new { message = "Merchant mode does not match the financial database environment." });
-            try { purchase.CashfreeCredentialId = await _gateway.GetActiveCredentialIdAsync(settings.Mode); }
-            catch (Exception) { return Conflict(new { message = "Verified CMS credentials unavailable." }); }
-            purchase.GatewayMode = settings.Mode;
-            purchase.GatewayOrderId = $"cms-{Guid.NewGuid():N}";
-            purchase.PaymentIdempotencyKey = Guid.NewGuid();
-            purchase.PaymentStatus = "Pending";
-            purchase.PaymentAttemptCount++;
-            purchase.LastPaymentAttemptAt = DateTime.UtcNow;
-            await _db.SaveChangesAsync();
+            if (!reused)
+            {
+                var settings = await _db.CmsOwnerMerchantSettings.AsNoTracking()
+                    .SingleOrDefaultAsync(x => x.Id == 1);
+                if (settings == null || settings.Provider != "Cashfree" || !settings.IsEnabled || !settings.IsCredentialVerified ||
+                    !PaymentModePolicy.IsValidMode(settings.Mode))
+                {
+                    await orderTx.RollbackAsync();
+                    return Conflict(new { message = "CMS owner merchant is not ready." });
+                }
+                if (!IsFinancialEnvironmentAllowed(settings.Mode))
+                {
+                    await orderTx.RollbackAsync();
+                    return Conflict(new { message = "Merchant mode does not match the financial database environment." });
+                }
+                try { purchase.CashfreeCredentialId = await _gateway.GetActiveCredentialIdAsync(settings.Mode); }
+                catch (Exception)
+                {
+                    await orderTx.RollbackAsync();
+                    return Conflict(new { message = "Verified CMS credentials unavailable." });
+                }
+
+                var now = DateTime.UtcNow;
+                purchase.GatewayMode = settings.Mode;
+                purchase.GatewayOrderId = $"cms-{Guid.NewGuid():N}";
+                purchase.PaymentIdempotencyKey = Guid.NewGuid();
+                purchase.PaymentStatus = "Pending";
+                purchase.PaymentAttemptCount++;
+                purchase.LastPaymentAttemptAt = now;
+
+                _db.CmsSubscriptionPaymentAttempts.Add(new CmsSubscriptionPaymentAttempt
+                {
+                    SubscriptionPurchaseId = purchase.Id,
+                    HospitalId = purchase.HospitalId,
+                    AdminUserId = purchase.AdminUserId,
+                    AttemptNumber = purchase.PaymentAttemptCount,
+                    GatewayMode = purchase.GatewayMode,
+                    CashfreeCredentialId = purchase.CashfreeCredentialId.Value,
+                    GatewayOrderId = purchase.GatewayOrderId,
+                    PaymentIdempotencyKey = purchase.PaymentIdempotencyKey.Value,
+                    Amount = purchase.Amount,
+                    Currency = "INR",
+                    Status = "Pending",
+                    Notes = "Initial Cashfree subscription order created.",
+                    CreatedAtUtc = now,
+                    UpdatedAtUtc = now
+                });
+
+                await _db.SaveChangesAsync();
+            }
+
+            if (purchase.CashfreeCredentialId is null or <= 0 ||
+                purchase.PaymentIdempotencyKey is null || purchase.PaymentIdempotencyKey == Guid.Empty ||
+                !PaymentModePolicy.IsValidMode(purchase.GatewayMode))
+            {
+                await orderTx.RollbackAsync();
+                return Conflict(new { message = "Original order requires manual reconciliation." });
+            }
+            if (!IsFinancialEnvironmentAllowed(purchase.GatewayMode))
+            {
+                await orderTx.RollbackAsync();
+                return Conflict(new { message = "Original order mode does not match the financial database environment." });
+            }
+
+            await orderTx.CommitAsync();
         }
-        if (purchase.CashfreeCredentialId is null or <= 0 ||
-            purchase.PaymentIdempotencyKey is null || purchase.PaymentIdempotencyKey == Guid.Empty || !PaymentModePolicy.IsValidMode(purchase.GatewayMode))
-            return Conflict(new { message = "Original order requires manual reconciliation." });
-        if (!IsFinancialEnvironmentAllowed(purchase.GatewayMode))
-            return Conflict(new { message = "Original order mode does not match the financial database environment." });
-        await orderTx.CommitAsync();
+        catch (Exception ex) when (IsConcurrencyOrLockConflict(ex))
+        {
+            try { await orderTx.RollbackAsync(); } catch { }
+            _db.ChangeTracker.Clear();
+            return Conflict(new
+            {
+                message = "Concurrent payment session update detected; verify or retry.",
+                purchaseId,
+                requiresReconciliation = true
+            });
+        }
+
         var mode = purchase.GatewayMode!;
         var orderId = purchase.GatewayOrderId!;
         var credentialId = purchase.CashfreeCredentialId.Value;
         var idempotencyKey = purchase.PaymentIdempotencyKey.Value;
-        string cfId, session;
-        try
+        string cfId = "";
+        string session = "";
+        if (reused)
         {
-            if (reused)
+            CmsSubscriptionCashfreeService.OrderInspectionResult inspection;
+            try
             {
-                // Never blindly recreate an order after an uncertain response.
-                var remote = await _gateway.FetchOrderAsync(mode, orderId, credentialId);
-                if (GatewayText(remote, "order_id") != orderId ||
-                    remote.GetProperty("order_amount").GetDecimal() != purchase.Amount ||
-                    remote.GetProperty("order_currency").GetString() != "INR")
-                    return Conflict(new { message = "Order is not payable; verify or reconcile it.", purchaseId, orderId, requiresReconciliation = true });
+                // Always verify original order + all payment transactions with the original pinned credential.
+                inspection = await _gateway.InspectOrderForResumeOrRestartAsync(
+                    mode,
+                    orderId,
+                    purchase.Amount,
+                    credentialId,
+                    restartRequested: restart,
+                    terminationIdempotencyKey: Guid.NewGuid());
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "CMS order requires reconciliation. PurchaseId={PurchaseId}, OrderId={OrderId}", purchaseId, orderId);
+                return StatusCode(502, new { message = "Order outcome uncertain. Verify existing order before retrying.", purchaseId, orderId, requiresReconciliation = true });
+            }
 
-                var remoteStatus = GatewayText(remote, "order_status");
-                if (remoteStatus == "ACTIVE")
+            if (inspection.HasSuccessfulPayment)
+            {
+                if (!string.IsNullOrWhiteSpace(inspection.SuccessfulPaymentId) &&
+                    !string.IsNullOrWhiteSpace(inspection.CfOrderId))
                 {
-                    cfId = GatewayText(remote, "cf_order_id");
-                    session = GatewayText(remote, "payment_session_id");
+                    var reconciled = await VerifyAndRecordCapturedPaymentCoreAsync(
+                        admin,
+                        purchase.Id,
+                        orderId,
+                        inspection.SuccessfulPaymentId,
+                        inspection.CfOrderId,
+                        mode,
+                        credentialId,
+                        purchase.Amount);
+
+                    if (reconciled is OkObjectResult okVerified)
+                    {
+                        return Conflict(new
+                        {
+                            message = "Purchase already paid and verified on the existing Cashfree order. No replacement order was created.",
+                            purchaseId,
+                            orderId,
+                            alreadyPaid = true,
+                            paymentConfirmed = true,
+                            paymentStatus = "Paid",
+                            gatewayPaymentId = inspection.SuccessfulPaymentId,
+                            verification = okVerified.Value
+                        });
+                    }
+
+                    return reconciled;
                 }
-                else if (remoteStatus is "EXPIRED" or "TERMINATED" or "CANCELLED")
+
+                return Conflict(new
                 {
-                    // Confirm zero captured/pending attempts before replacing a terminal unpaid order.
-                    var remotePayments = await _gateway.FetchOrderPaymentsAsync(mode, orderId, credentialId);
-                    var hasNonTerminalAttempt = remotePayments.ValueKind != JsonValueKind.Array ||
-                        remotePayments.EnumerateArray().Any(p =>
-                            GatewayText(p, "payment_status") is not ("FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID"));
-                    if (hasNonTerminalAttempt)
-                        return Conflict(new { message = "Order is not payable; verify or reconcile it.", purchaseId, orderId, requiresReconciliation = true });
+                    message = inspection.ConflictReason ?? "Order already has a successful payment at Cashfree. Reconcile before retrying.",
+                    purchaseId,
+                    orderId,
+                    gatewayOrderStatus = inspection.OrderStatus,
+                    alreadyPaid = true,
+                    requiresReconciliation = true
+                });
+            }
 
-                    var merchant = await _db.CmsOwnerMerchantSettings.AsNoTracking().SingleOrDefaultAsync(x => x.Id == 1);
-                    if (merchant == null || merchant.Provider != "Cashfree" || !merchant.IsEnabled ||
-                        !merchant.IsCredentialVerified || merchant.Mode != mode || !IsFinancialEnvironmentAllowed(mode))
-                        return Conflict(new { message = "CMS owner merchant is not ready for replacement order.", purchaseId });
+            if (inspection.HasPendingOrUncertainPayment || inspection.IsTerminationPending)
+            {
+                return Conflict(new
+                {
+                    message = inspection.ConflictReason ?? "Order cannot be replaced until pending payment or termination is confirmed.",
+                    purchaseId,
+                    orderId,
+                    gatewayOrderStatus = inspection.OrderStatus,
+                    requiresReconciliation = true
+                });
+            }
 
-                    var nextCredentialId = await _gateway.GetActiveCredentialIdAsync(mode);
+            if (inspection.CanReuseActive)
+            {
+                cfId = inspection.CfOrderId!;
+                session = inspection.PaymentSessionId!;
+            }
+            else if (inspection.CanReplaceTerminalUnpaid)
+            {
+                var merchant = await _db.CmsOwnerMerchantSettings.AsNoTracking().SingleOrDefaultAsync(x => x.Id == 1);
+                if (merchant == null || merchant.Provider != "Cashfree" || !merchant.IsEnabled ||
+                    !merchant.IsCredentialVerified || merchant.Mode != mode || !IsFinancialEnvironmentAllowed(mode))
+                    return Conflict(new { message = "CMS owner merchant is not ready for replacement order.", purchaseId });
 
-                    _db.Entry(purchase).State = EntityState.Detached;
-                    await using var rotateTx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+                int nextCredentialId;
+                try { nextCredentialId = await _gateway.GetActiveCredentialIdAsync(mode); }
+                catch (Exception) { return Conflict(new { message = "Verified CMS credentials unavailable." }); }
+
+                _db.Entry(purchase).State = EntityState.Detached;
+                await using var rotateTx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+                try
+                {
                     var rotating = (await _db.SubscriptionPurchases.FromSqlInterpolated(
                         $"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE").ToListAsync()).Single();
                     if (rotating.GatewayOrderId != orderId || rotating.CashfreeCredentialId != credentialId ||
                         rotating.GatewayMode != mode || rotating.Amount != purchase.Amount ||
                         rotating.AdminUserId != admin.Id || rotating.HospitalId != admin.HospitalId ||
                         !rotating.CanRequestPaymentResume || rotating.RazorpayCredentialId.HasValue ||
-                        rotating.PaymentIdempotencyKey != idempotencyKey)
+                        rotating.PaymentIdempotencyKey != idempotencyKey ||
+                        rotating.ActivatedAt.HasValue || rotating.PaymentStatus == "Paid" ||
+                        rotating.IsGatewayPaymentVerified)
+                    {
+                        await rotateTx.RollbackAsync();
+                        _db.ChangeTracker.Clear();
                         return Conflict(new { message = "Purchase changed; verify payment status." });
+                    }
 
                     var hasHistory = await _db.ClinicSubscriptions.AsNoTracking()
                         .AnyAsync(x => x.HospitalId == admin.HospitalId);
                     if (isInitial == hasHistory)
+                    {
+                        await rotateTx.RollbackAsync();
+                        _db.ChangeTracker.Clear();
                         return Conflict(new { message = "Purchase type no longer matches clinic subscription history.", purchaseId });
+                    }
                     var checkNow = DateTime.UtcNow;
                     if (rotating.PurchaseType == "Upgrade" &&
                         !await _db.ClinicSubscriptions.AsNoTracking().AnyAsync(x =>
                             x.Id == rotating.OriginalSubscriptionId && x.HospitalId == admin.HospitalId &&
                             x.Status == "Active" && x.StartDate <= checkNow && x.EndDate > checkNow && x.SupersededAt == null))
+                    {
+                        await rotateTx.RollbackAsync();
+                        _db.ChangeTracker.Clear();
                         return Conflict(new { message = "Original subscription is no longer eligible for upgrade.", purchaseId });
+                    }
                     if (await _db.SubscriptionPurchases.AsNoTracking().AnyAsync(x =>
                         x.Id != rotating.Id && x.HospitalId == admin.HospitalId && x.ActivatedAt == null))
+                    {
+                        await rotateTx.RollbackAsync();
+                        _db.ChangeTracker.Clear();
                         return Conflict(new { message = "Another unresolved subscription purchase exists. Review existing purchases before payment.", purchaseId });
+                    }
 
+                    var priorOrderId = orderId;
                     orderId = $"cms-{Guid.NewGuid():N}";
                     idempotencyKey = Guid.NewGuid();
                     credentialId = nextCredentialId;
+
+                    var oldAttempt = (await _db.CmsSubscriptionPaymentAttempts
+                        .FromSqlInterpolated($"SELECT * FROM CmsSubscriptionPaymentAttempts WHERE GatewayOrderId = {priorOrderId} FOR UPDATE")
+                        .ToListAsync())
+                        .SingleOrDefault();
+                    var rotateNow = DateTime.UtcNow;
+                    var mappedTerminalStatus = inspection.OrderStatus switch
+                    {
+                        "TERMINATED" => "Terminated",
+                        "EXPIRED" => "Expired",
+                        "CANCELLED" => "Cancelled",
+                        _ => "Superseded"
+                    };
+                    if (oldAttempt != null)
+                    {
+                        oldAttempt.CfOrderId ??= inspection.CfOrderId ?? rotating.CfOrderId;
+                        oldAttempt.GatewayOrderStatus = inspection.OrderStatus;
+                        oldAttempt.Status = mappedTerminalStatus;
+                        if (inspection.OrderStatus is "TERMINATED" or "CANCELLED")
+                            oldAttempt.TerminatedAtUtc ??= rotateNow;
+                        oldAttempt.SupersededAtUtc = rotateNow;
+                        oldAttempt.ReplacedByGatewayOrderId = orderId;
+                        oldAttempt.Notes = restart
+                            ? "Terminated and replaced via explicit admin payment restart."
+                            : "Expired/terminated unpaid order replaced on resume.";
+                        oldAttempt.UpdatedAtUtc = rotateNow;
+                    }
+                    else
+                    {
+                        _db.CmsSubscriptionPaymentAttempts.Add(new CmsSubscriptionPaymentAttempt
+                        {
+                            SubscriptionPurchaseId = rotating.Id,
+                            HospitalId = rotating.HospitalId,
+                            AdminUserId = rotating.AdminUserId,
+                            AttemptNumber = Math.Max(1, rotating.PaymentAttemptCount),
+                            GatewayMode = mode,
+                            CashfreeCredentialId = rotating.CashfreeCredentialId!.Value,
+                            GatewayOrderId = priorOrderId,
+                            PaymentIdempotencyKey = rotating.PaymentIdempotencyKey!.Value,
+                            CfOrderId = inspection.CfOrderId ?? rotating.CfOrderId,
+                            PaymentSessionId = rotating.PaymentSessionId,
+                            Amount = rotating.Amount,
+                            Currency = "INR",
+                            Status = mappedTerminalStatus,
+                            GatewayOrderStatus = inspection.OrderStatus,
+                            TerminatedAtUtc = inspection.OrderStatus is "TERMINATED" or "CANCELLED" ? rotateNow : null,
+                            SupersededAtUtc = rotateNow,
+                            ReplacedByGatewayOrderId = orderId,
+                            Notes = restart
+                                ? "Terminated and replaced via explicit admin payment restart."
+                                : "Expired/terminated unpaid order replaced on resume.",
+                            CreatedAtUtc = rotating.LastPaymentAttemptAt ?? rotating.CreatedAt,
+                            UpdatedAtUtc = rotateNow
+                        });
+                    }
+
                     rotating.GatewayOrderId = orderId;
                     rotating.PaymentIdempotencyKey = idempotencyKey;
                     rotating.CashfreeCredentialId = credentialId;
@@ -413,24 +604,72 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                     rotating.PaymentStatus = "Pending";
                     rotating.PaymentFailureReason = null;
                     rotating.PaymentAttemptCount++;
-                    rotating.LastPaymentAttemptAt = DateTime.UtcNow;
+                    rotating.LastPaymentAttemptAt = rotateNow;
+
+                    _db.CmsSubscriptionPaymentAttempts.Add(new CmsSubscriptionPaymentAttempt
+                    {
+                        SubscriptionPurchaseId = rotating.Id,
+                        HospitalId = rotating.HospitalId,
+                        AdminUserId = rotating.AdminUserId,
+                        AttemptNumber = rotating.PaymentAttemptCount,
+                        GatewayMode = mode,
+                        CashfreeCredentialId = credentialId,
+                        GatewayOrderId = orderId,
+                        PaymentIdempotencyKey = idempotencyKey,
+                        Amount = rotating.Amount,
+                        Currency = "INR",
+                        Status = "Pending",
+                        Notes = restart ? "Replacement order created on explicit restart." : "Replacement order created on resume.",
+                        CreatedAtUtc = rotateNow,
+                        UpdatedAtUtc = rotateNow
+                    });
+
                     await _db.SaveChangesAsync();
                     await rotateTx.CommitAsync();
                     _db.Entry(rotating).State = EntityState.Detached;
+                }
+                catch (Exception ex) when (IsConcurrencyOrLockConflict(ex))
+                {
+                    try { await rotateTx.RollbackAsync(); } catch { }
+                    _db.ChangeTracker.Clear();
+                    return Conflict(new
+                    {
+                        message = "Concurrent payment session update detected; verify or retry.",
+                        purchaseId,
+                        orderId,
+                        requiresReconciliation = true
+                    });
+                }
 
+                try
+                {
                     var replaced = await _gateway.CreateOrderWithCredentialAsync(mode, purchase.Amount,
                         orderId, $"cms-admin-{admin.Id}", purchase.MobileNumber,
                         idempotencyKey, credentialId);
                     cfId = replaced.CfOrderId;
                     session = replaced.PaymentSessionId;
-                    reused = false;
                 }
-                else
+                catch (Exception ex)
                 {
-                    return Conflict(new { message = "Order is not payable; verify or reconcile it.", purchaseId, orderId, requiresReconciliation = true });
+                    _logger.LogWarning(ex, "CMS replacement order requires reconciliation. PurchaseId={PurchaseId}, OrderId={OrderId}", purchaseId, orderId);
+                    return StatusCode(502, new { message = "Order outcome uncertain. Verify existing order before retrying.", purchaseId, orderId, requiresReconciliation = true });
                 }
             }
             else
+            {
+                return Conflict(new
+                {
+                    message = inspection.ConflictReason ?? "Order is not payable; verify or reconcile it.",
+                    purchaseId,
+                    orderId,
+                    gatewayOrderStatus = inspection.OrderStatus,
+                    requiresReconciliation = true
+                });
+            }
+        }
+        else
+        {
+            try
             {
                 var result = await _gateway.CreateOrderWithCredentialAsync(mode, purchase.Amount,
                     orderId, $"cms-admin-{admin.Id}", purchase.MobileNumber,
@@ -438,46 +677,137 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                 cfId = result.CfOrderId;
                 session = result.PaymentSessionId;
             }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "CMS order requires reconciliation. PurchaseId={PurchaseId}, OrderId={OrderId}", purchaseId, orderId);
+                return StatusCode(502, new { message = "Order outcome uncertain. Verify existing order before retrying.", purchaseId, orderId, requiresReconciliation = true });
+            }
         }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "CMS order requires reconciliation. PurchaseId={PurchaseId}", purchaseId);
-            return StatusCode(502, new { message = "Order outcome uncertain. Verify existing order before retrying.", purchaseId, orderId, requiresReconciliation = true });
-        }
-        _db.Entry(purchase).State = EntityState.Detached;
+
+        _db.ChangeTracker.Clear();
         await using var saveTx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var current = (await _db.SubscriptionPurchases.FromSqlInterpolated(
-            $"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE").ToListAsync()).Single();
-        if (current.GatewayOrderId != orderId || current.CashfreeCredentialId != credentialId ||
-            current.GatewayMode != mode || current.Amount != purchase.Amount ||
-            current.AdminUserId != admin.Id || current.HospitalId != admin.HospitalId ||
-            !current.CanRequestPaymentResume ||
-            current.PaymentIdempotencyKey != idempotencyKey ||
-            (current.CfOrderId != null && current.CfOrderId != cfId))
-            return Conflict(new { message = "Purchase changed; verify payment status." });
-        current.PaymentStatus = "Pending";
-        current.PaymentFailureReason = null;
-        current.CfOrderId = cfId;
-        current.PaymentSessionId = session;
-        if (mode == PaymentModePolicy.LiveMode)
-            AuditLiveSubscriptionAction(admin, "Live CMS Subscription Order Created",
-                $"PurchaseId={purchaseId}; OrderId={orderId}; Amount={current.Amount:F2}; CredentialId={credentialId}");
-        await _db.SaveChangesAsync();
-        await saveTx.CommitAsync();
-        return Ok(new
+        try
         {
-            purchaseId,
-            orderId,
-            cfOrderId = cfId,
-            paymentSessionId = session,
-            amount = current.Amount,
-            currency = "INR",
-            merchant = "CMS Owner",
-            mode,
-            isSandbox = mode == "Test",
-            paymentStatus = current.PaymentStatus,
-            reusedExistingOrder = reused
-        });
+            var current = (await _db.SubscriptionPurchases.FromSqlInterpolated(
+                $"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE").ToListAsync()).Single();
+            if (current.GatewayOrderId != orderId || current.CashfreeCredentialId != credentialId ||
+                current.GatewayMode != mode || current.Amount != purchase.Amount ||
+                current.AdminUserId != admin.Id || current.HospitalId != admin.HospitalId ||
+                !current.CanRequestPaymentResume ||
+                current.PaymentIdempotencyKey != idempotencyKey ||
+                (current.CfOrderId != null && current.CfOrderId != cfId))
+            {
+                await saveTx.RollbackAsync();
+                _db.ChangeTracker.Clear();
+                return Conflict(new { message = "Purchase changed; verify payment status." });
+            }
+
+            var savedNow = DateTime.UtcNow;
+            current.PaymentStatus = "Pending";
+            current.PaymentFailureReason = null;
+            current.CfOrderId = cfId;
+            current.PaymentSessionId = session;
+
+            var currentAttempt = (await _db.CmsSubscriptionPaymentAttempts
+                .FromSqlInterpolated($"SELECT * FROM CmsSubscriptionPaymentAttempts WHERE GatewayOrderId = {orderId} FOR UPDATE")
+                .ToListAsync())
+                .SingleOrDefault();
+            if (currentAttempt != null && currentAttempt.SubscriptionPurchaseId == current.Id)
+            {
+                currentAttempt.CfOrderId = cfId;
+                currentAttempt.PaymentSessionId = session;
+                currentAttempt.GatewayOrderStatus = "ACTIVE";
+                currentAttempt.UpdatedAtUtc = savedNow;
+            }
+            else if (currentAttempt == null)
+            {
+                _db.CmsSubscriptionPaymentAttempts.Add(new CmsSubscriptionPaymentAttempt
+                {
+                    SubscriptionPurchaseId = current.Id,
+                    HospitalId = current.HospitalId,
+                    AdminUserId = current.AdminUserId,
+                    AttemptNumber = Math.Max(1, current.PaymentAttemptCount),
+                    GatewayMode = mode,
+                    CashfreeCredentialId = credentialId,
+                    GatewayOrderId = orderId,
+                    PaymentIdempotencyKey = idempotencyKey,
+                    CfOrderId = cfId,
+                    PaymentSessionId = session,
+                    Amount = current.Amount,
+                    Currency = "INR",
+                    Status = "Pending",
+                    GatewayOrderStatus = "ACTIVE",
+                    Notes = "Recorded Cashfree subscription payment attempt.",
+                    CreatedAtUtc = current.LastPaymentAttemptAt ?? current.CreatedAt,
+                    UpdatedAtUtc = savedNow
+                });
+            }
+
+            if (mode == PaymentModePolicy.LiveMode)
+                AuditLiveSubscriptionAction(admin, "Live CMS Subscription Order Created",
+                    $"PurchaseId={purchaseId}; OrderId={orderId}; Amount={current.Amount:F2}; CredentialId={credentialId}; ReplacedPrior={(reused && !string.Equals(originalOrderId, orderId, StringComparison.Ordinal))}");
+            await _db.SaveChangesAsync();
+            await saveTx.CommitAsync();
+
+            var reusedExistingOrder =
+                reused &&
+                string.Equals(
+                    originalOrderId,
+                    orderId,
+                    StringComparison.Ordinal);
+
+            return Ok(new
+            {
+                purchaseId,
+                orderId,
+                cfOrderId = cfId,
+                paymentSessionId = session,
+                amount = current.Amount,
+                currency = "INR",
+                merchant = "CMS Owner",
+                mode,
+                isSandbox = mode == "Test",
+                paymentStatus = current.PaymentStatus,
+                paymentAttemptCount = current.PaymentAttemptCount,
+                reusedExistingOrder,
+                originalOrderReplaced = reused && !reusedExistingOrder
+            });
+        }
+        catch (Exception ex) when (IsConcurrencyOrLockConflict(ex))
+        {
+            try { await saveTx.RollbackAsync(); } catch { }
+            _db.ChangeTracker.Clear();
+            return Conflict(new
+            {
+                message = "Concurrent payment session update detected; verify or retry.",
+                purchaseId,
+                orderId,
+                requiresReconciliation = true
+            });
+        }
+    }
+
+    private static bool IsConcurrencyOrLockConflict(Exception ex)
+    {
+        for (var cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur is DbUpdateConcurrencyException or DbUpdateException)
+                return true;
+
+            if (cur is System.Data.Common.DbException)
+            {
+                var msg = cur.Message ?? string.Empty;
+                if (msg.Contains("locked", StringComparison.OrdinalIgnoreCase) ||
+                    msg.Contains("busy", StringComparison.OrdinalIgnoreCase) ||
+                    msg.Contains("deadlock", StringComparison.OrdinalIgnoreCase) ||
+                    msg.Contains("serialization", StringComparison.OrdinalIgnoreCase) ||
+                    msg.Contains("unique constraint", StringComparison.OrdinalIgnoreCase) ||
+                    msg.Contains("duplicate", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     private static string GatewayText(JsonElement value, string name)
@@ -525,48 +855,132 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         // PAYMENTS - VERIFY ADMIN AND HOSPITAL OWNERSHIP
         // =================================================
 
-        var isInitial = purchase.PurchaseType == "Initial";
         if (purchase.AdminUserId != admin.Id ||
             (!admin.HospitalId.HasValue || purchase.HospitalId != admin.HospitalId))
             return Forbid();
 
         if (!admin.EmailVerified) return StatusCode(403, new { message = "Verify your email before payment." });
 
-        var mode = purchase.GatewayMode;
-        if (!PaymentModePolicy.IsValidMode(mode) || purchase.CashfreeCredentialId is null or <= 0 ||
-            string.IsNullOrWhiteSpace(purchase.GatewayOrderId))
-            return Conflict(new { message = "Original Cashfree order identity missing." });
-        if (!IsFinancialEnvironmentAllowed(mode))
+        if (!IsFinancialEnvironmentAllowed(purchase.GatewayMode))
             return Conflict(new { message = "Payment mode does not match the financial database environment." });
-        string paymentId, cfOrderId;
-        try
-        {
-            var payment = await _gateway.FindSuccessfulPaymentAsync(mode, purchase.GatewayOrderId,
-                purchase.Amount, purchase.CashfreeCredentialId.Value);
-            if (payment == null) return Conflict(new { message = "No successful matching payment found." });
-            paymentId = payment.PaymentId;
-            var remote = await _gateway.FetchOrderAsync(mode, purchase.GatewayOrderId, purchase.CashfreeCredentialId.Value);
-            if (GatewayText(remote, "order_id") != purchase.GatewayOrderId ||
-                remote.GetProperty("order_amount").GetDecimal() != purchase.Amount ||
-                GatewayText(remote, "order_currency") != "INR")
-                return Conflict(new { message = "Gateway order identity, amount or currency mismatch." });
-            cfOrderId = GatewayText(remote, "cf_order_id");
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "CMS payment verification failed. PurchaseId={PurchaseId}", purchase.Id);
-            return StatusCode(502, new { message = "Unable to verify payment." });
-        }
-        // =================================================
-        // PAYMENTS - TRANSACTIONAL PAYMENT RECORDING
-        // =================================================
 
+        var requestedOrderId = string.IsNullOrWhiteSpace(dto.OrderId) ? null : dto.OrderId.Trim();
+
+        var recordedAttempts = await _db.CmsSubscriptionPaymentAttempts.AsNoTracking()
+            .Where(x => x.SubscriptionPurchaseId == purchase.Id)
+            .OrderByDescending(x => x.AttemptNumber)
+            .ToListAsync();
+
+        var candidates = new List<(string OrderId, string Mode, int CredentialId, string? CfOrderId)>();
+        if (!string.IsNullOrWhiteSpace(purchase.GatewayOrderId) &&
+            PaymentModePolicy.IsValidMode(purchase.GatewayMode) &&
+            purchase.CashfreeCredentialId is > 0 &&
+            (requestedOrderId == null || string.Equals(purchase.GatewayOrderId, requestedOrderId, StringComparison.Ordinal)))
+        {
+            candidates.Add((purchase.GatewayOrderId, purchase.GatewayMode!, purchase.CashfreeCredentialId.Value, purchase.CfOrderId));
+        }
+
+        foreach (var attempt in recordedAttempts)
+        {
+            if (requestedOrderId != null && !string.Equals(attempt.GatewayOrderId, requestedOrderId, StringComparison.Ordinal))
+                continue;
+            if (candidates.Any(c => string.Equals(c.OrderId, attempt.GatewayOrderId, StringComparison.Ordinal)))
+                continue;
+            if (PaymentModePolicy.IsValidMode(attempt.GatewayMode) && attempt.CashfreeCredentialId > 0 &&
+                IsFinancialEnvironmentAllowed(attempt.GatewayMode))
+            {
+                candidates.Add((attempt.GatewayOrderId, attempt.GatewayMode, attempt.CashfreeCredentialId, attempt.CfOrderId));
+            }
+        }
+
+        if (candidates.Count == 0)
+            return Conflict(new { message = requestedOrderId != null ? "Requested Cashfree order was not found for this purchase." : "Original Cashfree order identity missing." });
+
+        string? matchedOrderId = null;
+        string? matchedMode = null;
+        int matchedCredentialId = 0;
+        string? matchedPaymentId = null;
+        string? matchedCfOrderId = null;
+        Exception? lastPrimaryGatewayException = null;
+
+        foreach (var candidate in candidates)
+        {
+            try
+            {
+                var payment = await _gateway.FindSuccessfulPaymentAsync(
+                    candidate.Mode, candidate.OrderId, purchase.Amount, candidate.CredentialId);
+                if (payment == null)
+                    continue;
+
+                var remote = await _gateway.FetchOrderAsync(candidate.Mode, candidate.OrderId, candidate.CredentialId);
+                if (GatewayText(remote, "order_id") != candidate.OrderId ||
+                    remote.GetProperty("order_amount").GetDecimal() != purchase.Amount ||
+                    GatewayText(remote, "order_currency") != "INR")
+                {
+                    if (candidates.Count == 1)
+                        return Conflict(new { message = "Gateway order identity, amount or currency mismatch." });
+                    continue;
+                }
+
+                var cfId = GatewayText(remote, "cf_order_id");
+                if (candidate.CfOrderId != null && candidate.CfOrderId != cfId)
+                {
+                    if (candidates.Count == 1)
+                        return Conflict(new { message = "Gateway provider order identity mismatch." });
+                    continue;
+                }
+
+                matchedOrderId = candidate.OrderId;
+                matchedMode = candidate.Mode;
+                matchedCredentialId = candidate.CredentialId;
+                matchedPaymentId = payment.PaymentId;
+                matchedCfOrderId = cfId;
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "CMS payment verification lookup failed. PurchaseId={PurchaseId}, OrderId={OrderId}", purchase.Id, candidate.OrderId);
+                lastPrimaryGatewayException ??= ex;
+            }
+        }
+
+        if (matchedPaymentId == null || matchedOrderId == null || matchedMode == null || matchedCfOrderId == null)
+        {
+            if (lastPrimaryGatewayException != null && candidates.Count == 1)
+                return StatusCode(502, new { message = "Unable to verify payment." });
+            if (lastPrimaryGatewayException != null)
+                return StatusCode(502, new { message = "Unable to verify payment." });
+            return Conflict(new { message = "No successful matching payment found." });
+        }
+
+        return await VerifyAndRecordCapturedPaymentCoreAsync(
+            admin,
+            purchase.Id,
+            matchedOrderId,
+            matchedPaymentId,
+            matchedCfOrderId,
+            matchedMode,
+            matchedCredentialId,
+            purchase.Amount);
+    }
+
+    private async Task<IActionResult> VerifyAndRecordCapturedPaymentCoreAsync(
+        User admin,
+        int purchaseId,
+        string orderId,
+        string paymentId,
+        string cfOrderId,
+        string mode,
+        int credentialId,
+        decimal expectedAmount)
+    {
+        _db.ChangeTracker.Clear();
         await using var tx = await _db.Database
             .BeginTransactionAsync(IsolationLevel.Serializable);
 
         var locked = (await _db.SubscriptionPurchases
             .FromSqlInterpolated(
-                $"SELECT * FROM SubscriptionPurchases WHERE Id = {dto.PurchaseId} FOR UPDATE")
+                $"SELECT * FROM SubscriptionPurchases WHERE Id = {purchaseId} FOR UPDATE")
             .ToListAsync())
             .FirstOrDefault();
 
@@ -576,38 +990,71 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             return NotFound();
         }
 
-        // Recheck tenant ownership and order identity
-        // after acquiring the database lock.
+        var lockedAttempts = await _db.CmsSubscriptionPaymentAttempts
+            .FromSqlInterpolated(
+                $"SELECT * FROM CmsSubscriptionPaymentAttempts WHERE SubscriptionPurchaseId = {purchaseId} FOR UPDATE")
+            .ToListAsync();
+
+        var matchedAttempt = lockedAttempts.SingleOrDefault(x =>
+            string.Equals(x.GatewayOrderId, orderId, StringComparison.Ordinal));
+        var isCurrentOrder = string.Equals(locked.GatewayOrderId, orderId, StringComparison.Ordinal);
+
         if (locked.AdminUserId != admin.Id ||
             (!admin.HospitalId.HasValue || locked.HospitalId != admin.HospitalId) ||
-            locked.GatewayOrderId != purchase.GatewayOrderId ||
-            locked.GatewayMode != mode ||
-            locked.CashfreeCredentialId != purchase.CashfreeCredentialId ||
-            locked.Amount != purchase.Amount || locked.PurchaseType != purchase.PurchaseType ||
-            locked.SubscriptionPlanId != purchase.SubscriptionPlanId ||
-            (locked.CfOrderId != null && locked.CfOrderId != cfOrderId) ||
-            !IsFinancialEnvironmentAllowed(locked.GatewayMode))
+            locked.Amount != expectedAmount ||
+            !IsFinancialEnvironmentAllowed(mode) ||
+            (!isCurrentOrder && matchedAttempt == null))
         {
             await tx.RollbackAsync();
-
-            return Conflict(new
-            {
-                message = "Purchase ownership or payment details changed."
-            });
+            return Conflict(new { message = "Purchase ownership or payment details changed." });
         }
 
-        // =================================================
-        // PAYMENTS - IDEMPOTENT SUCCESS
-        // =================================================
+        if (isCurrentOrder &&
+            (locked.GatewayMode != mode || locked.CashfreeCredentialId != credentialId ||
+             (locked.CfOrderId != null && locked.CfOrderId != cfOrderId)))
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { message = "Purchase ownership or payment details changed." });
+        }
 
+        if (matchedAttempt != null &&
+            (matchedAttempt.GatewayMode != mode || matchedAttempt.CashfreeCredentialId != credentialId ||
+             matchedAttempt.Amount != expectedAmount ||
+             (matchedAttempt.CfOrderId != null && matchedAttempt.CfOrderId != cfOrderId)))
+        {
+            await tx.RollbackAsync();
+            return Conflict(new { message = "Order attempt credential or identity mismatch." });
+        }
+
+        // Prevent a Cashfree payment ID from being credited to multiple purchases.
         if (await _db.SubscriptionPurchases.AsNoTracking().AnyAsync(x =>
-                x.Id != locked.Id && x.GatewayPaymentId == paymentId))
+                x.Id != locked.Id && x.GatewayPaymentId == paymentId) ||
+            await _db.CmsSubscriptionPaymentAttempts.AsNoTracking().AnyAsync(x =>
+                x.SubscriptionPurchaseId != locked.Id && x.GatewayPaymentId == paymentId))
             return Conflict(new { message = "Payment identity is already associated with another purchase." });
 
+        var isInitial = locked.PurchaseType == "Initial";
+
+        // Idempotent success for the exact already-verified payment.
         if (locked.IsGatewayPaymentVerified &&
             locked.PaymentStatus == "Paid" &&
-            locked.GatewayPaymentId == paymentId)
+            locked.GatewayPaymentId == paymentId &&
+            locked.GatewayOrderId == orderId)
         {
+            var nowIdemp = DateTime.UtcNow;
+            if (matchedAttempt != null && (!matchedAttempt.IsGatewayPaymentVerified || matchedAttempt.GatewayPaymentId != paymentId))
+            {
+                matchedAttempt.CfOrderId = cfOrderId;
+                matchedAttempt.GatewayOrderStatus = "PAID";
+                matchedAttempt.GatewayPaymentId = paymentId;
+                matchedAttempt.IsGatewayPaymentVerified = true;
+                matchedAttempt.GatewayVerifiedAtUtc ??= locked.GatewayVerifiedAt ?? nowIdemp;
+                matchedAttempt.PaidAtUtc ??= locked.PaidAt ?? nowIdemp;
+                matchedAttempt.Status = "Paid";
+                matchedAttempt.UpdatedAtUtc = nowIdemp;
+                await _db.SaveChangesAsync();
+            }
+
             if (isInitial && !locked.ActivatedAt.HasValue)
             {
                 var recovered = await ActivateInitialSubscriptionAsync(
@@ -622,6 +1069,7 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             return Ok(new
             {
                 purchaseId = locked.Id,
+                orderId = locked.GatewayOrderId,
                 paymentStatus = locked.PaymentStatus,
                 gatewayPaymentId = locked.GatewayPaymentId,
                 isGatewayPaymentVerified = true,
@@ -635,55 +1083,116 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             });
         }
 
-        if (locked.PaymentStatus is not ("Pending" or "Failed") || locked.IsGatewayPaymentVerified ||
+        // Duplicate payment detected on a superseded order after another payment already paid/activated the purchase!
+        if ((!string.IsNullOrWhiteSpace(locked.GatewayPaymentId) && locked.GatewayPaymentId != paymentId) ||
+            locked.ActivatedAt.HasValue ||
+            locked.IsGatewayPaymentVerified ||
+            locked.PaymentStatus == "Paid")
+        {
+            var dupNow = DateTime.UtcNow;
+            if (matchedAttempt != null && string.IsNullOrWhiteSpace(matchedAttempt.GatewayPaymentId))
+            {
+                matchedAttempt.CfOrderId ??= cfOrderId;
+                matchedAttempt.GatewayOrderStatus = "PAID";
+                matchedAttempt.GatewayPaymentId = paymentId;
+                matchedAttempt.IsGatewayPaymentVerified = true;
+                matchedAttempt.GatewayVerifiedAtUtc ??= dupNow;
+                matchedAttempt.PaidAtUtc ??= dupNow;
+                matchedAttempt.Status = "DuplicateReviewRequired";
+                matchedAttempt.Notes = $"Duplicate payment {paymentId} found on order {orderId}; purchase already settled via {locked.GatewayPaymentId ?? locked.GatewayOrderId}.";
+                matchedAttempt.UpdatedAtUtc = dupNow;
+                await _db.SaveChangesAsync();
+                await tx.CommitAsync();
+            }
+            else
+            {
+                await tx.RollbackAsync();
+            }
+
+            return Conflict(new
+            {
+                message = "A different payment is already recorded for this purchase. Manual refund review required.",
+                purchaseId = locked.Id,
+                orderId,
+                gatewayPaymentId = paymentId,
+                existingGatewayPaymentId = locked.GatewayPaymentId,
+                requiresReconciliation = true
+            });
+        }
+
+        if (locked.PaymentStatus is not ("Pending" or "Failed") ||
             (isInitial && locked.AdminCreationStatus != "Created"))
+        {
+            await tx.RollbackAsync();
             return Conflict(new { message = "Purchase state requires reconciliation." });
-
-        // A single Cashfree payment must never be credited to two purchases.
-        if (await _db.SubscriptionPurchases.AsNoTracking().AnyAsync(x =>
-                x.Id != locked.Id && x.GatewayPaymentId == paymentId))
-        {
-            return Conflict(new { message = "This Cashfree payment is already associated with another subscription purchase." });
         }
-
-        // Never replace another recorded payment ID.
-        if (!string.IsNullOrWhiteSpace(locked.GatewayPaymentId) &&
-            locked.GatewayPaymentId != paymentId)
-        {
-            await tx.RollbackAsync();
-
-            return Conflict(new
-            {
-                message = "A different gateway payment is already recorded."
-            });
-        }
-
-        // Prevent modifying an activated purchase.
-        if (locked.ActivatedAt.HasValue)
-        {
-            await tx.RollbackAsync();
-
-            return Conflict(new
-            {
-                message = "Purchase already activated; payment evidence cannot be replaced."
-            });
-        }
-
-        // =================================================
-        // PAYMENTS - RECORD VERIFIED CAPTURED PAYMENT
-        // =================================================
 
         var verifiedAt = DateTime.UtcNow;
 
-        if (locked.CfOrderId != null && locked.CfOrderId != cfOrderId)
-            return Conflict(new { message = "Provider order identity changed." });
+        if (matchedAttempt != null)
+        {
+            matchedAttempt.CfOrderId = cfOrderId;
+            matchedAttempt.GatewayOrderStatus = "PAID";
+            matchedAttempt.GatewayPaymentId = paymentId;
+            matchedAttempt.IsGatewayPaymentVerified = true;
+            matchedAttempt.GatewayVerifiedAtUtc ??= verifiedAt;
+            matchedAttempt.PaidAtUtc ??= verifiedAt;
+            matchedAttempt.Status = "Paid";
+            if (!isCurrentOrder)
+                matchedAttempt.Notes = $"Paid via earlier order {orderId} before completion on replacement order {locked.GatewayOrderId}.";
+            matchedAttempt.UpdatedAtUtc = verifiedAt;
+        }
+        else
+        {
+            _db.CmsSubscriptionPaymentAttempts.Add(new CmsSubscriptionPaymentAttempt
+            {
+                SubscriptionPurchaseId = locked.Id,
+                HospitalId = locked.HospitalId,
+                AdminUserId = locked.AdminUserId,
+                AttemptNumber = Math.Max(1, locked.PaymentAttemptCount),
+                GatewayMode = mode,
+                CashfreeCredentialId = credentialId,
+                GatewayOrderId = orderId,
+                PaymentIdempotencyKey = locked.PaymentIdempotencyKey ?? Guid.NewGuid(),
+                CfOrderId = cfOrderId,
+                PaymentSessionId = locked.PaymentSessionId,
+                Amount = locked.Amount,
+                Currency = "INR",
+                Status = "Paid",
+                GatewayOrderStatus = "PAID",
+                GatewayPaymentId = paymentId,
+                IsGatewayPaymentVerified = true,
+                GatewayVerifiedAtUtc = verifiedAt,
+                PaidAtUtc = verifiedAt,
+                Notes = "Recorded during payment verification.",
+                CreatedAtUtc = locked.LastPaymentAttemptAt ?? locked.CreatedAt,
+                UpdatedAtUtc = verifiedAt
+            });
+        }
+
+        if (!isCurrentOrder && matchedAttempt != null)
+        {
+            foreach (var other in lockedAttempts.Where(x => x.Id != matchedAttempt.Id && x.Status is "Pending" or "Active"))
+            {
+                other.Status = "Superseded";
+                other.SupersededAtUtc ??= verifiedAt;
+                other.Notes = $"Superseded because purchase was paid via order {orderId}.";
+                other.UpdatedAtUtc = verifiedAt;
+            }
+
+            // Pin purchase to the actually paid order & credential, never attaching the old payment to a replacement order.
+            locked.GatewayOrderId = matchedAttempt.GatewayOrderId;
+            locked.CashfreeCredentialId = matchedAttempt.CashfreeCredentialId;
+            locked.PaymentIdempotencyKey = matchedAttempt.PaymentIdempotencyKey;
+            locked.PaymentSessionId = matchedAttempt.PaymentSessionId;
+            locked.GatewayMode = matchedAttempt.GatewayMode;
+        }
+
         locked.CfOrderId = cfOrderId;
         locked.GatewayPaymentId = paymentId;
         locked.TransactionReference = paymentId;
-
         locked.IsGatewayPaymentVerified = true;
         locked.GatewayVerifiedAt = verifiedAt;
-
         locked.PaymentStatus = "Paid";
         locked.PaidAt ??= verifiedAt;
         locked.PaymentFailureReason = null;
@@ -694,11 +1203,9 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                 locked, admin.HospitalId!.Value, admin.Id);
             if (activated == null)
             {
-                // Persist captured payment evidence even when entitlement creation is blocked.
-                // The purchase remains unresolved; never request a second payment.
                 if (mode == PaymentModePolicy.LiveMode)
                     AuditLiveSubscriptionAction(admin, "Live CMS Subscription Payment Verified",
-                        $"PurchaseId={locked.Id}; PaymentId={paymentId}; Amount={locked.Amount:F2}; Activated=false");
+                        $"PurchaseId={locked.Id}; OrderId={orderId}; PaymentId={paymentId}; Amount={locked.Amount:F2}; Activated=false");
                 await _db.SaveChangesAsync();
                 await tx.CommitAsync();
                 await PublishSubscriptionPaymentAsync(locked.Id);
@@ -706,6 +1213,7 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                 {
                     message = "Captured payment recorded; initial subscription activation requires review.",
                     purchaseId = locked.Id,
+                    orderId = locked.GatewayOrderId,
                     paymentStatus = locked.PaymentStatus,
                     isGatewayPaymentVerified = true,
                     subscriptionActivated = false,
@@ -716,7 +1224,7 @@ public class CmsSubscriptionCashfreeController : ControllerBase
 
         if (mode == PaymentModePolicy.LiveMode)
             AuditLiveSubscriptionAction(admin, "Live CMS Subscription Payment Verified",
-                $"PurchaseId={locked.Id}; PaymentId={paymentId}; Amount={locked.Amount:F2}; Activated={locked.ActivatedAt.HasValue}");
+                $"PurchaseId={locked.Id}; OrderId={orderId}; PaymentId={paymentId}; Amount={locked.Amount:F2}; Activated={locked.ActivatedAt.HasValue}");
 
         await _db.SaveChangesAsync();
         await tx.CommitAsync();
@@ -725,6 +1233,8 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         return Ok(new
         {
             purchaseId = locked.Id,
+            orderId = locked.GatewayOrderId,
+            reconciledOlderOrder = !isCurrentOrder,
             paymentStatus = locked.PaymentStatus,
             gatewayPaymentId = locked.GatewayPaymentId,
             gatewayMode = locked.GatewayMode,
@@ -776,6 +1286,28 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         if (purchase == null)
             return NotFound();
 
+        var canResume = purchase.CanRequestPaymentResume &&
+            !purchase.RazorpayCredentialId.HasValue &&
+            (string.IsNullOrWhiteSpace(purchase.GatewayOrderId) ||
+             (purchase.HasPinnedCashfreeOrder && IsFinancialEnvironmentAllowed(purchase.GatewayMode)));
+
+        var attempts = await _db.CmsSubscriptionPaymentAttempts.AsNoTracking()
+            .Where(x => x.SubscriptionPurchaseId == purchase.Id)
+            .OrderByDescending(x => x.AttemptNumber)
+            .Select(x => new
+            {
+                x.AttemptNumber,
+                x.GatewayOrderId,
+                x.Status,
+                x.GatewayOrderStatus,
+                x.IsGatewayPaymentVerified,
+                x.ReplacedByGatewayOrderId,
+                x.CreatedAtUtc,
+                x.SupersededAtUtc,
+                x.TerminatedAtUtc
+            })
+            .ToListAsync();
+
         return Ok(new
         {
             purchase.Id,
@@ -797,10 +1329,10 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             lifecycleStatus = purchase.PurchaseLifecycleStatus,
             pendingPurchaseType = purchase.PendingPurchaseType,
             requiresCheckoutResolution = purchase.RequiresCheckoutResolution,
-            canRequestPaymentResume = purchase.CanRequestPaymentResume &&
-                !purchase.RazorpayCredentialId.HasValue &&
-                (string.IsNullOrWhiteSpace(purchase.GatewayOrderId) ||
-                 (purchase.HasPinnedCashfreeOrder && IsFinancialEnvironmentAllowed(purchase.GatewayMode))),
+            canRequestPaymentResume = canResume,
+            canRestartPayment = canResume && !string.IsNullOrWhiteSpace(purchase.GatewayOrderId),
+            paymentAttemptCount = purchase.PaymentAttemptCount,
+            attempts,
             canCheckGatewayStatus = purchase.HasPinnedCashfreeOrder && IsFinancialEnvironmentAllowed(purchase.GatewayMode),
             requiresActivation = purchase.HasVerifiedCashfreePayment && !purchase.ActivatedAt.HasValue,
             statusSource = "LocalDatabase"

@@ -2226,7 +2226,7 @@ export const initiateSubscriptionPayment =
   async (
     purchaseId,
     paymentMethod,
-    { authenticated = true } = {}
+    { authenticated = true, restart = false } = {}
   ) => {
     if (
       !Number.isInteger(Number(purchaseId)) ||
@@ -2248,7 +2248,7 @@ export const initiateSubscriptionPayment =
     }
 
     const order =
-      await createCmsPaymentOrder(purchaseId);
+      await createCmsPaymentOrder(purchaseId, { restart });
 
     return unwrap(
       await runVerifiedCheckout({
@@ -2453,7 +2453,7 @@ export const fetchSubscriptionPaymentStatus =
 // Resume pending Cashfree subscription payment.
 
 export const resumeSubscriptionPayment =
-  async (purchaseId) => {
+  async (purchaseId, options = {}) => {
     const id = Number(purchaseId);
 
     if (
@@ -2466,7 +2466,7 @@ export const resumeSubscriptionPayment =
     }
 
     const response =
-      await resumeCmsSubscriptionPayment(id);
+      await resumeCmsSubscriptionPayment(id, options);
 
     let checkout = response;
 

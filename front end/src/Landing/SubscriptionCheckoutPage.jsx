@@ -372,12 +372,14 @@ export default function SubscriptionCheckoutPage() {
       setCheckingPaymentStatus(false);
     }
   };
-  const resumeExistingPayment = async () => {
+  const resumeExistingPayment = async (options = {}) => {
     if (!purchaseId || resumingPayment) return;
     setResumingPayment(true);
     setSubmitError("");
     try {
-      const resumed = await resumeSubscriptionPayment(purchaseId);
+      const resumed = await resumeSubscriptionPayment(purchaseId, {
+        restart: options?.restart === true,
+      });
       let latest = resumed;
       try {
         const status = await fetchSubscriptionPaymentStatus(purchaseId);

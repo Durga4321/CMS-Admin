@@ -232,6 +232,7 @@ public class AppDbContext
     public DbSet<ClinicSubscription> ClinicSubscriptions { get; set; }
     public DbSet<SubscriptionRequest> SubscriptionRequests { get; set; }
     public DbSet<SubscriptionPurchase> SubscriptionPurchases { get; set; }
+    public DbSet<CmsSubscriptionPaymentAttempt> CmsSubscriptionPaymentAttempts { get; set; }
     //auditlog//
     public DbSet<AuditLog>
     AuditLogs
@@ -436,6 +437,35 @@ public class AppDbContext
                 ;
             entity.HasIndex(x => new { x.AdminUserId, x.PaymentStatus });
             entity.HasIndex(x => new { x.HospitalId, x.ActivatedAt });
+        });
+        modelBuilder.Entity<CmsSubscriptionPaymentAttempt>(entity =>
+        {
+            entity.ToTable("CmsSubscriptionPaymentAttempts");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.GatewayMode).HasMaxLength(20).IsRequired();
+            entity.Property(x => x.GatewayOrderId).HasMaxLength(150).IsRequired();
+            entity.Property(x => x.CfOrderId).HasMaxLength(150);
+            entity.Property(x => x.PaymentSessionId).HasMaxLength(2048);
+            entity.Property(x => x.Amount).HasPrecision(18, 2);
+            entity.Property(x => x.Currency).HasMaxLength(10).HasDefaultValue("INR").IsRequired();
+            entity.Property(x => x.Status).HasMaxLength(40).HasDefaultValue("Pending").IsRequired();
+            entity.Property(x => x.GatewayOrderStatus).HasMaxLength(40);
+            entity.Property(x => x.GatewayPaymentId).HasMaxLength(150);
+            entity.Property(x => x.ReplacedByGatewayOrderId).HasMaxLength(150);
+            entity.Property(x => x.Notes).HasMaxLength(500);
+            entity.HasIndex(x => x.GatewayOrderId)
+                .IsUnique()
+                .HasDatabaseName("UX_CmsSubscriptionPaymentAttempts_GatewayOrderId");
+            entity.HasIndex(x => x.GatewayPaymentId)
+                .IsUnique()
+                .HasDatabaseName("UX_CmsSubscriptionPaymentAttempts_GatewayPaymentId");
+            entity.HasIndex(x => new { x.SubscriptionPurchaseId, x.AttemptNumber })
+                .HasDatabaseName("IX_CmsSubscriptionPaymentAttempts_PurchaseAttempt");
+            entity.HasOne(x => x.SubscriptionPurchase)
+                .WithMany()
+                .HasForeignKey(x => x.SubscriptionPurchaseId)
+                .HasConstraintName("FK_CmsSubPaymentAttempts_SubscriptionPurchases")
+                .OnDelete(DeleteBehavior.Restrict);
         });
         modelBuilder.Entity<SubscriptionRequest>(entity =>
         {

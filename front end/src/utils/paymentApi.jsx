@@ -173,8 +173,9 @@ export const createPaymentApiClient = ({ url, getToken, fetchImpl = (input, init
     headers['Content-Type'] = 'application/json';
     requestBody = JSON.stringify(body);
   }
+  const queryString = search.toString();
   // Never retry writes: a timeout may follow a successful gateway operation.
-  const response = await fetchImpl(`${url(path)}${search.size ? `?${search}` : ''}`, {
+  const response = await fetchImpl(`${url(path)}${queryString ? `?${queryString}` : ''}`, {
     method: contract.method, headers, body: requestBody, signal, cache: 'no-store',
   });
   if (contract.responseType === 'blob') {
@@ -219,6 +220,19 @@ export const loadCashfree = () => {
   }).catch(error => { scriptPromise = undefined; throw error; });
   return scriptPromise;
 };
+const readLocalOrderId = (value, checkout) => {
+  const raw =
+    value?.localOrderId ??
+    value?.LocalOrderId ??
+    value?.order?.localOrderId ??
+    value?.order?.LocalOrderId ??
+    checkout?.localOrderId ??
+    checkout?.LocalOrderId ??
+    null;
+  if (typeof raw !== 'string') return raw ?? undefined;
+  const trimmed = raw.trim();
+  return trimmed || undefined;
+};
 export const readCheckoutOrder = response => {
   const value = unwrapPaymentData(response);
   const checkout = value?.checkoutOptions ?? value?.checkout ?? value;
@@ -226,14 +240,14 @@ export const readCheckoutOrder = response => {
   const mode = String(checkout?.mode ?? value?.mode ?? '').toLowerCase();
   if (!paymentSessionId || typeof paymentSessionId !== 'string') throw new Error('The payment response is missing its Cashfree payment session ID.');
   if (!['test', 'live', 'sandbox', 'production'].includes(mode)) throw new Error('The payment response must specify its Cashfree mode.');
-  return { localOrderId: value?.localOrderId ?? checkout?.localOrderId, options: { paymentSessionId, mode: ['live', 'production'].includes(mode) ? 'production' : 'sandbox' } };
+  return { localOrderId: readLocalOrderId(value, checkout), options: { paymentSessionId, mode: ['live', 'production'].includes(mode) ? 'production' : 'sandbox' } };
 };
 const readCheckoutOrderMetadata = response => {
   const value = unwrapPaymentData(response);
   const checkout = value?.checkoutOptions ?? value?.checkout ?? value;
   return {
     orderId: value?.orderId ?? value?.gatewayOrderId ?? checkout?.orderId ?? checkout?.gatewayOrderId ?? null,
-    localOrderId: value?.localOrderId ?? checkout?.localOrderId ?? null,
+    localOrderId: readLocalOrderId(value, checkout) ?? null,
     purchaseId: value?.purchaseId ?? checkout?.purchaseId ?? null,
   };
 };
@@ -362,8 +376,16 @@ export const verifyHospitalPayment = (body) => {
   });
 };
 export const reconcileHospitalRefund = (refundId) => paymentApi('POST hospital-payments/refunds/{refundId}/reconcile', { params: { refundId } });
-export const createCmsPaymentOrder = (purchaseId) => paymentApi('POST cms/subscription-payments/create-order/{purchaseId}', { params: { purchaseId } });
-export const resumeCmsSubscriptionPayment = (purchaseId) => paymentApi('POST cms/subscription-payments/{purchaseId}/resume', { params: { purchaseId } });
+export const createCmsPaymentOrder = (purchaseId, options = {}) =>
+  paymentApi('POST cms/subscription-payments/create-order/{purchaseId}', {
+    params: { purchaseId },
+    ...(options?.restart === true ? { query: { restart: 'true' } } : {}),
+  });
+export const resumeCmsSubscriptionPayment = (purchaseId, options = {}) =>
+  paymentApi('POST cms/subscription-payments/{purchaseId}/resume', {
+    params: { purchaseId },
+    ...(options?.restart === true ? { query: { restart: 'true' } } : {}),
+  });
 export const verifyCmsPayment = (body) => paymentApi('POST cms/subscription-payments/verify', { body });
 export const fetchCmsPaymentStatus = (purchaseId) => paymentApi('GET cms/subscription-payments/{purchaseId}/status', { params: { purchaseId } });
 export const reconcileCmsRefund = (refundId) => paymentApi('POST cms/subscription-payments/refunds/{refundId}/reconcile', { params: { refundId } });

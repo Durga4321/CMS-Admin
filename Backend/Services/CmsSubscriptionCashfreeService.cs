@@ -126,6 +126,237 @@ public sealed class CmsSubscriptionCashfreeService
     {
         public bool Captured => Status == "SUCCESS";
     }
+    public sealed record OrderInspectionResult(
+        string OrderId,
+        string OrderStatus,
+        string? CfOrderId,
+        string? PaymentSessionId,
+        bool CanReuseActive,
+        bool CanReplaceTerminalUnpaid,
+        bool HasSuccessfulPayment,
+        bool HasPendingOrUncertainPayment,
+        bool IsTerminationPending,
+        string? SuccessfulPaymentId,
+        string? ConflictReason);
+
+    private static string? OptionalText(JsonElement root, string name)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty(name, out var v))
+            return null;
+        if (v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString()))
+            return v.GetString();
+        if (v.ValueKind == JsonValueKind.Number)
+            return v.GetRawText();
+        return null;
+    }
+
+    private static (bool HasSuccessful, bool HasPendingOrUncertain, string? SuccessfulPaymentId, string? ConflictReason)
+        EvaluateOrderPayments(JsonElement payments, string orderId, decimal expectedAmount)
+    {
+        if (payments.ValueKind != JsonValueKind.Array)
+            return (false, true, null, "Unexpected order payments response; reconciliation required.");
+
+        var all = payments.EnumerateArray().ToArray();
+        var successful = all.Where(p => OptionalText(p, "payment_status") == "SUCCESS").ToArray();
+        if (successful.Length > 0)
+        {
+            if (successful.Length != 1)
+                return (true, false, null, "Multiple successful payment attempts found on this order; manual reconciliation required.");
+
+            var p = successful[0];
+            var payId = OptionalText(p, "cf_payment_id");
+            var payCurrency = OptionalText(p, "payment_currency");
+            var hasAmount = p.TryGetProperty("payment_amount", out var amtEl) && amtEl.ValueKind == JsonValueKind.Number &&
+                            amtEl.TryGetDecimal(out var payAmt) && payAmt == expectedAmount;
+            if (string.IsNullOrWhiteSpace(payId) || payCurrency != "INR" || !hasAmount || OptionalText(p, "order_id") != orderId)
+                return (true, false, null, "Successful payment amount or identity mismatch; manual reconciliation required.");
+
+            return (true, false, payId, "Order already has a successful payment at Cashfree.");
+        }
+
+        if (all.Any(p => OptionalText(p, "payment_status") is not ("FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID")))
+        {
+            return (false, true, null, "An unresolved or pending payment attempt exists for this order. Reconcile before restarting.");
+        }
+
+        return (false, false, null, null);
+    }
+
+    /// <summary>
+    /// Inspects an existing CMS Cashfree order and its payment attempts using the pinned credential,
+    /// optionally requesting termination when restart is requested for an unpaid ACTIVE session.
+    /// Never assumes an uncertain order is unpaid or ignores pending/captured payments.
+    /// </summary>
+    public async Task<OrderInspectionResult> InspectOrderForResumeOrRestartAsync(
+        string mode,
+        string orderId,
+        decimal expectedAmount,
+        int credentialId,
+        bool restartRequested,
+        Guid? terminationIdempotencyKey = null,
+        CancellationToken ct = default)
+    {
+        Amount(expectedAmount);
+        _ = Id(orderId);
+        var c = await ResolveAsync(mode, credentialId, false, ct);
+
+        var remoteOrder = await FetchOrderAsync(mode, orderId, credentialId, ct);
+        if (Text(remoteOrder, "order_id") != orderId ||
+            Text(remoteOrder, "order_currency") != "INR" ||
+            remoteOrder.GetProperty("order_amount").GetDecimal() != expectedAmount)
+        {
+            throw new InvalidOperationException("Gateway order identity, amount, or currency mismatch.");
+        }
+
+        var orderStatus = Text(remoteOrder, "order_status");
+        var cfOrderId = Text(remoteOrder, "cf_order_id");
+        var sessionId = OptionalText(remoteOrder, "payment_session_id");
+
+        var paymentsBefore = await FetchOrderPaymentsAsync(mode, orderId, credentialId, ct);
+        var evalBefore = EvaluateOrderPayments(paymentsBefore, orderId, expectedAmount);
+        if (evalBefore.HasSuccessful)
+        {
+            return new(orderId, orderStatus, cfOrderId, sessionId,
+                CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+                HasSuccessfulPayment: true, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
+                SuccessfulPaymentId: evalBefore.SuccessfulPaymentId, ConflictReason: evalBefore.ConflictReason);
+        }
+
+        if (evalBefore.HasPendingOrUncertain)
+        {
+            return new(orderId, orderStatus, cfOrderId, sessionId,
+                CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+                HasSuccessfulPayment: false, HasPendingOrUncertainPayment: true, IsTerminationPending: false,
+                SuccessfulPaymentId: null, ConflictReason: evalBefore.ConflictReason);
+        }
+
+        if (orderStatus == "PAID")
+        {
+            return new(orderId, orderStatus, cfOrderId, sessionId,
+                CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+                HasSuccessfulPayment: true, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
+                SuccessfulPaymentId: null, ConflictReason: "Order status is PAID at Cashfree; reconcile before retrying.");
+        }
+
+        if (orderStatus == "TERMINATION_REQUESTED")
+        {
+            return new(orderId, orderStatus, cfOrderId, sessionId,
+                CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+                HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: true,
+                SuccessfulPaymentId: null, ConflictReason: "Order termination is still in progress at Cashfree. Wait for confirmation before creating a replacement order.");
+        }
+
+        if (orderStatus is "EXPIRED" or "TERMINATED" or "CANCELLED")
+        {
+            return new(orderId, orderStatus, cfOrderId, sessionId,
+                CanReuseActive: false, CanReplaceTerminalUnpaid: true,
+                HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
+                SuccessfulPaymentId: null, ConflictReason: null);
+        }
+
+        if (orderStatus == "ACTIVE")
+        {
+            if (!restartRequested)
+            {
+                if (string.IsNullOrWhiteSpace(sessionId))
+                {
+                    return new(orderId, orderStatus, cfOrderId, null,
+                        CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+                        HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
+                        SuccessfulPaymentId: null, ConflictReason: "Active Cashfree order is missing a usable payment session. Request restart=true or reconcile.");
+                }
+
+                return new(orderId, orderStatus, cfOrderId, sessionId,
+                    CanReuseActive: true, CanReplaceTerminalUnpaid: false,
+                    HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
+                    SuccessfulPaymentId: null, ConflictReason: null);
+            }
+
+            var mutationKey = terminationIdempotencyKey.HasValue && terminationIdempotencyKey.Value != Guid.Empty
+                ? terminationIdempotencyKey.Value
+                : Guid.NewGuid();
+            var patchResp = await SendAsync(c, HttpMethod.Patch, $"orders/{Id(orderId)}",
+                new { order_status = "TERMINATED" }, mutationKey, ct);
+            if (Text(patchResp, "order_id") != orderId)
+                throw new InvalidOperationException("Order termination response identity mismatch.");
+
+            var confirmed = await FetchOrderAsync(mode, orderId, credentialId, ct);
+            var confirmedStatus = Text(confirmed, "order_status");
+            for (var attempt = 0; confirmedStatus == "TERMINATION_REQUESTED" && attempt < 2; attempt++)
+            {
+                await Task.Delay(200, ct);
+                confirmed = await FetchOrderAsync(mode, orderId, credentialId, ct);
+                confirmedStatus = Text(confirmed, "order_status");
+            }
+
+            var confirmedCfOrderId = Text(confirmed, "cf_order_id");
+            var confirmedSessionId = OptionalText(confirmed, "payment_session_id");
+            var paymentsAfter = await FetchOrderPaymentsAsync(mode, orderId, credentialId, ct);
+            var evalAfter = EvaluateOrderPayments(paymentsAfter, orderId, expectedAmount);
+            if (evalAfter.HasSuccessful)
+            {
+                return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
+                    CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+                    HasSuccessfulPayment: true, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
+                    SuccessfulPaymentId: evalAfter.SuccessfulPaymentId, ConflictReason: evalAfter.ConflictReason);
+            }
+
+            if (evalAfter.HasPendingOrUncertain)
+            {
+                return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
+                    CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+                    HasSuccessfulPayment: false, HasPendingOrUncertainPayment: true, IsTerminationPending: false,
+                    SuccessfulPaymentId: null, ConflictReason: evalAfter.ConflictReason);
+            }
+
+            if (confirmedStatus == "PAID")
+            {
+                return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
+                    CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+                    HasSuccessfulPayment: true, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
+                    SuccessfulPaymentId: null, ConflictReason: "Order status became PAID during termination; reconcile instead of replacing.");
+            }
+
+            if (confirmedStatus == "TERMINATION_REQUESTED")
+            {
+                return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
+                    CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+                    HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: true,
+                    SuccessfulPaymentId: null, ConflictReason: "Order termination requested and still pending confirmation at Cashfree. Do not create another order until terminated.");
+            }
+
+            if (confirmedStatus is "TERMINATED" or "EXPIRED" or "CANCELLED")
+            {
+                return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
+                    CanReuseActive: false, CanReplaceTerminalUnpaid: true,
+                    HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
+                    SuccessfulPaymentId: null, ConflictReason: null);
+            }
+
+            return new(orderId, confirmedStatus, confirmedCfOrderId, confirmedSessionId,
+                CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+                HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
+                SuccessfulPaymentId: null, ConflictReason: $"Order status '{confirmedStatus}' after termination requires manual reconciliation.");
+        }
+
+        return new(orderId, orderStatus, cfOrderId, sessionId,
+            CanReuseActive: false, CanReplaceTerminalUnpaid: false,
+            HasSuccessfulPayment: false, HasPendingOrUncertainPayment: false, IsTerminationPending: false,
+            SuccessfulPaymentId: null, ConflictReason: $"Order status '{orderStatus}' is not payable and requires manual reconciliation.");
+    }
+
+    public async Task<OrderInspectionResult> TerminateOrderAsync(
+        string mode,
+        string orderId,
+        decimal expectedAmount,
+        int credentialId,
+        Guid idempotencyKey,
+        CancellationToken ct = default)
+    {
+        MutationKey(idempotencyKey);
+        return await InspectOrderForResumeOrRestartAsync(
+            mode, orderId, expectedAmount, credentialId, restartRequested: true, terminationIdempotencyKey: idempotencyKey, ct);
+    }
 
     public async Task<OrderResult> CreateOrderWithCredentialAsync(string mode, decimal amount, string orderId, string customerId,
         string customerPhone, Guid idempotencyKey, int credentialId,

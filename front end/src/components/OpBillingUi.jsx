@@ -867,7 +867,15 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
       setNotice('Cashfree payment link created. Share it with the customer or verify after payment.');
       return;
     }
-    const localOrderId = response?.localOrderId ?? response?.order?.localOrderId ?? response?.checkout?.localOrderId;
+    const localOrderId = String(
+      response?.localOrderId ??
+      response?.LocalOrderId ??
+      response?.order?.localOrderId ??
+      response?.order?.LocalOrderId ??
+      response?.checkout?.localOrderId ??
+      response?.checkout?.LocalOrderId ??
+      ''
+    ).trim();
     if (!localOrderId) throw new Error('The backend did not return a local order ID. Check invoice status before trying again.');
     setOrder({ kind, localOrderId, response: attempt.response, amount: selectedAmount });
     await loadOrders();

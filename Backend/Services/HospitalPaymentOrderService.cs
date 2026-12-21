@@ -421,7 +421,11 @@ public sealed class HospitalPaymentOrderService
 
                 var (balance, balanceError) = await CalculateInvoiceBalanceAsync(hospitalId, bill, ct);
                 if (balanceError != null)
+                {
+                    await reservation.RollbackAsync(CancellationToken.None);
+                    _db.ChangeTracker.Clear();
                     return balanceError;
+                }
 
                 available = balance!.Available;
                 var requestedAmount = amount ?? available;
@@ -434,6 +438,7 @@ public sealed class HospitalPaymentOrderService
                     {
                         if (!qr)
                         {
+                            await reservation.RollbackAsync(CancellationToken.None);
                             _db.ChangeTracker.Clear();
                             return ReuseExistingOrder(
                                 hospitalId,
@@ -445,6 +450,8 @@ public sealed class HospitalPaymentOrderService
 
                         if (compatibleOrder.Amount > balance.Outstanding)
                         {
+                            await reservation.RollbackAsync(CancellationToken.None);
+                            _db.ChangeTracker.Clear();
                             return new ConflictObjectResult(new
                             {
                                 message = "Existing order exceeds current outstanding invoice balance.",
@@ -467,6 +474,8 @@ public sealed class HospitalPaymentOrderService
                 {
                     if (available <= 0)
                     {
+                        await reservation.RollbackAsync(CancellationToken.None);
+                        _db.ChangeTracker.Clear();
                         return new ConflictObjectResult(new
                         {
                             message =
@@ -483,6 +492,8 @@ public sealed class HospitalPaymentOrderService
                         charge > available ||
                         decimal.Round(charge, 2) != charge)
                     {
+                        await reservation.RollbackAsync(CancellationToken.None);
+                        _db.ChangeTracker.Clear();
                         return new BadRequestObjectResult(new
                         {
                             message =
@@ -601,10 +612,19 @@ public sealed class HospitalPaymentOrderService
         {
             _db.ChangeTracker.Clear();
             var inner = ex.InnerException;
-            var mySqlEx = ex as MySqlConnector.MySqlException ?? inner as MySqlConnector.MySqlException;
+            var baseEx = ex.GetBaseException();
+            MySqlConnector.MySqlException? mySqlEx = null;
+            for (var cur = ex; cur != null; cur = cur.InnerException)
+            {
+                if (cur is MySqlConnector.MySqlException found)
+                {
+                    mySqlEx = found;
+                    break;
+                }
+            }
             _logger.LogError(ex,
-                "Failed to reserve hospital Cashfree payment order before gateway call. HospitalId={HospitalId}, BillingId={BillingId}, AppointmentId={AppointmentId}, ErrorType={ErrorType}, InnerErrorType={InnerErrorType}, MySqlNumber={MySqlNumber}",
-                hospitalId, bill.Id, appointmentId, ex.GetType().Name, inner?.GetType().Name, mySqlEx?.Number);
+                "Failed to reserve hospital Cashfree payment order before gateway call. HospitalId={HospitalId}, BillingId={BillingId}, AppointmentId={AppointmentId}, ErrorType={ErrorType}, InnerErrorType={InnerErrorType}, BaseErrorType={BaseErrorType}, MySqlNumber={MySqlNumber}, MySqlSqlState={MySqlSqlState}, BaseErrorMessage={BaseErrorMessage}",
+                hospitalId, bill.Id, appointmentId, ex.GetType().Name, inner?.GetType().Name, baseEx.GetType().Name, mySqlEx?.Number, mySqlEx?.SqlState, baseEx.Message);
             return new ObjectResult(new
             {
                 message = "Unable to reserve hospital payment order. Check server logs before retrying."
@@ -891,13 +911,20 @@ public sealed class HospitalPaymentOrderService
             {
                 message =
                     "This payment attempt is no longer pending. " +
-                    "Check the existing payment status before starting another attempt."
+                    "Check the existing payment status before starting another attempt.",
+                previous.LocalOrderId,
+                status = previous.Status
             });
         }
 
         if (previous.CashfreeCredentialId == null ||
             string.IsNullOrWhiteSpace(previous.PaymentSessionId))
-            return new ConflictObjectResult(new { message = "Cashfree session is unavailable. Reconcile the order." });
+            return new ConflictObjectResult(new
+            {
+                message = "Cashfree session is unavailable. Reconcile the order.",
+                previous.LocalOrderId,
+                status = previous.Status
+            });
 
         return new OkObjectResult(new
         {

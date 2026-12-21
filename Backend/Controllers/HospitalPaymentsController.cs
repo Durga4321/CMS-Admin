@@ -504,12 +504,23 @@ public sealed class HospitalPaymentsController : ControllerBase
     public async Task<IActionResult> Verify([FromBody] VerifyCashfreePaymentRequest dto, CancellationToken ct)
     {
         if (HospitalId <= 0) return Forbid();
-        if (dto == null || string.IsNullOrWhiteSpace(dto.LocalOrderId)) return BadRequest();
-        var order = await _db.HospitalPaymentOrders.AsNoTracking().SingleOrDefaultAsync(x => x.LocalOrderId == dto.LocalOrderId && x.HospitalId == HospitalId, ct);
-        if (order == null) return NotFound();
+        if (dto == null || string.IsNullOrWhiteSpace(dto.LocalOrderId))
+            return BadRequest(new { message = "Valid LocalOrderId is required." });
+
+        var localOrderId = dto.LocalOrderId.Trim();
+        if (localOrderId.Length > 80)
+            return BadRequest(new { message = "Invalid LocalOrderId." });
+
+        var paymentId = string.IsNullOrWhiteSpace(dto.CashfreePaymentId)
+            ? null
+            : dto.CashfreePaymentId.Trim();
+
+        var order = await _db.HospitalPaymentOrders.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.LocalOrderId == localOrderId && x.HospitalId == HospitalId, ct);
+        if (order == null) return NotFound(new { message = "Payment order not found." });
         var bill = await _db.Billings.AsNoTracking().SingleOrDefaultAsync(x => x.Id == order.BillingId && x.HospitalId == HospitalId, ct);
         if (bill == null || !CanAccessBill(bill) || bill.BranchId != order.BranchId || bill.PatientId != order.PatientId) return Forbid();
-        return await VerifyOrderAsync(order, dto.CashfreePaymentId, ct);
+        return await VerifyOrderAsync(order, paymentId, ct);
     }
 
     private static bool ValidId(string? id) => !string.IsNullOrWhiteSpace(id) &&

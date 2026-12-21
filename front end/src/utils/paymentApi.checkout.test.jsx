@@ -223,4 +223,41 @@ describe("Cashfree checkout domain safety & mobile uniqueness guards", () => {
     expect(calledUrls.some((url) => url.endsWith("/api/admins"))).toBe(false);
     expect(calledUrls.some((url) => url.endsWith("/api/users"))).toBe(false);
   });
+
+  it("extracts nested and PascalCase LocalOrderId safely for verification", () => {
+    expect(
+      readCheckoutOrder({
+        data: {
+          order: { LocalOrderId: "  loc-nested-77  " },
+          paymentSessionId: "sess_nested_1",
+          mode: "Live",
+        },
+      })
+    ).toEqual({
+      localOrderId: "loc-nested-77",
+      options: { paymentSessionId: "sess_nested_1", mode: "production" },
+    });
+  });
+
+  it("sends restart=true query parameter only when explicit subscription payment restart is requested", async () => {
+    const { resumeCmsSubscriptionPayment } = await import("./paymentApi");
+    const fetchSpy = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ orderId: "cms-restarted-1", paymentSessionId: "sess_r_1", mode: "Live", reusedExistingOrder: false }),
+    });
+    const prevFetch = global.fetch;
+    global.fetch = fetchSpy;
+    localStorage.setItem("token", makeJwtWithRole("Admin"));
+    try {
+      await resumeCmsSubscriptionPayment(4);
+      await resumeCmsSubscriptionPayment(4, { restart: true });
+    } finally {
+      global.fetch = prevFetch;
+    }
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(String(fetchSpy.mock.calls[0][0])).toMatch(/\/cms\/subscription-payments\/4\/resume$/);
+    expect(String(fetchSpy.mock.calls[1][0])).toMatch(/\/cms\/subscription-payments\/4\/resume\?restart=true$/);
+  });
 });

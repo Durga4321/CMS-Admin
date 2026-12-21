@@ -2726,22 +2726,46 @@ public class BillingController : ControllerBase
                 .Where(x => x.HospitalId == HospitalId && x.Transaction.BillingId == bill.Id && x.Status == "Lost")
                 .SumAsync(x => (decimal?)x.Amount) ?? 0m;
             if (alreadyCollected < 0m || refunded < 0m || lostDisputes < 0m || refunded + lostDisputes > alreadyCollected)
+            {
+                await tx.RollbackAsync();
+                _context.ChangeTracker.Clear();
                 return Conflict(new { message = "Invoice ledger requires reconciliation." });
+            }
             var reserved = await GetReservedPaymentAmountAsync(bill.Id);
             if (!reserved.HasValue)
+            {
+                await tx.RollbackAsync();
+                _context.ChangeTracker.Clear();
                 return Conflict(new { message = "Existing payment reservations or ledgers require reconciliation." });
+            }
             var outstanding = Math.Max(0m, bill.TotalAmount - alreadyCollected + refunded + lostDisputes);
             var available = Math.Max(0m, outstanding - reserved.Value);
             if (available <= 0m)
+            {
+                await tx.RollbackAsync();
+                _context.ChangeTracker.Clear();
                 return Conflict(new { message = "No unreserved invoice balance is available.", outstandingAmount = outstanding, reservedAmount = reserved.Value, availableAmount = available });
+            }
             var amountToCollect = dto.Amount ?? available;
             if (amountToCollect <= 0m || decimal.Round(amountToCollect, 2) != amountToCollect)
+            {
+                await tx.RollbackAsync();
+                _context.ChangeTracker.Clear();
                 return BadRequest(new { message = "Payment amount must be positive with at most two decimal places." });
+            }
             if (amountToCollect > available)
+            {
+                await tx.RollbackAsync();
+                _context.ChangeTracker.Clear();
                 return Conflict(new { message = "Payment exceeds unreserved balance. Reconcile existing QR, checkout or payment links first.", outstandingAmount = outstanding, reservedAmount = reserved.Value, availableAmount = available });
+            }
             if (normalizedMethod != "Cash" && !string.IsNullOrEmpty(reference) && await _context.BillingPaymentTransactions.AnyAsync(x =>
                 x.HospitalId == HospitalId && x.PaymentMethod == normalizedMethod && x.ReferenceNumber == reference && x.Status == "Paid"))
+            {
+                await tx.RollbackAsync();
+                _context.ChangeTracker.Clear();
                 return Conflict(new { message = "This payment reference has already been recorded." });
+            }
             var mixed = await _context.BillingPaymentTransactions.AnyAsync(x => x.HospitalId == HospitalId &&
                 x.BillingId == bill.Id && x.Status == "Paid" && x.PaymentMethod != normalizedMethod);
 
@@ -2811,10 +2835,19 @@ public class BillingController : ControllerBase
         {
             _context.ChangeTracker.Clear();
             var inner = ex.InnerException;
-            var mySqlEx = ex as MySqlConnector.MySqlException ?? inner as MySqlConnector.MySqlException;
+            var baseEx = ex.GetBaseException();
+            MySqlConnector.MySqlException? mySqlEx = null;
+            for (var cur = ex; cur != null; cur = cur.InnerException)
+            {
+                if (cur is MySqlConnector.MySqlException found)
+                {
+                    mySqlEx = found;
+                    break;
+                }
+            }
             _logger.LogError(ex,
-                "Unexpected error recording payment for invoice. HospitalId={HospitalId}, BillId={BillId}, ErrorType={ErrorType}, InnerErrorType={InnerErrorType}, MySqlNumber={MySqlNumber}",
-                HospitalId, billId, ex.GetType().Name, inner?.GetType().Name, mySqlEx?.Number);
+                "Unexpected error recording payment for invoice. HospitalId={HospitalId}, BillId={BillId}, ErrorType={ErrorType}, InnerErrorType={InnerErrorType}, BaseErrorType={BaseErrorType}, MySqlNumber={MySqlNumber}, MySqlSqlState={MySqlSqlState}, BaseErrorMessage={BaseErrorMessage}",
+                HospitalId, billId, ex.GetType().Name, inner?.GetType().Name, baseEx.GetType().Name, mySqlEx?.Number, mySqlEx?.SqlState, baseEx.Message);
             return StatusCode(500, new { message = "An internal server error occurred while recording invoice payment. Please check the backend logs." });
         }
     }
