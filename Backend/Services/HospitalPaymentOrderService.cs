@@ -741,12 +741,27 @@ public sealed class HospitalPaymentOrderService
                 var keyBytes = System.Security.Cryptography.SHA256.HashData(
                     System.Text.Encoding.UTF8.GetBytes(attemptSeed));
                 var qrAttemptKey = new Guid(keyBytes.AsSpan(0, 16));
-                // Cashfree PG 2023-08-01 requires UPI QR transaction_expiry_time between 1 and 3 minutes.
-                var minQrExpiry = DateTimeOffset.UtcNow.AddMinutes(1);
-                var qrExpiry = DateTimeOffset.UtcNow.AddMinutes(2);
-                if (qrExpiry > remoteExpiry) qrExpiry = remoteExpiry;
-                if (qrExpiry <= minQrExpiry)
-                    throw new InvalidOperationException("Cashfree order expiry is too soon to generate a dynamic UPI QR.");
+                // Cashfree PG 2023-08-01 dynamic UPI QR allows optional transaction_expiry_time
+                // between 5 minutes and 5 days; omit it when less than 5 minutes remain on the order.
+                var minOrderRemaining = DateTimeOffset.UtcNow.AddMinutes(1);
+                if (remoteExpiry <= minOrderRemaining)
+                {
+                    if (previousOrderStatus != null)
+                    {
+                        await RestoreReusedOrderStatusAsync(
+                            hospitalId, order.Id, expectedGatewayPaymentId, previousOrderStatus, ct);
+                    }
+                    return new ConflictObjectResult(new
+                    {
+                        message = "The existing Cashfree order is about to expire. Cancel it and generate a new UPI QR.",
+                        order.LocalOrderId,
+                        status = previousOrderStatus ?? order.Status
+                    });
+                }
+
+                DateTimeOffset? qrExpiry = remoteExpiry >= DateTimeOffset.UtcNow.AddMinutes(5)
+                    ? (remoteExpiry < DateTimeOffset.UtcNow.AddMinutes(10) ? remoteExpiry : DateTimeOffset.UtcNow.AddMinutes(10))
+                    : null;
 
                 HospitalCashfreeGatewayService.DynamicQrResult result;
                 try
@@ -754,6 +769,62 @@ public sealed class HospitalPaymentOrderService
                     result = await _gateway.CreateDynamicQrAsync(hospitalId, order.Mode,
                         order.GatewayOrderId!, charge, order.CashfreeCredentialId.Value,
                         qrAttemptKey, qrExpiry, desktopBrowser!, desktopOs!, ct);
+                }
+                catch (HospitalCashfreeGatewayService.CashfreeGatewayException cfEx) when (cfEx.IsClientRejection)
+                {
+                    var recoveredStatus = previousOrderStatus is "Pending" or "QrIssued" or "Expired" or "Failed"
+                        ? previousOrderStatus
+                        : "Failed";
+                    await RestoreReusedOrderStatusAsync(
+                        hospitalId, order.Id, expectedGatewayPaymentId, recoveredStatus, ct);
+                    _db.Entry(order).State = EntityState.Detached;
+
+                    _logger.LogWarning(
+                        cfEx,
+                        "Cashfree rejected dynamic UPI QR request. HospitalId={HospitalId}, BillingId={BillingId}, LocalOrderId={LocalOrderId}, Endpoint={Endpoint}, HttpStatus={HttpStatus}, GatewayCode={GatewayCode}, GatewayType={GatewayType}, GatewayMessage={GatewayMessage}, RequestId={RequestId}",
+                        hospitalId, bill.Id, order.LocalOrderId, cfEx.Endpoint, cfEx.HttpStatusCode,
+                        cfEx.GatewayCode, cfEx.GatewayType, cfEx.GatewayMessage, cfEx.GatewayRequestId);
+
+                    if (cfEx.IsS2SOrQrPermissionError)
+                    {
+                        return new ObjectResult(new
+                        {
+                            code = "CASHFREE_S2S_QR_NOT_ENABLED",
+                            message = "Cashfree rejected dynamic UPI QR generation because Server-to-Server (S2S) or dynamic UPI QR permission is not enabled on this hospital merchant account. Use Cashfree Checkout (Card / Net Banking), Payment Link, or Manual Cash, or request S2S Dynamic UPI QR activation from Cashfree Support.",
+                            order.LocalOrderId,
+                            status = recoveredStatus,
+                            requiresMerchantConfiguration = true,
+                            gatewayHttpStatus = cfEx.HttpStatusCode,
+                            gatewayErrorCode = cfEx.GatewayCode,
+                            gatewayErrorType = cfEx.GatewayType,
+                            gatewayMessage = cfEx.GatewayMessage,
+                            gatewayRequestId = cfEx.GatewayRequestId,
+                            canCancelOrder = true
+                        })
+                        {
+                            StatusCode = 422
+                        };
+                    }
+
+                    return new ObjectResult(new
+                    {
+                        code = "CASHFREE_GATEWAY_REJECTED",
+                        message = !string.IsNullOrWhiteSpace(cfEx.GatewayMessage)
+                            ? $"Cashfree rejected UPI QR generation ({cfEx.GatewayCode ?? $"HTTP {cfEx.HttpStatusCode}"}): {cfEx.GatewayMessage}"
+                            : $"Cashfree rejected UPI QR generation (HTTP {cfEx.HttpStatusCode}). Check payment status or cancel the unpaid request before retrying.",
+                        order.LocalOrderId,
+                        status = recoveredStatus,
+                        requiresMerchantConfiguration = false,
+                        gatewayHttpStatus = cfEx.HttpStatusCode,
+                        gatewayErrorCode = cfEx.GatewayCode,
+                        gatewayErrorType = cfEx.GatewayType,
+                        gatewayMessage = cfEx.GatewayMessage,
+                        gatewayRequestId = cfEx.GatewayRequestId,
+                        canCancelOrder = true
+                    })
+                    {
+                        StatusCode = 422
+                    };
                 }
                 catch (InvalidOperationException ex) when (
                     ex.Message.StartsWith("Existing payment attempt", StringComparison.Ordinal) ||
@@ -833,6 +904,65 @@ public sealed class HospitalPaymentOrderService
             _db.Entry(order).State = EntityState.Detached;
             throw;
         }
+        catch (HospitalCashfreeGatewayService.CashfreeGatewayException cfEx)
+        {
+            _db.Entry(order).State = EntityState.Detached;
+            _logger.LogWarning(
+                cfEx,
+                "Cashfree hospital order error. HospitalId={HospitalId}, BillingId={BillingId}, LocalOrderId={LocalOrderId}, Endpoint={Endpoint}, HttpStatus={HttpStatus}, GatewayCode={GatewayCode}, GatewayType={GatewayType}, GatewayMessage={GatewayMessage}, RequestId={RequestId}",
+                hospitalId, bill.Id, order.LocalOrderId, cfEx.Endpoint, cfEx.HttpStatusCode,
+                cfEx.GatewayCode, cfEx.GatewayType, cfEx.GatewayMessage, cfEx.GatewayRequestId);
+
+            if (cfEx.IsClientRejection)
+            {
+                var updatedStatus = order.Status;
+                if (!reusedExistingOrder && order.Status == "Creating" &&
+                    string.IsNullOrWhiteSpace(order.PaymentSessionId) &&
+                    string.IsNullOrWhiteSpace(order.CfOrderId) &&
+                    string.IsNullOrWhiteSpace(order.GatewayPaymentId))
+                {
+                    await _db.HospitalPaymentOrders
+                        .Where(x => x.Id == order.Id && x.HospitalId == hospitalId &&
+                            x.Status == "Creating" && x.GatewayPaymentId == null)
+                        .ExecuteUpdateAsync(setters => setters
+                            .SetProperty(x => x.Status, "Failed"), ct);
+                    updatedStatus = "Failed";
+                }
+
+                return new ObjectResult(new
+                {
+                    code = "CASHFREE_GATEWAY_REJECTED",
+                    message = !string.IsNullOrWhiteSpace(cfEx.GatewayMessage)
+                        ? $"Cashfree rejected the payment request ({cfEx.GatewayCode ?? $"HTTP {cfEx.HttpStatusCode}"}): {cfEx.GatewayMessage}"
+                        : $"Cashfree rejected the payment request (HTTP {cfEx.HttpStatusCode}). Check payment status or cancel before retrying.",
+                    order.LocalOrderId,
+                    status = updatedStatus,
+                    gatewayHttpStatus = cfEx.HttpStatusCode,
+                    gatewayErrorCode = cfEx.GatewayCode,
+                    gatewayErrorType = cfEx.GatewayType,
+                    gatewayMessage = cfEx.GatewayMessage,
+                    gatewayRequestId = cfEx.GatewayRequestId,
+                    canCancelOrder = true
+                })
+                {
+                    StatusCode = 422
+                };
+            }
+
+            return new ObjectResult(new
+            {
+                message =
+                    "Payment order or QR creation could not be confirmed. " +
+                    "Check the payment status before retrying.",
+                order.LocalOrderId,
+                gatewayHttpStatus = cfEx.HttpStatusCode,
+                gatewayErrorCode = cfEx.GatewayCode,
+                gatewayRequestId = cfEx.GatewayRequestId
+            })
+            {
+                StatusCode = 502
+            };
+        }
         catch (Exception ex)
         {
             // The remote Cashfree order might have been created
@@ -896,9 +1026,11 @@ public sealed class HospitalPaymentOrderService
         if (qr)
             return new ConflictObjectResult(new
             {
-                message = "QR attempt already exists. Check its status before starting another attempt.",
+                message = "QR attempt already exists. Check its status or cancel it before starting another attempt.",
                 previous.LocalOrderId,
-                status = previous.Status
+                status = previous.Status,
+                canVerify = previous.Status is "Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed",
+                canCancelOrder = IsCancellableOrder(previous)
             });
 
         if (previous.Status != "Pending" ||
@@ -1402,9 +1534,12 @@ public sealed class HospitalPaymentOrderService
                 System.Text.Encoding.UTF8.GetBytes("cancel-order:" + orderSnapshot.LocalOrderId));
             var cancelKey = new Guid(keyBytes.AsSpan(0, 16));
 
+            var allowNotFoundOrder = orderSnapshot.Status == "Creating" ||
+                (orderSnapshot.Status == "Failed" && string.IsNullOrWhiteSpace(orderSnapshot.PaymentSessionId));
+
             await _gateway.TerminateOrderAsync(
                 hospitalId, orderSnapshot.Mode, orderSnapshot.GatewayOrderId,
-                orderSnapshot.CashfreeCredentialId.Value, cancelKey, ct);
+                orderSnapshot.CashfreeCredentialId.Value, cancelKey, ct, allowNotFoundOrder);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1500,5 +1635,5 @@ public sealed class HospitalPaymentOrderService
                 .SetProperty(x => x.Status, restoredStatus), ct);
 
     private static bool IsCancellableOrder(HospitalPaymentOrder order) =>
-        order.Status is "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed";
+        order.Status is "Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed";
 }

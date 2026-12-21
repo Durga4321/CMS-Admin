@@ -139,11 +139,22 @@ internal sealed class StubHttpMessageHandler : HttpMessageHandler
         // Intentionally kept alive across multiple CreateClient("CashfreePG").Dispose() calls.
     }
 
-    public static HttpResponseMessage Json(object payload, HttpStatusCode status = HttpStatusCode.OK)
-        => new(status)
+    public static HttpResponseMessage Json(
+        object payload,
+        HttpStatusCode status = HttpStatusCode.OK,
+        Dictionary<string, string>? headers = null)
+    {
+        var msg = new HttpResponseMessage(status)
         {
             Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
         };
+        if (headers != null)
+        {
+            foreach (var (key, value) in headers)
+                msg.Headers.TryAddWithoutValidation(key, value);
+        }
+        return msg;
+    }
 }
 
 internal sealed class StubHttpClientFactory : IHttpClientFactory
@@ -391,6 +402,24 @@ internal sealed class TestCmsFixture : IDisposable
             sp.GetRequiredService<HospitalPaymentOrderService>(),
             sp.GetRequiredService<HospitalPaymentAllocationService>(),
             sp.GetRequiredService<ILogger<HospitalPaymentsController>>());
+        if (user != null)
+        {
+            controller.ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext { User = user }
+            };
+        }
+        return controller;
+    }
+
+    public static HospitalPaymentQrsController CreateHospitalPaymentQrsController(
+        IServiceProvider sp,
+        ClaimsPrincipal? user = null)
+    {
+        var controller = new HospitalPaymentQrsController(
+            sp.GetRequiredService<AppDbContext>(),
+            sp.GetRequiredService<PaymentMerchantRouter>(),
+            sp.GetRequiredService<HospitalPaymentOrderService>());
         if (user != null)
         {
             controller.ControllerContext = new ControllerContext
