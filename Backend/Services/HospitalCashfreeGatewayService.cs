@@ -41,36 +41,9 @@ public sealed class HospitalCashfreeGatewayService
         public string? GatewayType { get; }
         public string? GatewayMessage { get; }
         public string? GatewayRequestId { get; }
-        public bool IsOrderPay { get; }
 
         public bool IsClientRejection =>
             HttpStatusCode is >= 400 and < 500 and not 408 and not 429;
-
-        public bool IsS2SOrQrPermissionError
-        {
-            get
-            {
-                if (!IsOrderPay && !string.Equals(Endpoint, "orders/sessions", StringComparison.OrdinalIgnoreCase))
-                    return false;
-
-                if (HttpStatusCode == 403)
-                    return true;
-
-                if (HttpStatusCode is not (400 or 401 or 422))
-                    return false;
-
-                var combined = $"{GatewayCode} {GatewayType} {GatewayMessage}".ToLowerInvariant();
-                return combined.Contains("s2s") ||
-                       combined.Contains("seamless") ||
-                       combined.Contains("qrcode") ||
-                       combined.Contains("not enabled") ||
-                       combined.Contains("not_enabled") ||
-                       combined.Contains("not activated") ||
-                       combined.Contains("not allowed") ||
-                       combined.Contains("permission") ||
-                       combined.Contains("feature");
-            }
-        }
 
         public CashfreeGatewayException(
             int httpStatusCode,
@@ -79,7 +52,6 @@ public sealed class HospitalCashfreeGatewayService
             string? gatewayType,
             string? gatewayMessage,
             string? gatewayRequestId,
-            bool isOrderPay,
             string message)
             : base(message)
         {
@@ -89,7 +61,6 @@ public sealed class HospitalCashfreeGatewayService
             GatewayType = gatewayType;
             GatewayMessage = gatewayMessage;
             GatewayRequestId = gatewayRequestId;
-            IsOrderPay = isOrderPay;
         }
     }
 
@@ -160,8 +131,7 @@ public sealed class HospitalCashfreeGatewayService
 
     private async Task<JsonElement> SendAsync(CashfreeMerchantCredential c,
         HttpMethod method, string path, object? body, Guid? idempotencyKey,
-        CancellationToken ct, bool orderPay = false, string? browser = null, string? os = null,
-        string apiVersion = ApiVersion)
+        CancellationToken ct, string apiVersion = ApiVersion)
     {
         var baseUrl = PaymentModePolicy.GetGatewayBaseUrl(c.Mode);
         using var client = _factory.CreateClient("CashfreePG");
@@ -169,17 +139,8 @@ public sealed class HospitalCashfreeGatewayService
         var clientRequestId = Guid.NewGuid().ToString("N");
         request.Headers.Add("x-api-version", apiVersion);
         request.Headers.TryAddWithoutValidation("x-request-id", clientRequestId);
-        if (!orderPay)
-        {
-            request.Headers.Add("x-client-id", _store.DecryptAppId(c.EncryptedAppId));
-            request.Headers.Add("x-client-secret", _store.DecryptSecretKey(c.EncryptedSecretKey));
-        }
-        else
-        {
-            request.Headers.Add("x-client-device", "desktop");
-            request.Headers.Add("x-client-os", os!);
-            request.Headers.Add("x-client-browser", browser!);
-        }
+        request.Headers.Add("x-client-id", _store.DecryptAppId(c.EncryptedAppId));
+        request.Headers.Add("x-client-secret", _store.DecryptSecretKey(c.EncryptedSecretKey));
         if (idempotencyKey.HasValue) request.Headers.Add("x-idempotency-key", idempotencyKey.Value.ToString());
         if (body != null) request.Content = new StringContent(JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json");
         using var response = await client.SendAsync(request, ct);
@@ -234,7 +195,6 @@ public sealed class HospitalCashfreeGatewayService
                 type,
                 msg,
                 gatewayRequestId,
-                orderPay,
                 $"Cashfree request failed (HTTP {(int)response.StatusCode}){detail}. Reconcile uncertain mutations before retrying.");
         }
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
@@ -398,113 +358,6 @@ public sealed class HospitalCashfreeGatewayService
         return Text(order, "order_status") == "PAID" && Text(order, "order_currency") == "INR" &&
             order.GetProperty("order_amount").GetDecimal() == expectedAmount &&
             p.Captured && p.Currency == "INR" && p.Amount == expectedAmount;
-    }
-
-    // Order-backed dynamic UPI QR. The caller must persist a stable attempt key,
-    // authorize the invoice and serialize initiation for this local order.
-    // Never create a replacement attempt automatically after an uncertain response.
-    public sealed record DynamicQrResult(string GatewayOrderId, string GatewayPaymentId,
-        decimal Amount, string Currency, string Action, JsonElement Data,
-        DateTimeOffset RequestedExpiryUtc);
-
-    private static bool TryReadAmount(JsonElement root, string name, out decimal amount)
-    {
-        amount = 0m;
-        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty(name, out var val))
-            return false;
-        if (val.ValueKind == JsonValueKind.Number)
-            return val.TryGetDecimal(out amount);
-        if (val.ValueKind == JsonValueKind.String)
-            return decimal.TryParse(val.GetString(), NumberStyles.Number, CultureInfo.InvariantCulture, out amount);
-        return false;
-    }
-
-    private static bool HasRenderableQrData(JsonElement data)
-    {
-        if (data.ValueKind != JsonValueKind.Object)
-            return false;
-        if (data.TryGetProperty("url", out var urlEl) && urlEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(urlEl.GetString()))
-            return true;
-        if (data.TryGetProperty("payload", out var payloadEl))
-        {
-            if (payloadEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(payloadEl.GetString()))
-                return true;
-            if (payloadEl.ValueKind == JsonValueKind.Object &&
-                ((payloadEl.TryGetProperty("qrcode", out var q1) && q1.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(q1.GetString())) ||
-                 (payloadEl.TryGetProperty("qrCode", out var q2) && q2.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(q2.GetString()))))
-                return true;
-        }
-        return (data.TryGetProperty("qrcode", out var topQ1) && topQ1.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(topQ1.GetString())) ||
-               (data.TryGetProperty("qrCode", out var topQ2) && topQ2.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(topQ2.GetString()));
-    }
-
-    public async Task<DynamicQrResult> CreateDynamicQrAsync(int hospitalId, string mode,
-        string orderId, decimal expectedAmount, int credentialId, Guid attemptKey,
-        DateTimeOffset? expiresAt, string desktopBrowser, string desktopOs,
-        CancellationToken ct = default)
-    {
-        Amount(expectedAmount); MutationKey(attemptKey); _ = Id(orderId);
-        if (desktopBrowser is not ("chrome" or "edge" or "firefox" or "safari" or "others") ||
-            desktopOs is not ("windows" or "macos" or "linux" or "others"))
-            throw new ArgumentException("Actual desktop browser and OS are required.");
-        if (expiresAt.HasValue && expiresAt.Value <= DateTimeOffset.UtcNow)
-            throw new ArgumentException("QR expiry must be in the future.");
-
-        var c = await ResolveAsync(hospitalId, mode, credentialId, true, ct);
-        var order = await FetchOrderAsync(hospitalId, mode, orderId, credentialId, ct);
-        if (Text(order, "order_status") != "ACTIVE" || Text(order, "order_currency") != "INR" ||
-            order.GetProperty("order_amount").GetDecimal() != expectedAmount)
-            throw new InvalidOperationException("Cashfree order is not eligible for this QR amount.");
-        if (!DateTimeOffset.TryParse(Text(order, "order_expiry_time"), CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal, out var orderExpiry) ||
-            orderExpiry <= DateTimeOffset.UtcNow ||
-            (expiresAt.HasValue && expiresAt.Value > orderExpiry))
-            throw new InvalidOperationException("QR expiry exceeds Cashfree order expiry.");
-
-        // Avoid starting another attempt while the provider has a live or successful payment.
-        // This check is not a substitute for a durable local initiation lock.
-        var payments = await FetchOrderPaymentsAsync(hospitalId, mode, orderId, credentialId, ct);
-        if (payments.EnumerateArray().Any(p => Text(p, "payment_status") is not
-                ("FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID")))
-            throw new InvalidOperationException("Existing payment attempt requires reconciliation before QR generation.");
-
-        // Cashfree PG 2023-08-01 dynamic UPI QR allows optional transaction_expiry_time
-        // between 5 minutes and 5 days in ISO 8601 format (second precision, no 7-digit ticks).
-        string? formattedTxExpiry = null;
-        if (expiresAt.HasValue && expiresAt.Value >= DateTimeOffset.UtcNow.AddMinutes(5).AddSeconds(-2))
-        {
-            formattedTxExpiry = expiresAt.Value.ToUniversalTime()
-                .ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
-        }
-
-        // Use the session from the verified remote order, never an arbitrary client session.
-        var result = await SendAsync(c, HttpMethod.Post, "orders/sessions", new
-        {
-            payment_session_id = Text(order, "payment_session_id"),
-            transaction_expiry_time = formattedTxExpiry,
-            payment_method = new { upi = new { channel = "qrcode" } }
-        }, attemptKey, ct, orderPay: true, browser: desktopBrowser, os: desktopOs);
-
-        var method = result.TryGetProperty("payment_method", out var pmEl) && pmEl.ValueKind == JsonValueKind.String
-            ? pmEl.GetString()
-            : null;
-        var channel = result.TryGetProperty("channel", out var chEl) && chEl.ValueKind == JsonValueKind.String
-            ? chEl.GetString()
-            : null;
-        if (!string.Equals(method, "upi", StringComparison.OrdinalIgnoreCase) ||
-            (!string.IsNullOrWhiteSpace(channel) && !string.Equals(channel, "qrcode", StringComparison.OrdinalIgnoreCase)) ||
-            !TryReadAmount(result, "payment_amount", out var paymentAmount) || paymentAmount != expectedAmount ||
-            !result.TryGetProperty("data", out var data) || !HasRenderableQrData(data))
-            throw new InvalidOperationException("QR response mismatch; reconcile before retrying.");
-        var paymentId = Text(result, "cf_payment_id");
-        _ = Id(paymentId);
-        var action = result.TryGetProperty("action", out var actEl) && actEl.ValueKind == JsonValueKind.String &&
-            !string.IsNullOrWhiteSpace(actEl.GetString())
-            ? actEl.GetString()!
-            : "custom";
-        // Keep provider action/data intact. Do not manufacture a UPI URI or assume an image field.
-        return new(orderId, paymentId, expectedAmount, "INR", action,
-            data.Clone(), (expiresAt ?? orderExpiry).ToUniversalTime());
     }
 
     // Fixed amount link transport. Calls Cashfree Hosted Payment Links APIs and verifies

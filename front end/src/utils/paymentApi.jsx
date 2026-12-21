@@ -251,7 +251,7 @@ const readCheckoutOrderMetadata = response => {
     purchaseId: value?.purchaseId ?? checkout?.purchaseId ?? null,
   };
 };
-export const runVerifiedCheckout = async ({ response, verify, load = loadCashfree }) => {
+const prepareCashfreeSdkSession = (response, logPrefix = '[CashfreeCheckout]') => {
   const { options } = readCheckoutOrder(response);
   const metadata = readCheckoutOrderMetadata(response);
   const hasWindow = typeof window !== 'undefined';
@@ -261,7 +261,7 @@ export const runVerifiedCheckout = async ({ response, verify, load = loadCashfre
   const browserProtocol = String(currentLocation?.protocol || '');
 
   if (typeof console !== 'undefined' && typeof console.info === 'function') {
-    console.info('[CashfreeCheckout] Initializing checkout', {
+    console.info(`${logPrefix} Initializing checkout`, {
       origin: browserOrigin || '(unavailable)',
       hostname: browserHostname || '(unavailable)',
       protocol: browserProtocol || '(unavailable)',
@@ -297,13 +297,19 @@ export const runVerifiedCheckout = async ({ response, verify, load = loadCashfre
     typeof console !== 'undefined' &&
     typeof console.warn === 'function'
   ) {
-    console.warn('[CashfreeCheckout] Production checkout origin differs from https://pulseleef.com', {
+    console.warn(`${logPrefix} Production checkout origin differs from https://pulseleef.com`, {
       expectedOrigin: 'https://pulseleef.com',
       actualOrigin: browserOrigin,
       orderId: metadata.orderId,
       localOrderId: metadata.localOrderId,
     });
   }
+
+  return { options, metadata, browserOrigin };
+};
+
+export const runVerifiedCheckout = async ({ response, verify, load = loadCashfree }) => {
+  const { options, metadata, browserOrigin } = prepareCashfreeSdkSession(response, '[CashfreeCheckout]');
 
   const Cashfree = await load();
   const result = await Cashfree({ mode: options.mode }).checkout({ paymentSessionId: options.paymentSessionId, redirectTarget: '_modal' });
@@ -330,6 +336,129 @@ export const runVerifiedCheckout = async ({ response, verify, load = loadCashfre
   }
   // The backend checks Cashfree and allocates the payment; SDK completion is not proof of payment.
   return verify({});
+};
+
+export const runVerifiedUpiQrElement = async ({
+  response,
+  mountTarget,
+  onController,
+  onReady,
+  onQrDisplayed,
+  verify,
+  load = loadCashfree,
+  size = '220px',
+}) => {
+  const { options, metadata, browserOrigin } = prepareCashfreeSdkSession(response, '[CashfreeElementsQR]');
+  if (!mountTarget) {
+    throw new Error('QR display container is not ready.');
+  }
+
+  const Cashfree = await load();
+  const cashfree = Cashfree({ mode: options.mode });
+  if (typeof cashfree?.create !== 'function' || typeof cashfree?.pay !== 'function') {
+    throw new Error('Cashfree Elements SDK (upiQr) is unavailable. Reload the page before retrying.');
+  }
+
+  const upiQr = cashfree.create('upiQr', {
+    values: { size },
+  });
+
+  let disposed = false;
+  let readySettled = false;
+  let rejectReadyRef = null;
+  const destroy = () => {
+    disposed = true;
+    if (!readySettled && rejectReadyRef) {
+      readySettled = true;
+      const cancelError = new Error('Cashfree UPI QR component unmounted.');
+      cancelError.aborted = true;
+      rejectReadyRef(cancelError);
+    }
+    try {
+      upiQr?.destroy?.();
+    } catch {
+      try {
+        upiQr?.unmount?.();
+      } catch {
+        // Ignore teardown errors when DOM node is already removed.
+      }
+    }
+  };
+  onController?.({ destroy });
+
+  const readyPromise = new Promise((resolve, reject) => {
+    rejectReadyRef = reject;
+    const onLoadError = (data) => {
+      if (readySettled) return;
+      readySettled = true;
+      const errObj = data?.error || data || {};
+      const err = new Error(errObj?.message || 'Cashfree UPI QR element failed to load.');
+      err.code = errObj?.code ?? null;
+      err.gatewayError = errObj;
+      reject(err);
+    };
+    const onReadyEvent = (data) => {
+      if (readySettled) return;
+      readySettled = true;
+      onReady?.(data);
+      resolve(data);
+    };
+
+    if (typeof upiQr.on === 'function') {
+      upiQr.on('loaderror', onLoadError);
+      upiQr.on('ready', onReadyEvent);
+      upiQr.on('paymentrequested', (data) => {
+        if (!disposed) onQrDisplayed?.(data);
+      });
+    } else {
+      readySettled = true;
+      resolve();
+    }
+
+    upiQr.mount(mountTarget);
+  });
+
+  await readyPromise;
+  if (disposed) return null;
+
+  let payResult;
+  try {
+    payResult = await cashfree.pay({
+      paymentMethod: upiQr,
+      paymentSessionId: options.paymentSessionId,
+      redirect: 'if_required',
+    });
+  } catch (failure) {
+    payResult = failure && typeof failure === 'object'
+      ? (failure.error ? failure : { error: failure })
+      : { error: { message: 'Cashfree UPI QR payment could not be initiated.' } };
+  }
+
+  if (disposed) return null;
+
+  const payError = payResult?.error;
+  if (payError) {
+    if (typeof console !== 'undefined' && typeof console.error === 'function') {
+      console.error('[CashfreeElementsQR] Payment failed', {
+        origin: browserOrigin || '(unavailable)',
+        mode: options.mode,
+        orderId: metadata.orderId,
+        localOrderId: metadata.localOrderId,
+        code: payError.code ?? null,
+        type: payError.type ?? null,
+        message: payError.message ?? null,
+      });
+    }
+    const err = new Error(payError.message || 'UPI QR payment could not be completed. Check payment status before retrying.');
+    err.code = payError.code ?? null;
+    err.gatewayError = payError;
+    throw err;
+  }
+
+  if (payResult?.paymentDetails) {
+    return verify({});
+  }
+  return payResult ?? null;
 };
 
 

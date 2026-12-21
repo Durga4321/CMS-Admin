@@ -1,4 +1,4 @@
-import { readCheckoutOrder, runVerifiedCheckout } from "./paymentApi";
+import { readCheckoutOrder, runVerifiedCheckout, runVerifiedUpiQrElement } from "./paymentApi";
 import { validateUniqueMobileNumber } from "./mobileUniqueness";
 
 function makeJwtWithRole(role) {
@@ -259,5 +259,186 @@ describe("Cashfree checkout domain safety & mobile uniqueness guards", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(String(fetchSpy.mock.calls[0][0])).toMatch(/\/cms\/subscription-payments\/4\/resume$/);
     expect(String(fetchSpy.mock.calls[1][0])).toMatch(/\/cms\/subscription-payments\/4\/resume\?restart=true$/);
+  });
+
+  it("redirects away from www.pulseleef.com and http://pulseleef.com before mounting Cashfree Elements upiQr", async () => {
+    const replaceWww = jest.fn();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      writable: true,
+      value: {
+        hostname: "www.pulseleef.com",
+        pathname: "/reception/billing",
+        search: "?bill=43",
+        hash: "",
+        replace: replaceWww,
+      },
+    });
+    const loadMock = jest.fn();
+    const verifyMock = jest.fn();
+    const mountTarget = document.createElement("div");
+
+    await expect(
+      runVerifiedUpiQrElement({
+        response: { localOrderId: "loc-qr-www", paymentSessionId: "sess_qr_live", mode: "Live" },
+        mountTarget,
+        verify: verifyMock,
+        load: loadMock,
+      })
+    ).rejects.toThrow(/https:\/\/pulseleef\.com/i);
+    expect(replaceWww).toHaveBeenCalledWith("https://pulseleef.com/reception/billing?bill=43");
+    expect(loadMock).not.toHaveBeenCalled();
+
+    const replaceHttp = jest.fn();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      writable: true,
+      value: {
+        origin: "http://pulseleef.com",
+        protocol: "http:",
+        hostname: "pulseleef.com",
+        pathname: "/reception/billing",
+        search: "",
+        hash: "",
+        replace: replaceHttp,
+      },
+    });
+    await expect(
+      runVerifiedUpiQrElement({
+        response: { localOrderId: "loc-qr-http", paymentSessionId: "sess_qr_live", mode: "Live" },
+        mountTarget,
+        verify: verifyMock,
+        load: loadMock,
+      })
+    ).rejects.toThrow(/https:\/\/pulseleef\.com/i);
+    expect(replaceHttp).toHaveBeenCalledWith("https://pulseleef.com/reception/billing");
+    expect(loadMock).not.toHaveBeenCalled();
+  });
+
+  it("mounts Cashfree Elements upiQr in production on https://pulseleef.com, invokes cashfree.pay, and calls verify without leaking secrets", async () => {
+    const infoSpy = jest.spyOn(console, "info").mockImplementation(() => {});
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      writable: true,
+      value: {
+        origin: "https://pulseleef.com",
+        protocol: "https:",
+        hostname: "pulseleef.com",
+        pathname: "/reception/billing",
+        search: "",
+        hash: "",
+        replace: jest.fn(),
+      },
+    });
+
+    const handlers = {};
+    const element = {
+      mount: jest.fn(() => {
+        Promise.resolve().then(() => handlers.ready?.());
+      }),
+      on: jest.fn((evt, cb) => {
+        handlers[evt] = cb;
+      }),
+      unmount: jest.fn(),
+      destroy: jest.fn(),
+    };
+    const createMock = jest.fn(() => element);
+    const payMock = jest.fn().mockImplementation(async () => {
+      handlers.paymentrequested?.();
+      return { paymentDetails: { paymentMessage: "Finished" } };
+    });
+    const cashfreeFactory = jest.fn(() => ({ create: createMock, pay: payMock }));
+    const verifyMock = jest.fn().mockResolvedValue({ paymentConfirmed: true, status: "Captured" });
+    const onReady = jest.fn();
+    const onQrDisplayed = jest.fn();
+    const mountTarget = document.createElement("div");
+
+    const outcome = await runVerifiedUpiQrElement({
+      response: { localOrderId: "loc-qr-ok", paymentSessionId: "sess_secret_qr_123", mode: "Live" },
+      mountTarget,
+      onReady,
+      onQrDisplayed,
+      verify: verifyMock,
+      load: async () => cashfreeFactory,
+    });
+
+    expect(cashfreeFactory).toHaveBeenCalledWith({ mode: "production" });
+    expect(createMock).toHaveBeenCalledWith("upiQr", { values: { size: "220px" } });
+    expect(element.mount).toHaveBeenCalledWith(mountTarget);
+    expect(payMock).toHaveBeenCalledWith({
+      paymentMethod: element,
+      paymentSessionId: "sess_secret_qr_123",
+      redirect: "if_required",
+    });
+    expect(onReady).toHaveBeenCalled();
+    expect(onQrDisplayed).toHaveBeenCalled();
+    expect(verifyMock).toHaveBeenCalled();
+    expect(outcome).toEqual({ paymentConfirmed: true, status: "Captured" });
+
+    const serializedLogs = JSON.stringify(infoSpy.mock.calls);
+    expect(serializedLogs).not.toContain("sess_secret_qr_123");
+  });
+
+  it("rejects cleanly on Elements upiQr loaderror or pay() error without calling verify", async () => {
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      writable: true,
+      value: {
+        origin: "https://pulseleef.com",
+        protocol: "https:",
+        hostname: "pulseleef.com",
+        pathname: "/reception/billing",
+        search: "",
+        hash: "",
+        replace: jest.fn(),
+      },
+    });
+
+    // Case 1: loaderror emitted during mount
+    const handlersErr = {};
+    const elementErr = {
+      mount: jest.fn(() => {
+        handlersErr.loaderror?.({ error: { message: "Origin not approved for Elements" } });
+      }),
+      on: jest.fn((evt, cb) => {
+        handlersErr[evt] = cb;
+      }),
+      unmount: jest.fn(),
+      destroy: jest.fn(),
+    };
+    const verifyMock = jest.fn();
+
+    await expect(
+      runVerifiedUpiQrElement({
+        response: { localOrderId: "loc-qr-err1", paymentSessionId: "sess_err_1", mode: "Live" },
+        mountTarget: document.createElement("div"),
+        verify: verifyMock,
+        load: async () => () => ({ create: () => elementErr, pay: jest.fn() }),
+      })
+    ).rejects.toThrow(/Origin not approved for Elements/i);
+    expect(verifyMock).not.toHaveBeenCalled();
+
+    // Case 2: cashfree.pay resolves with { error }
+    const handlersPayErr = {};
+    const elementPayErr = {
+      mount: jest.fn(() => handlersPayErr.ready?.()),
+      on: jest.fn((evt, cb) => {
+        handlersPayErr[evt] = cb;
+      }),
+      unmount: jest.fn(),
+      destroy: jest.fn(),
+    };
+    await expect(
+      runVerifiedUpiQrElement({
+        response: { localOrderId: "loc-qr-err2", paymentSessionId: "sess_err_2", mode: "Live" },
+        mountTarget: document.createElement("div"),
+        verify: verifyMock,
+        load: async () => () => ({
+          create: () => elementPayErr,
+          pay: jest.fn().mockResolvedValue({ error: { message: "QR session expired" } }),
+        }),
+      })
+    ).rejects.toThrow(/QR session expired/i);
+    expect(verifyMock).not.toHaveBeenCalled();
   });
 });
