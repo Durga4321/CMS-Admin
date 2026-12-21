@@ -233,10 +233,10 @@ public sealed class HospitalPaymentQrsController : ControllerBase
         }
 
         // =================================================
-        // VALIDATE BROWSER AND OPERATING SYSTEM
+        // OPTIONAL CLIENT ENVIRONMENT METADATA
         //
-        // Browser metadata is supplied by the frontend.
-        // Do not use it for authentication or authorization.
+        // Dynamic UPI QR is rendered via Cashfree Elements
+        // SDK (upiQr), so desktop browser/OS metadata is optional.
         // =================================================
 
         var desktopBrowser =
@@ -245,16 +245,13 @@ public sealed class HospitalPaymentQrsController : ControllerBase
         var desktopOs =
             request.DesktopOs?.Trim();
 
-        if (string.IsNullOrWhiteSpace(desktopBrowser) ||
-            string.IsNullOrWhiteSpace(desktopOs) ||
-            desktopBrowser.Length > 100 ||
-            desktopOs.Length > 100)
+        if ((!string.IsNullOrWhiteSpace(desktopBrowser) && desktopBrowser.Length > 100) ||
+            (!string.IsNullOrWhiteSpace(desktopOs) && desktopOs.Length > 100))
         {
             return BadRequest(new
             {
                 message =
-                    "Valid desktopBrowser and desktopOs " +
-                    "values are required for dynamic QR generation."
+                    "Desktop browser and OS metadata cannot exceed 100 characters."
             });
         }
 
@@ -668,7 +665,7 @@ public sealed class HospitalPaymentQrsController : ControllerBase
         if (await _db.HospitalPaymentLinks.AsNoTracking().AnyAsync(x => x.HospitalPaymentOrderId == order.Id, ct))
             return Conflict(new { status = "ReviewRequired", message = "Use payment link reconciliation." });
         if (order.Status == "Captured") return await GetOrderStatus(localOrderId, ct);
-        if (order.Status is not ("Creating" or "QrInitiating" or "QrIssued" or "Expired" or "Failed"))
+        if (order.Status is not ("Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed"))
             return Conflict(new { status = "ReviewRequired", message = "Order state is not eligible for QR recovery." });
 
         try
@@ -680,13 +677,18 @@ public sealed class HospitalPaymentQrsController : ControllerBase
                     order.GatewayOrderId!, order.CashfreeCredentialId.Value, ct);
             }
             catch (HospitalCashfreeGatewayService.CashfreeGatewayException cfEx) when (
-                cfEx.HttpStatusCode == 404 && order.Status == "Creating")
+                cfEx.HttpStatusCode == 404 &&
+                order.Status is "Creating" or "Failed" &&
+                string.IsNullOrWhiteSpace(order.GatewayPaymentId))
             {
-                await _db.HospitalPaymentOrders
-                    .Where(x => x.Id == order.Id && x.HospitalId == HospitalId &&
-                        x.Status == "Creating" && x.GatewayPaymentId == null)
-                    .ExecuteUpdateAsync(setters => setters
-                        .SetProperty(x => x.Status, "Failed"), ct);
+                if (order.Status == "Creating")
+                {
+                    await _db.HospitalPaymentOrders
+                        .Where(x => x.Id == order.Id && x.HospitalId == HospitalId &&
+                            x.Status == "Creating" && x.GatewayPaymentId == null)
+                        .ExecuteUpdateAsync(setters => setters
+                            .SetProperty(x => x.Status, "Failed"), ct);
+                }
 
                 return Ok(new
                 {

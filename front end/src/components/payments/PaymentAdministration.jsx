@@ -668,7 +668,7 @@ function HospitalPaymentTools({ canEdit }) {
     </div>
     <label className="payment-api-check"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />Confirm bill and amount before creating a payment request</label>
     <div className="payment-api-actions">
-      <button type="button" disabled={!canEdit || request.busy} onClick={() => createCollection('qr', (key, id) => api.createHospitalQr({ billingId: id, amount: amountValue(), idempotencyKey: key, ...api.desktopQrClientContext() }))}>Create Cashfree QR</button>
+      <button type="button" disabled={!canEdit || request.busy} onClick={() => createCollection('qr', (key, id) => api.createHospitalQr({ billingId: id, amount: amountValue(), idempotencyKey: key }))}>Create Cashfree QR</button>
       <button type="button" disabled={!canEdit || request.busy} onClick={() => createCollection('link', (key, id) => { const entered = optionalAmountValue(); return api.createHospitalPaymentLink({ billingId: id, ...(entered != null ? { amount: entered } : {}), idempotencyKey: key }); })}>Create payment link</button>
       <button type="button" disabled={request.busy || overviewBusy || !billingId.trim()} onClick={() => loadBillOverview(billingId)}>Check bill reservations</button>
     </div>

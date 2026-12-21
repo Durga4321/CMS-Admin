@@ -15,7 +15,6 @@ import {
 } from "lucide-react";
 import { PaidStamp, PaymentStatusBadge } from "./PaymentStatus";
 import { formatIndianCurrency } from "../utils/format";
-import { getDesktopPaymentEnvironment } from "../utils/desktopPaymentEnvironment";
 import "./OpBillingUi.css";
 import {
   createHospitalPaymentOrder,
@@ -34,7 +33,7 @@ import {
   readInvoicePaymentTemplate,
 } from '../utils/paymentApi';
 import { unwrapPaymentData, paymentAmount } from '../utils/paymentApi';
-import { runVerifiedCheckout } from '../utils/paymentApi';
+import { runVerifiedCheckout, runVerifiedUpiQrElement } from '../utils/paymentApi';
 import { assetUrl } from '../config/api';
 
 const formatCurrency = (val) => formatIndianCurrency(val);
@@ -702,8 +701,10 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
   const [gatewayStatus, setGatewayStatus] = useState(null);
   const [order, setOrder] = useState(null), [billingOrders, setBillingOrders] = useState(null);
   const [trackedQrOrderId, setTrackedQrOrderId] = useState(''), [qrBlocker, setQrBlocker] = useState(null);
+  const [qrElementStatus, setQrElementStatus] = useState('idle');
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
   const lock = useRef(false), attempts = useRef({}), callback = useRef(onUpdated), closeCallback = useRef(onClose), lastPaid = useRef(0);
+  const qrMountRef = useRef(null);
   const previousFocus = useRef(typeof document !== 'undefined' ? document.activeElement : null);
   callback.current = onUpdated;
   closeCallback.current = onClose;
@@ -832,6 +833,48 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
   }, [order?.localOrderId, order?.paymentLinkId, order?.kind, ready]);
+  useEffect(() => {
+    if (!ready || order?.kind !== 'qr' || method !== 'upi') {
+      setQrElementStatus('idle');
+      return undefined;
+    }
+    if (qrImageSource(order.response) || qrUpiPayloadUri(order.response)) {
+      setQrElementStatus('displayed');
+      return undefined;
+    }
+    const mountTarget = qrMountRef.current;
+    if (!mountTarget) return undefined;
+
+    let cancelled = false;
+    let controller = null;
+    setQrElementStatus('loading');
+
+    void runVerifiedUpiQrElement({
+      response: order.response,
+      mountTarget,
+      onController: (next) => {
+        controller = next;
+      },
+      onQrDisplayed: () => {
+        if (!cancelled) setQrElementStatus('displayed');
+      },
+      verify: () => verifyOrderAttempt(
+        order.localOrderId,
+        true,
+        'Checkout updated. Checking verified Cashfree payment status.'
+      ),
+    }).catch((failure) => {
+      if (cancelled || failure?.aborted) return;
+      setQrElementStatus('error');
+      setError(formatGatewayFailureMessage(failure));
+      void loadOrders();
+    });
+
+    return () => {
+      cancelled = true;
+      controller?.destroy?.();
+    };
+  }, [order?.localOrderId, order?.kind, order?.response, method, ready]);
   const execute = async action => {
     if (lock.current) return; lock.current = true; setBusy(true); setError(''); setNotice('');
     try { await action(); } catch (failure) { setError(formatGatewayFailureMessage(failure)); if (failure?.status === 409 || failure?.status === 422 || failure?.status === 502) await loadOrders(); }
@@ -849,7 +892,7 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
       if (qrBlocker?.requiresMerchantConfiguration) {
         throw new Error(
           qrBlocker.message ||
-            'Dynamic UPI QR is blocked until Cashfree Server-to-Server (S2S) / dynamic UPI QR permission is enabled for this hospital merchant.'
+            'Dynamic UPI QR cannot be loaded for this merchant configuration. Use Cashfree Checkout, Payment Link, or Manual Cash.'
         );
       }
       if (trackedQrOrderId) {
@@ -857,10 +900,6 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
           `Previous UPI QR request (${trackedQrOrderId}) requires status verification or cancellation before retrying.`
         );
       }
-    }
-    const qrEnvironment = kind === 'qr' ? getDesktopPaymentEnvironment() : null;
-    if (kind === 'qr' && !qrEnvironment) {
-      throw new Error('Dynamic UPI QR generation requires a supported desktop browser and operating system.');
     }
     const fingerprint = kind + ':' + selectedAmount;
     let attempt = attempts.current[fingerprint];
@@ -878,7 +917,7 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
             purpose: `${bill.billingType || 'Hospital'} invoice ${invoiceLabel}`.slice(0, 300),
           });
         } else {
-          attempt.response = await (kind === 'qr' ? createHospitalQr : createHospitalPaymentOrder)({ billingId: Number(id), amount: selectedAmount, idempotencyKey: attempt.key, ...(kind === 'qr' ? qrEnvironment : {}) });
+          attempt.response = await (kind === 'qr' ? createHospitalQr : createHospitalPaymentOrder)({ billingId: Number(id), amount: selectedAmount, idempotencyKey: attempt.key });
         }
       } catch (failure) {
         if (kind === 'qr') {
@@ -930,6 +969,12 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
     if (kind === 'qr') {
       setTrackedQrOrderId('');
       setQrBlocker(null);
+      if (!qrImageSource(attempt.response) && !qrUpiPayloadUri(attempt.response)) {
+        const paymentSessionId = response?.paymentSessionId ?? response?.payment_session_id;
+        if (!paymentSessionId) {
+          throw new Error('The backend did not return a Cashfree payment session ID for the UPI QR element. Refresh payment status before retrying.');
+        }
+      }
     }
     setOrder({ kind, localOrderId, response: attempt.response, amount: selectedAmount });
     await loadOrders();
@@ -937,8 +982,6 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
       await runVerifiedCheckout({ response: attempt.response, verify: () => verifyHospitalPayment({ localOrderId }) });
       const verified = checkoutAmounts(await refreshInvoice());
       if (verified.paid <= lastPaid.current && verified.balance > 0) setNotice('Checkout returned. Refresh status if payment allocation is still pending.');
-    } else if (!qrImageSource(attempt.response) && !qrUpiPayloadUri(attempt.response)) {
-      setError('The QR order was created, but the backend did not return a displayable QR image. Refresh payment status before retrying.');
     }
   });
   const verifyOrderAttempt = async (localOrderId, isQrOrder, pendingMessage) => {
@@ -1016,6 +1059,14 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
     item.isQrOrder,
     'No completed payment found at Cashfree yet. You can resume checkout or cancel the unpaid request.'
   ));
+  const resumePendingQrOrder = item => execute(async () => {
+    if (!canPay || !item.paymentSessionId) throw new Error('This UPI QR payment session cannot be resumed.');
+    setError('');
+    setTrackedQrOrderId('');
+    setQrBlocker(null);
+    setMethod('upi');
+    setOrder({ kind: 'qr', localOrderId: item.localOrderId, response: item, amount: item.amount });
+  });
   const resumeExistingOrder = item => execute(async () => {
     if (!canPay || !item.canResumeCheckout || !item.paymentSessionId) throw new Error('This payment request cannot be resumed.');
     setMethod(current => ['upi', 'link'].includes(current) ? 'card' : current);
@@ -1108,7 +1159,11 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
             </div>
             <div className="invoice-checkout-pending-actions">
               {item.canVerify && <button type="button" disabled={busy} onClick={() => verifyExistingOrder(item)}>Check payment status</button>}
-              {item.canResumeCheckout && !order && <button type="button" disabled={busy || !canPay} onClick={() => resumeExistingOrder(item)}>Resume Cashfree checkout</button>}
+              {(item.canResumeQr || item.canResumeCheckout) && item.paymentSessionId && !order && (
+                item.isQrOrder || item.canResumeQr
+                  ? <button type="button" disabled={busy || !canPay} onClick={() => resumePendingQrOrder(item)}>Show UPI QR</button>
+                  : <button type="button" disabled={busy || !canPay} onClick={() => resumeExistingOrder(item)}>Resume Cashfree checkout</button>
+              )}
               {item.canCancel && <button type="button" className="is-danger" disabled={busy || !canPay} onClick={() => cancelExistingOrder(item)}>Cancel unpaid request</button>}
             </div>
           </div>)}
@@ -1126,7 +1181,7 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
         <div className="invoice-checkout-methods" role="tablist" aria-label="Invoice payment method">{tabs.map(([key, Icon, title]) => <button type="button" role="tab" key={key} aria-selected={method === key} disabled={busy || gatewayStatus?.enabled === false || (!!order && order.kind !== (key === 'upi' ? 'qr' : key === 'link' ? 'link' : 'checkout')) || (key === 'bank' && instructions?.netBankingEnabled === false) || (key === 'link' && gatewayStatus?.paymentLinksEnabled === false)} onClick={() => setMethod(key)}><Icon size={28} /><span>{title}</span></button>)}</div>
         <section className="invoice-checkout-method-panel" role="tabpanel">
           {order && readOrderResponse(order.response)?.mode && <p className="invoice-checkout-note">Payment environment: {readOrderResponse(order.response).mode}</p>}
-          {method === 'upi' ? <><h3>Scan QR Code with any UPI App</h3><p>Open Google Pay, PhonePe, Paytm, or CRED on your phone and scan the QR below to pay <strong>{formatCurrency(Number(amount) || 0)}</strong>.</p><div className="invoice-checkout-qr">{image ? <img src={image} alt={'Cashfree UPI QR for ' + formatCurrency(order.amount)} /> : upiUri ? <div><QrCode size={48} /><p>Scan or open the Cashfree UPI payment URI below:</p><a className="invoice-checkout-link-anchor" href={upiUri} rel="noopener noreferrer">{upiUri}</a></div> : <div><QrCode size={64} /><p>Generate a secure QR for this invoice amount.</p></div>}</div><h4>Scan with Google Pay, PhonePe, Paytm, or BHIM</h4>{instructions?.upiId && <p className="invoice-checkout-note">Merchant UPI reference: {instructions.upiId}</p>}</>
+          {method === 'upi' ? <><h3>Scan QR Code with any UPI App</h3><p>Open Google Pay, PhonePe, Paytm, or CRED on your phone and scan the QR below to pay <strong>{formatCurrency(Number(amount) || 0)}</strong>.</p><div className="invoice-checkout-qr">{image ? <img src={image} alt={'Cashfree UPI QR for ' + formatCurrency(order.amount)} /> : upiUri ? <div><QrCode size={48} /><p>Scan or open the Cashfree UPI payment URI below:</p><a className="invoice-checkout-link-anchor" href={upiUri} rel="noopener noreferrer">{upiUri}</a></div> : order?.kind === 'qr' ? <div className="invoice-checkout-cf-qr-wrap"><div ref={qrMountRef} className="invoice-checkout-cf-qr-mount" data-testid="cashfree-upi-qr-mount" />{qrElementStatus === 'loading' && <p className="invoice-checkout-note" role="status">Loading Cashfree UPI QR element...</p>}{qrElementStatus === 'displayed' && <p className="invoice-checkout-note" role="status">Cashfree UPI QR ready — scan to pay {formatCurrency(order.amount)}.</p>}</div> : <div><QrCode size={64} /><p>Generate a secure QR for this invoice amount.</p></div>}</div><h4>Scan with Google Pay, PhonePe, Paytm, or BHIM</h4>{instructions?.upiId && <p className="invoice-checkout-note">Merchant UPI reference: {instructions.upiId}</p>}</>
             : method === 'link' ? <><h3>Hosted Cashfree Payment Link</h3><p>Generate a shareable payment link for <strong>{formatCurrency(Number(amount) || 0)}</strong> so the customer can pay via UPI, card, or net banking from their own device.</p>{order?.kind === 'link' && order.linkUrl ? <div className="invoice-checkout-gateway"><Link2 size={32} /><strong>Payment link ready (#{order.paymentLinkId})</strong><span style={{ wordBreak: 'break-all' }}>{order.linkUrl}</span><div className="invoice-checkout-pending-actions"><button type="button" disabled={busy} onClick={() => copyLinkUrl(order.linkUrl)}><Copy size={14} /> Copy link</button><a className="invoice-checkout-link-anchor" href={order.linkUrl} target="_blank" rel="noopener noreferrer"><ExternalLink size={14} /> Open checkout link</a></div></div> : <div className="invoice-checkout-gateway"><Link2 size={40} /><strong>Cashfree hosted link</strong><span>Available balance is reserved while the link remains active.</span></div>}</>
             : <><h3>{method === 'card' ? 'Pay securely by card' : 'Pay using internet banking'}</h3><p>{method === 'card' ? instructions?.cardInstructions || 'Continue to Cashfree and select Credit / Debit Card to complete payment.' : instructions?.netBankingInstructions || 'Continue to Cashfree, select your bank and authorise the payment.'}</p>{method === 'bank' && instructions?.netBankingBanks && <p>Bank information: {instructions.netBankingBanks}</p>}{method === 'bank' && instructions?.bankName && <div className="invoice-checkout-bank"><strong>Receiving account reference</strong><dl><dt>Account holder</dt><dd>{instructions.accountHolderName}</dd><dt>Bank</dt><dd>{instructions.bankName}</dd><dt>Account number</dt><dd>{instructions.accountNumber}</dd><dt>IFSC</dt><dd>{instructions.ifscCode}</dd>{instructions.branch && <><dt>Branch</dt><dd>{instructions.branch}</dd></>}</dl><p>Cashfree payments are verified automatically. A separate bank transfer requires billing staff to confirm receipt.</p></div>}<div className="invoice-checkout-gateway"><CreditCard size={40} /><strong>Secure checkout by Cashfree</strong><span>Your payment environment is selected by the hospital merchant configuration.</span></div></>}
           {balance > 0 && <button className="invoice-checkout-pay" type="button" disabled={!canPay || !ready || busy || gatewayStatus?.enabled === false || ((method === 'upi' || method === 'link') && !!order) || (method === 'upi' && qrBlockedByRecovery)} onClick={create}>{busy ? 'Processing...' : method === 'upi' ? order ? 'QR ready - awaiting payment' : qrBlockedByRecovery ? 'Check status or cancel existing request first' : 'Generate UPI QR' : method === 'link' ? order ? 'Payment link active - awaiting payment' : 'Generate Payment Link' : 'Continue to Cashfree'}</button>}

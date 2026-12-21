@@ -1,13 +1,8 @@
 import React from "react";
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { InvoicePaymentCheckout, ManualPaymentModal } from "./OpBillingUi";
 import * as paymentApi from "../utils/paymentApi";
-import * as desktopEnv from "../utils/desktopPaymentEnvironment";
-
-jest.mock("../utils/desktopPaymentEnvironment", () => ({
-  getDesktopPaymentEnvironment: jest.fn(() => ({ desktopBrowser: "chrome", desktopOs: "windows" })),
-}));
 
 jest.mock("../utils/paymentApi", () => {
   const actual = jest.requireActual("../utils/paymentApi");
@@ -29,12 +24,68 @@ jest.mock("../utils/paymentApi", () => {
   };
 });
 
-describe("Hospital Billing Cashfree UPI QR & Manual Cash Checkout", () => {
+function createMockCashfreeElementsSdk() {
+  const listeners = {};
+  let resolvePay;
+  let rejectPay;
+  const component = {
+    mount: jest.fn((target) => {
+      if (target) {
+        const node = document.createElement("div");
+        node.setAttribute("data-testid", "mock-cf-upi-qr-iframe");
+        target.appendChild(node);
+      }
+      if (listeners.ready) {
+        Promise.resolve().then(() => listeners.ready());
+      }
+    }),
+    on: jest.fn((eventName, handler) => {
+      listeners[eventName] = handler;
+    }),
+    unmount: jest.fn(),
+    destroy: jest.fn(),
+  };
+  const payMock = jest.fn(
+    () =>
+      new Promise((res, rej) => {
+        resolvePay = res;
+        rejectPay = rej;
+      })
+  );
+  const createMock = jest.fn(() => component);
+  const factory = jest.fn(() => ({
+    create: createMock,
+    pay: payMock,
+  }));
+
+  return {
+    factory,
+    createMock,
+    component,
+    payMock,
+    emit: (eventName, payload) => listeners[eventName]?.(payload),
+    resolvePay: (val) => resolvePay?.(val),
+    rejectPay: (err) => rejectPay?.(err),
+  };
+}
+
+describe("Hospital Billing Cashfree Elements SDK upiQr & Manual Cash Checkout", () => {
+  const originalLocation = window.location;
+
   beforeEach(() => {
     jest.clearAllMocks();
-    desktopEnv.getDesktopPaymentEnvironment.mockReturnValue({
-      desktopBrowser: "chrome",
-      desktopOs: "windows",
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      writable: true,
+      value: {
+        origin: "https://pulseleef.com",
+        protocol: "https:",
+        hostname: "pulseleef.com",
+        pathname: "/reception/billing",
+        search: "",
+        hash: "",
+        replace: jest.fn(),
+      },
     });
     paymentApi.fetchHospitalPaymentGatewayStatus.mockResolvedValue({
       enabled: true,
@@ -62,9 +113,21 @@ describe("Hospital Billing Cashfree UPI QR & Manual Cash Checkout", () => {
     }
   });
 
+  afterEach(() => {
+    delete window.Cashfree;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      writable: true,
+      value: originalLocation,
+    });
+  });
+
   test.each(["OP", "Lab", "Pharmacy"])(
-    "renders dynamic Cashfree QR for %s bill and updates invoice when payment is reconciled",
+    "mounts Cashfree Elements upiQr component for %s bill, prevents double-click, and completes invoice via reconciliation",
     async (billingType) => {
+      const sdk = createMockCashfreeElementsSdk();
+      window.Cashfree = sdk.factory;
+
       const invoice = {
         id: 101,
         invoiceNumber: `BILL-101-${billingType}`,
@@ -81,16 +144,13 @@ describe("Hospital Billing Cashfree UPI QR & Manual Cash Checkout", () => {
       paymentApi.createHospitalQr.mockResolvedValue({
         localOrderId: "ord_qr_101",
         gatewayOrderId: "ord_qr_101",
-        gatewayPaymentId: "cf_qr_101",
+        paymentSessionId: "session_elem_101",
         amount: 250,
         currency: "INR",
         mode: "Live",
-        status: "QrIssued",
-        data: {
-          payload: {
-            qrcode: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-          },
-        },
+        status: "Pending",
+        integrationType: "ElementsSDK",
+        qrComponent: "upiQr",
       });
       paymentApi.reconcileHospitalQrOrder.mockImplementation(async () => {
         currentBill = { ...invoice, paidAmount: 250, balanceDue: 0, status: "Paid" };
@@ -121,10 +181,23 @@ describe("Hospital Billing Cashfree UPI QR & Manual Cash Checkout", () => {
       fireEvent.click(generateBtn);
       fireEvent.click(generateBtn);
 
+      const mountBox = await screen.findByTestId("cashfree-upi-qr-mount");
+      expect(mountBox).toBeInTheDocument();
+      await waitFor(() => expect(sdk.createMock).toHaveBeenCalledWith("upiQr", { values: { size: "220px" } }));
+      await waitFor(() => expect(sdk.component.mount).toHaveBeenCalledWith(mountBox));
       await waitFor(() =>
-        expect(screen.getByAltText(/Cashfree UPI QR/i)).toBeInTheDocument()
+        expect(sdk.payMock).toHaveBeenCalledWith({
+          paymentMethod: sdk.component,
+          paymentSessionId: "session_elem_101",
+          redirect: "if_required",
+        })
       );
+      expect(sdk.factory).toHaveBeenCalledWith({ mode: "production" });
       expect(paymentApi.createHospitalQr).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        sdk.emit("paymentrequested");
+      });
 
       const refreshBtn = screen.getByRole("button", { name: /Refresh payment status/i });
       await waitFor(() => expect(refreshBtn).toBeEnabled());
@@ -135,10 +208,22 @@ describe("Hospital Billing Cashfree UPI QR & Manual Cash Checkout", () => {
     }
   );
 
-  it("displays actionable S2S merchant configuration error without clearing billing UI and prevents automatic duplicate QR generation", async () => {
+  it("displays actionable error when Cashfree Elements upiQr loaderror fires without clearing billing UI and prevents duplicate creation", async () => {
+    const sdk = createMockCashfreeElementsSdk();
+    sdk.component.mount = jest.fn(() => {
+      Promise.resolve().then(() =>
+        sdk.emit("loaderror", {
+          error: {
+            message: "Unable to render UPI QR because domain whitelisting is pending.",
+          },
+        })
+      );
+    });
+    window.Cashfree = sdk.factory;
+
     const labBill = {
-      id: 41,
-      invoiceNumber: "BILL-41",
+      id: 43,
+      invoiceNumber: "BILL-43",
       billingType: "Lab",
       patientName: "Lab Patient",
       totalAmount: 5,
@@ -148,33 +233,28 @@ describe("Hospital Billing Cashfree UPI QR & Manual Cash Checkout", () => {
     };
 
     paymentApi.fetchInvoiceForCheckout.mockResolvedValue(labBill);
-
-    const s2sError = new Error(
-      "Cashfree rejected dynamic UPI QR generation because Server-to-Server (S2S) or dynamic UPI QR permission is not enabled on this hospital merchant account."
-    );
-    s2sError.status = 422;
-    s2sError.payload = {
-      code: "CASHFREE_S2S_QR_NOT_ENABLED",
-      localOrderId: "dec8b99dbe0b485ebfa7375b5ef19514",
-      status: "Failed",
-      requiresMerchantConfiguration: true,
-      gatewayHttpStatus: 403,
-      gatewayErrorCode: "s2s_not_enabled",
-      gatewayRequestId: "cf_req_403_999",
-    };
-    paymentApi.createHospitalQr.mockRejectedValue(s2sError);
+    paymentApi.createHospitalQr.mockResolvedValue({
+      localOrderId: "fcb9043b139146f49851515b4349f67f",
+      gatewayOrderId: "fcb9043b139146f49851515b4349f67f",
+      paymentSessionId: "session_elem_43",
+      amount: 5,
+      currency: "INR",
+      mode: "Live",
+      status: "Pending",
+      integrationType: "ElementsSDK",
+      qrComponent: "upiQr",
+    });
 
     paymentApi.reconcileHospitalQrOrder.mockResolvedValue({
-      localOrderId: "dec8b99dbe0b485ebfa7375b5ef19514",
-      billingId: 41,
-      status: "Failed",
+      localOrderId: "fcb9043b139146f49851515b4349f67f",
+      billingId: 43,
+      status: "Pending",
       paymentConfirmed: false,
-      qrAttemptExpired: true,
-      message: "The previous UPI QR session was not completed at Cashfree. Cancel this unpaid request or choose Cashfree Checkout.",
+      message: "Waiting for UPI scan.",
     });
 
     paymentApi.cancelHospitalPaymentOrder.mockResolvedValue({
-      localOrderId: "dec8b99dbe0b485ebfa7375b5ef19514",
+      localOrderId: "fcb9043b139146f49851515b4349f67f",
       status: "Cancelled",
       reservationReleased: true,
     });
@@ -194,33 +274,93 @@ describe("Hospital Billing Cashfree UPI QR & Manual Cash Checkout", () => {
     fireEvent.click(generateBtn);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/Server-to-Server \(S2S\)/i);
-    expect(alert).toHaveTextContent(/dec8b99dbe0b485ebfa7375b5ef19514/);
-    expect(alert).toHaveTextContent(/s2s_not_enabled/);
-    expect(alert).toHaveTextContent(/cf_req_403_999/);
+    expect(alert).toHaveTextContent(/domain whitelisting is pending/i);
 
-    // Billing details remain visible and generate button stays blocked until resolved/cancelled.
-    expect(screen.getByText("BILL-41")).toBeInTheDocument();
+    // Billing details remain visible and Check / Cancel controls stay functional.
+    expect(screen.getByText("BILL-43")).toBeInTheDocument();
     expect(screen.getByText("Lab Patient")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Check status or cancel existing request first/i })).toBeDisabled();
 
-    // Check payment status works without throwing generic 502.
-    const checkBtn = screen.getByRole("button", { name: /Check payment status/i });
+    const checkBtn = screen.getByRole("button", { name: /Refresh payment status/i });
     fireEvent.click(checkBtn);
     await waitFor(() =>
       expect(paymentApi.reconcileHospitalQrOrder).toHaveBeenCalledWith(
-        "dec8b99dbe0b485ebfa7375b5ef19514",
+        "fcb9043b139146f49851515b4349f67f",
         { waitForPayment: true }
       )
     );
+    await screen.findByText(/Waiting for UPI scan/i);
 
-    // Cancel unpaid request releases blocker and restores button.
     const cancelBtn = screen.getByRole("button", { name: /Cancel unpaid request/i });
+    await waitFor(() => expect(cancelBtn).toBeEnabled());
     fireEvent.click(cancelBtn);
     await waitFor(() =>
-      expect(paymentApi.cancelHospitalPaymentOrder).toHaveBeenCalledWith("dec8b99dbe0b485ebfa7375b5ef19514")
+      expect(paymentApi.cancelHospitalPaymentOrder).toHaveBeenCalledWith("fcb9043b139146f49851515b4349f67f")
     );
-    await waitFor(() => expect(screen.getByRole("button", { name: /^Generate UPI QR$/i })).toBeEnabled());
+  });
+
+  it("resumes an existing Pending UPI QR order cleanly via Show UPI QR button without creating a duplicate order", async () => {
+    const sdk = createMockCashfreeElementsSdk();
+    window.Cashfree = sdk.factory;
+
+    const invoice = {
+      id: 44,
+      invoiceNumber: "BILL-44",
+      billingType: "OP",
+      patientName: "Resume Patient",
+      totalAmount: 100,
+      paidAmount: 0,
+      balanceDue: 100,
+      status: "Pending",
+    };
+
+    paymentApi.fetchInvoiceForCheckout.mockResolvedValue(invoice);
+    paymentApi.fetchHospitalBillingOrders.mockResolvedValue({
+      billingId: 44,
+      totalAmount: 100,
+      paidAmount: 0,
+      outstandingAmount: 100,
+      reservedAmount: 100,
+      reservedPaymentLinkAmount: 0,
+      availableAmount: 0,
+      orders: [
+        {
+          localOrderId: "ord_resume_44",
+          amount: 100,
+          currency: "INR",
+          mode: "Live",
+          status: "Pending",
+          paymentSessionId: "session_resume_44",
+          canResumeQr: true,
+          canCheckStatus: true,
+          canCancel: true,
+        },
+      ],
+      paymentLinks: [],
+    });
+
+    render(
+      <InvoicePaymentCheckout
+        invoice={invoice}
+        onClose={jest.fn()}
+        onUpdated={jest.fn()}
+        canPay={true}
+        initialMethod="upi"
+      />
+    );
+
+    const showQrBtn = await screen.findByRole("button", { name: /Show UPI QR/i });
+    fireEvent.click(showQrBtn);
+
+    const mountBox = await screen.findByTestId("cashfree-upi-qr-mount");
+    await waitFor(() => expect(sdk.component.mount).toHaveBeenCalledWith(mountBox));
+    await waitFor(() =>
+      expect(sdk.payMock).toHaveBeenCalledWith({
+        paymentMethod: sdk.component,
+        paymentSessionId: "session_resume_44",
+        redirect: "if_required",
+      })
+    );
+    expect(paymentApi.createHospitalQr).not.toHaveBeenCalled();
   });
 
   it("supports Manual Cash Payment submission and preserves reserved online balances", async () => {
